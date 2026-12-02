@@ -1,73 +1,68 @@
-use actix_web::{HttpResponse, ResponseError};
-use serde::Serialize;
+use actix_web::{
+    http::{header, StatusCode},
+    HttpResponse, ResponseError,
+};
+use serde_json::json;
 use std::fmt;
-
-#[derive(Debug, Serialize)]
-pub struct ApiError {
-    pub code: String,
-    pub message: String,
-    pub details: Option<String>,
-}
 
 #[derive(Debug)]
 pub enum Error {
-    NotFound(String),
-    BadRequest(String),
-    Conflict(String),
-    Internal(String),
+    Unauthorized,
+    NotFound,
+    BadRequest(&'static str),
+    Conflict,
+    Internal,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::NotFound(msg) => write!(f, "Not found: {}", msg),
-            Error::BadRequest(msg) => write!(f, "Bad request: {}", msg),
-            Error::Conflict(msg) => write!(f, "Conflict: {}", msg),
-            Error::Internal(msg) => write!(f, "Internal error: {}", msg),
-        }
+        f.write_str(match self {
+            Self::Unauthorized => "A valid bearer token is required",
+            Self::NotFound => "Resource not found",
+            Self::BadRequest(message) => message,
+            Self::Conflict => {
+                "A fact with this entity and property already exists in this knowledge base"
+            }
+            Self::Internal => "Internal server error",
+        })
     }
 }
 
 impl ResponseError for Error {
-    fn error_response(&self) -> HttpResponse {
+    fn status_code(&self) -> StatusCode {
         match self {
-            Error::NotFound(msg) => {
-                HttpResponse::NotFound().json(ApiError {
-                    code: "NOT_FOUND".to_string(),
-                    message: msg.clone(),
-                    details: None,
-                })
-            }
-            Error::BadRequest(msg) => {
-                HttpResponse::BadRequest().json(ApiError {
-                    code: "BAD_REQUEST".to_string(),
-                    message: msg.clone(),
-                    details: None,
-                })
-            }
-            Error::Conflict(msg) => {
-                HttpResponse::Conflict().json(ApiError {
-                    code: "CONFLICT".to_string(),
-                    message: msg.clone(),
-                    details: None,
-                })
-            }
-            Error::Internal(msg) => {
-                HttpResponse::InternalServerError().json(ApiError {
-                    code: "INTERNAL_ERROR".to_string(),
-                    message: msg.clone(),
-                    details: None,
-                })
-            }
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        let mut response = HttpResponse::build(self.status_code());
+        if matches!(self, Self::Unauthorized) {
+            response.insert_header((header::WWW_AUTHENTICATE, "Bearer"));
+        }
+        response.json(json!({"error": self.to_string()}))
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        match err {
-            sqlx::Error::RowNotFound => Error::NotFound("Resource not found".to_string()),
-            _ => Error::Internal(err.to_string()),
+        match &err {
+            sqlx::Error::RowNotFound => return Self::NotFound,
+            sqlx::Error::Database(db) => match db.code().as_deref() {
+                Some("23505") => return Self::Conflict,
+                Some("23503") => return Self::NotFound,
+                Some("23514" | "22001" | "22P05" | "22P02" | "22003" | "22021") => {
+                    return Self::BadRequest("A field value is outside its supported range")
+                }
+                _ => {}
+            },
+            _ => {}
         }
+        tracing::error!(error = %err, "database operation failed");
+        Self::Internal
     }
 }

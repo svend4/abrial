@@ -1,27 +1,40 @@
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use crate::errors::Error;
+use serde::Deserialize;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ApiResponse<T> {
-    pub success: bool,
-    pub data: Option<T>,
-    pub error: Option<String>,
+#[derive(Deserialize, Default)]
+pub struct Page {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
-impl<T> ApiResponse<T> {
-    pub fn ok(data: T) -> Self {
-        ApiResponse {
-            success: true,
-            data: Some(data),
-            error: None,
+impl Page {
+    pub fn bounds(&self) -> Result<(i64, i64), Error> {
+        let limit = self.limit.unwrap_or(100);
+        let offset = self.offset.unwrap_or(0);
+        if !(1..=100).contains(&limit) || offset < 0 {
+            return Err(Error::BadRequest(
+                "limit must be 1..100 and offset must be nonnegative",
+            ));
         }
+        Ok((limit, offset))
     }
+}
 
-    pub fn err(error: String) -> Self {
-        ApiResponse {
-            success: false,
-            data: None,
-            error: Some(error),
-        }
+pub fn validate_label(text: &str) -> Result<&str, Error> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 255 {
+        Err(Error::BadRequest(
+            "Name, entity and property must have 1..255 characters",
+        ))
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn validate_confidence(value: f64) -> Result<f64, Error> {
+    if (0.0..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(Error::BadRequest("confidence must be between 0 and 1"))
     }
 }

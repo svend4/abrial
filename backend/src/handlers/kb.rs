@@ -1,105 +1,90 @@
 use actix_web::{web, HttpResponse};
-use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct KnowledgeBase {
-    pub id: Uuid,
-    pub name: String,
-    pub description: Option<String>,
-    pub is_public: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+use crate::{
+    auth::Actor,
+    db,
+    errors::Error,
+    models::{validate_label, Page},
+};
+
+#[derive(Serialize, FromRow)]
+struct KnowledgeBase {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    is_public: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    can_write: bool,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CreateKBRequest {
-    pub name: String,
-    pub description: Option<String>,
-    pub is_public: Option<bool>,
+#[derive(Deserialize)]
+pub struct Create {
+    name: String,
+    description: Option<String>,
+    is_public: Option<bool>,
 }
 
-pub async fn create_kb(
+pub async fn create(
     pool: web::Data<PgPool>,
-    req: web::Json<CreateKBRequest>,
-) -> HttpResponse {
-    let id = Uuid::new_v4();
-    let now = Utc::now();
-    let is_public = req.is_public.unwrap_or(false);
-
-    let result = sqlx::query_as::<_, KnowledgeBase>(
-        r#"
-        INSERT INTO knowledge_bases (id, name, description, is_public, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        RETURNING id, name, description, is_public, created_at, updated_at
-        "#
+    actor: Actor,
+    body: web::Json<Create>,
+) -> Result<HttpResponse, Error> {
+    let user = actor.required()?;
+    let name = validate_label(&body.name)?;
+    let mut tx = db::write_transaction(&pool, user).await?;
+    let kb: KnowledgeBase = sqlx::query_as(
+        "INSERT INTO knowledge_bases(name,description,is_public) VALUES ($1,$2,$3)
+         RETURNING *, true AS can_write",
     )
-    .bind(id)
-    .bind(&req.name)
-    .bind(&req.description)
-    .bind(is_public)
-    .bind(now)
-    .bind(now)
-    .fetch_one(pool.get_ref())
-    .await;
-
-    match result {
-        Ok(kb) => HttpResponse::Created().json(kb),
-        Err(e) => {
-            tracing::error!("Failed to create knowledge base: {}", e);
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Failed to create knowledge base"
-            }))
-        }
-    }
+    .bind(name)
+    .bind(&body.description)
+    .bind(body.is_public.unwrap_or(false))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO permissions(kb_id,user_id,permission_level) VALUES($1,$2,'admin')")
+        .bind(kb.id)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(HttpResponse::Created().json(kb))
 }
 
-pub async fn read_kb(
+pub async fn read(
     pool: web::Data<PgPool>,
+    actor: Actor,
     id: web::Path<Uuid>,
-) -> HttpResponse {
-    let result = sqlx::query_as::<_, KnowledgeBase>(
-        "SELECT id, name, description, is_public, created_at, updated_at FROM knowledge_bases WHERE id = $1"
+) -> Result<HttpResponse, Error> {
+    let kb: KnowledgeBase = sqlx::query_as(
+        "SELECT kb.*, abrial_can_write(kb.id, $2) AS can_write FROM knowledge_bases kb
+         WHERE kb.id=$1 AND abrial_can_read(kb.id, $2)",
     )
-    .bind(id.into_inner())
+    .bind(*id)
+    .bind(&actor.0)
     .fetch_one(pool.get_ref())
-    .await;
-
-    match result {
-        Ok(kb) => HttpResponse::Ok().json(kb),
-        Err(sqlx::Error::RowNotFound) => {
-            HttpResponse::NotFound().json(serde_json::json!({
-                "error": "Knowledge base not found"
-            }))
-        }
-        Err(e) => {
-            tracing::error!("Failed to read knowledge base: {}", e);
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Failed to read knowledge base"
-            }))
-        }
-    }
+    .await?;
+    Ok(HttpResponse::Ok().json(kb))
 }
 
-pub async fn list_kb(pool: web::Data<PgPool>) -> HttpResponse {
-    let result = sqlx::query_as::<_, KnowledgeBase>(
-        "SELECT id, name, description, is_public, created_at, updated_at FROM knowledge_bases LIMIT 100"
-    )
-    .fetch_all(pool.get_ref())
-    .await;
-
-    match result {
-        Ok(kbs) => HttpResponse::Ok().json(serde_json::json!({
-            "knowledge_bases": kbs,
-            "count": kbs.len()
-        })),
-        Err(e) => {
-            tracing::error!("Failed to list knowledge bases: {}", e);
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Failed to list knowledge bases"
-            }))
-        }
-    }
+pub async fn list(
+    pool: web::Data<PgPool>,
+    actor: Actor,
+    page: web::Query<Page>,
+) -> Result<HttpResponse, Error> {
+    let (limit, offset) = page.bounds()?;
+    let (rows, count): (Value, i64) = sqlx::query_as(
+        "WITH visible AS NOT MATERIALIZED (
+            SELECT kb.*, abrial_can_write(kb.id,$1) AS can_write FROM knowledge_bases kb
+            WHERE abrial_can_read(kb.id,$1)
+         ), page AS (SELECT * FROM visible ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3)
+         SELECT COALESCE((SELECT jsonb_agg(to_jsonb(page) ORDER BY created_at DESC,id DESC) FROM page),'[]'),
+                (SELECT count(*) FROM visible)"
+    ).bind(&actor.0).bind(limit).bind(offset).fetch_one(pool.get_ref()).await?;
+    Ok(HttpResponse::Ok().json(json!({"knowledge_bases": rows, "count": count})))
 }

@@ -1,133 +1,132 @@
-import React, { useEffect, useRef } from 'react';
-import * as d3 from 'd3';
+import { useCallback, useState } from "react";
+import { displayValue, type Api, type KnowledgeBase } from "../api";
+import { Pager, RequestStatus, useRequest } from "./Request";
+import History from "./History";
 
-interface Node extends d3.SimulationNodeDatum {
-  id: string;
-  label: string;
-  type: string;
+function short(text: string) {
+  return text.length > 23 ? text.slice(0, 22) + "…" : text;
 }
 
-interface Link extends d3.SimulationLinkDatum<Node> {
-  source: Node;
-  target: Node;
-  type: string;
-}
-
-interface KnowledgeGraphProps {
-  kbId: string;
-}
-
-const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId }) => {
-  const svgRef = useRef<SVGSVGElement>(null);
-
-  useEffect(() => {
-    if (!svgRef.current) return;
-
-    // Sample data for visualization
-    const nodes: Node[] = [
-      { id: '1', label: 'AI', type: 'concept' },
-      { id: '2', label: 'Explainability', type: 'concept' },
-      { id: '3', label: 'Transparency', type: 'concept' },
-      { id: '4', label: 'Knowledge', type: 'concept' },
-      { id: '5', label: 'Semantic', type: 'concept' },
-    ];
-
-    const links: Link[] = [
-      { source: nodes[0], target: nodes[1], type: 'requires' },
-      { source: nodes[1], target: nodes[2], type: 'related_to' },
-      { source: nodes[2], target: nodes[3], type: 'enables' },
-      { source: nodes[3], target: nodes[4], type: 'is_a' },
-      { source: nodes[0], target: nodes[4], type: 'related_to' },
-    ];
-
-    const svg = d3.select(svgRef.current);
-    const width = 800;
-    const height = 600;
-
-    // Clear previous content
-    svg.selectAll("*").remove();
-
-    // Create simulation
-    const simulation = d3.forceSimulation<Node>(nodes)
-      .force('link', d3.forceLink(links).id(d => d.id).distance(100))
-      .force('charge', d3.forceManyBody().strength(-300))
-      .force('center', d3.forceCenter(width / 2, height / 2));
-
-    // Create links
-    const link = svg
-      .selectAll('line')
-      .data(links)
-      .enter()
-      .append('line')
-      .attr('stroke', '#999')
-      .attr('stroke-width', 2)
-      .attr('stroke-opacity', 0.6);
-
-    // Create nodes
-    const node = svg
-      .selectAll('circle')
-      .data(nodes)
-      .enter()
-      .append('g')
-      .call(d3.drag<any, Node>()
-        .on('start', dragStarted)
-        .on('drag', dragged)
-        .on('end', dragEnded));
-
-    node.append('circle')
-      .attr('r', 20)
-      .attr('fill', '#4A90E2')
-      .attr('opacity', 0.8);
-
-    node.append('text')
-      .text(d => d.label)
-      .attr('text-anchor', 'middle')
-      .attr('dy', '0.3em')
-      .attr('fill', 'white')
-      .attr('font-size', '12px')
-      .attr('font-weight', 'bold');
-
-    // Update positions on each tick
-    simulation.on('tick', () => {
-      link
-        .attr('x1', d => (d.source as Node).x || 0)
-        .attr('y1', d => (d.source as Node).y || 0)
-        .attr('x2', d => (d.target as Node).x || 0)
-        .attr('y2', d => (d.target as Node).y || 0);
-
-      node.attr('transform', d => `translate(${d.x},${d.y})`);
-    });
-
-    function dragStarted(event: d3.D3DragEvent<any, Node, any>) {
-      if (!event.active) simulation.alphaTarget(0.3).restart();
-      event.subject.fx = event.subject.x;
-      event.subject.fy = event.subject.y;
-    }
-
-    function dragged(event: d3.D3DragEvent<any, Node, any>) {
-      event.subject.fx = event.x;
-      event.subject.fy = event.y;
-    }
-
-    function dragEnded(event: d3.D3DragEvent<any, Node, any>) {
-      if (!event.active) simulation.alphaTarget(0);
-      event.subject.fx = null;
-      event.subject.fy = null;
-    }
-  }, [kbId]);
-
-  return (
-    <div className="knowledge-graph">
-      <h2>Knowledge Graph</h2>
-      <svg
-        ref={svgRef}
-        width={800}
-        height={600}
-        style={{ border: '1px solid #ccc', borderRadius: '8px' }}
-      />
-      <p className="hint">Drag nodes to reposition | Click to select</p>
-    </div>
+export default function KnowledgeGraph({
+  api,
+  base,
+}: {
+  api: Api;
+  base: KnowledgeBase;
+}) {
+  const [page, setPage] = useState(0);
+  const [selectedId, setSelectedId] = useState("");
+  const load = useCallback(
+    (signal: AbortSignal) => api.facts(base.id, page, "", signal),
+    [api, base.id, page],
   );
-};
-
-export default KnowledgeGraph;
+  const request = useRequest(load);
+  const active = request.data?.facts.find((fact) => fact.id === selectedId);
+  return (
+    <section>
+      <h2>Fact graph</h2>
+      {!request.data ? (
+        <RequestStatus {...request} />
+      ) : (
+        <>
+          {request.data.count === 0 ? (
+            <p>This knowledge base has no facts.</p>
+          ) : (
+            <>
+              <p>
+                Each connection runs from an entity to its value. Its label is
+                the recorded property.
+              </p>
+              <svg
+                className="graph"
+                role="img"
+                aria-label={
+                  "Graph of " +
+                  request.data.facts.length +
+                  " facts on this page. Full descriptions follow."
+                }
+                viewBox={"0 0 640 " + (request.data.facts.length * 52 + 6)}
+              >
+                <defs>
+                  <marker
+                    id="arrow"
+                    markerWidth="7"
+                    markerHeight="7"
+                    refX="6"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path
+                      d="M0,0 L6,3 L0,6"
+                      fill="none"
+                      stroke="currentColor"
+                    />
+                  </marker>
+                </defs>
+                {request.data.facts.map((fact, index) => {
+                  const y = index * 52 + 26;
+                  return (
+                    <g
+                      key={fact.id}
+                      className={fact.id === selectedId ? "selected" : ""}
+                    >
+                      <rect x="2" y={y - 14} width="190" height="28" rx="6" />
+                      <text x="97" y={y + 4}>
+                        {short(fact.entity_id)}
+                      </text>
+                      <line
+                        x1="194"
+                        y1={y + 5}
+                        x2="443"
+                        y2={y + 5}
+                        markerEnd="url(#arrow)"
+                      />
+                      <text x="320" y={y}>
+                        {short(fact.property)}
+                      </text>
+                      <rect x="448" y={y - 14} width="190" height="28" rx="6" />
+                      <text x="543" y={y + 4}>
+                        {short(displayValue(fact.value))}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+              <ul className="connections">
+                {request.data.facts.map((fact) => (
+                  <li key={fact.id}>
+                    <button
+                      type="button"
+                      aria-pressed={selectedId === fact.id}
+                      onClick={() => setSelectedId(fact.id)}
+                    >
+                      {fact.entity_id} → {fact.property} →{" "}
+                      {displayValue(fact.value)}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <Pager
+            page={page}
+            count={request.data.count}
+            onPage={(next) => {
+              setPage(next);
+              setSelectedId("");
+            }}
+            label="Graph pages"
+          />
+          {active && (
+            <History
+              key={active.id}
+              api={api}
+              fact={active}
+              close={() => setSelectedId("")}
+            />
+          )}
+        </>
+      )}
+    </section>
+  );
+}

@@ -1,44 +1,15 @@
-# Build stage
-FROM rust:1.75 as builder
-
+FROM rust:1.96.1-bookworm AS builder
 WORKDIR /app
+COPY . .
+RUN cargo build --locked --release --bin server
 
-# Install dependencies
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy manifests
-COPY ./backend/Cargo.toml ./
-COPY ./backend/src ./src
-COPY ./backend/migrations ./migrations
-
-# Build
-RUN cargo build --release
-
-# Runtime stage
 FROM debian:bookworm-slim
-
-WORKDIR /app
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    libssl3 \
-    libpq5 \
-    ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
-
-# Copy binary from builder
-COPY --from=builder /app/target/release/server /app/server
-
-# Expose port
+COPY --from=builder /app/target/release/server /usr/local/bin/abrial-api
+USER 65534:65534
+ENV API_HOST=0.0.0.0 API_PORT=8000
 EXPOSE 8000
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
-  CMD curl -f http://localhost:8000/api/v1/health || exit 1
-
-# Run
-CMD ["./server"]
+HEALTHCHECK --interval=5s --timeout=3s --start-period=20s --retries=12 \
+  CMD curl --fail --silent --max-time 2 http://127.0.0.1:${API_PORT}/api/v1/health || exit 1
+ENTRYPOINT ["/usr/local/bin/abrial-api"]
