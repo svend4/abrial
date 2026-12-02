@@ -1,4 +1,5 @@
 use actix_web::{web, App, HttpServer, middleware, HttpResponse};
+use actix_cors::Cors;
 use sqlx::postgres::PgPoolOptions;
 use std::env;
 use tracing_subscriber;
@@ -42,6 +43,10 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(web::Data::new(pool.clone()))
             .wrap(middleware::Logger::default())
+            .wrap(Cors::default()
+                .allow_any_origin()
+                .allow_any_method()
+                .allow_any_header())
             .service(
                 web::scope("/api/v1")
                     // Health check
@@ -63,6 +68,30 @@ async fn main() -> std::io::Result<()> {
                             .route("", web::post().to(kb::create_kb))
                             .route("", web::get().to(kb::list_kb))
                             .route("/{id}", web::get().to(kb::read_kb))
+                    )
+
+                    // Relationships endpoints
+                    .service(
+                        web::scope("/relationships")
+                            .route("", web::post().to(relationships::create_relationship))
+                            .route("", web::get().to(relationships::list_relationships))
+                            .route("/{id}", web::get().to(relationships::read_relationship))
+                            .route("/{id}", web::put().to(relationships::update_relationship))
+                            .route("/{id}", web::delete().to(relationships::delete_relationship))
+                    )
+
+                    // Provenance endpoints
+                    .service(
+                        web::scope("/provenance")
+                            .route("/{fact_id}", web::get().to(provenance::get_provenance))
+                            .route("", web::post().to(provenance::create_provenance))
+                    )
+
+                    // Semantic search/query
+                    .service(
+                        web::scope("/knowledge")
+                            .route("/query", web::post().to(search::semantic_query))
+                            .route("/sync", web::post().to(sync::sync_state))
                     )
             )
     })
