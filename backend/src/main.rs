@@ -51,6 +51,14 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
     );
 }
 
+#[derive(serde::Serialize)]
+struct Health {
+    status: &'static str,
+    version: &'static str,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: time::OffsetDateTime,
+}
+
 async fn health(pool: web::Data<PgPool>) -> HttpResponse {
     let ready = matches!(
         actix_web::rt::time::timeout(
@@ -65,7 +73,11 @@ async fn health(pool: web::Data<PgPool>) -> HttpResponse {
     } else {
         (HttpResponse::ServiceUnavailable(), "unavailable")
     };
-    response.json(json!({"status": state, "version": env!("CARGO_PKG_VERSION"), "timestamp": chrono::Utc::now()}))
+    response.json(Health {
+        status: state,
+        version: env!("CARGO_PKG_VERSION"),
+        timestamp: time::OffsetDateTime::now_utc(),
+    })
 }
 
 async fn start() -> anyhow::Result<()> {
