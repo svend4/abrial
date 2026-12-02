@@ -1,0 +1,1102 @@
+<HTML XMLNS:V="urn:schemas-microsoft-com:vml" XMLNS:O="urn:schemas-microsoft-com:office:office" XMLNS:W="urn:schemas-microsoft-com:office:word" XMLNS="http://www.w3.org/TR/REC-html40">
+
+<HEAD>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=windows-1251">
+<META HTTP-EQUIV="Content-Language" CONTENT="ru">
+<META NAME="Generator" CONTENT="Microsoft FrontPage 6.0">
+<META NAME="Originator" CONTENT="Microsoft FrontPage 4.0">
+<META NAME="ProgId" CONTENT="FrontPage.Editor.Document">
+<TITLE>Описание ядра</TITLE>
+<meta name="Microsoft Theme" content="none, default">
+<meta name="Microsoft Border" content="tb">
+</HEAD>
+
+<BODY LANG="RU" STYLE="tab-interval:35.4pt"><!--msnavigation--><table border="0" cellpadding="0" cellspacing="0" width="100%"><tr><td>
+
+<a NAME="_top"></a>
+<table BORDER="1" WIDTH="100%" CELLSPACING="1" HEIGHT="37">
+  <tr>
+    <th ALIGN="left" NOWRAP VALIGN="middle" BGCOLOR="#000080" HEIGHT="33">
+    <font SIZE="5" COLOR="#FFFFFF"><strong>
+    <a HREF="ab://ab/D=&M=_HOME" TITLE="ab://ab/D=&amp;M=_HOME">
+    <img BORDER="1" SRC="A_logo.gif" WIDTH="32" HEIGHT="32" ALIGN="absmiddle"></a>&nbsp;
+    <b>Абриаль 3.0</b></strong></font></th>
+    <th ALIGN="center" NOWRAP VALIGN="middle" HEIGHT="33">
+    <a href="http://packin.ru/index.htm">http://packin.ru</a></th>
+    <th NOWRAP VALIGN="middle" HEIGHT="33"><a HREF="mailto:aleksandr@tochka.ru">
+    <b>А.И.Пацкин [mailto:aleksandr@tochka.ru]</b></a></th>
+  </tr>
+</table>
+<h1 ALIGN="center">
+Описание ядра</h1>
+<hr>
+
+</td></tr><!--msnavigation--></table><!--msnavigation--><table dir="ltr" border="0" cellpadding="0" cellspacing="0" width="100%"><tr><!--msnavigation--><td valign="top">
+<!--webbot bot="Navigation" S-Orientation="horizontal" S-Rendering="graphics" S-Type="siblings" B-Include-Home="FALSE" B-Include-Up="FALSE" startspan --><nobr>[&nbsp;<a href="abrisman.htm" target="">Язык&nbsp;программирования&nbsp;Абрис</a>&nbsp;]</nobr> <nobr>[&nbsp;<a href="abrisref.htm" target="">Примитивные&nbsp;операции&nbsp;Абриса</a>&nbsp;]</nobr> <nobr>[&nbsp;<a href="ddl.htm" target="">Язык&nbsp;представления&nbsp;данных</a>&nbsp;]</nobr> <nobr>[&nbsp;<a href="vr.htm" target="">Ассоциации</a>&nbsp;]</nobr> <nobr>[&nbsp;Описание&nbsp;ядра&nbsp;]</nobr> <nobr>[&nbsp;<a href="nuc-map.htm" target="">Схема&nbsp;ядра</a>&nbsp;]</nobr> <nobr>[&nbsp;<a href="rules.htm" target="">Правила.&nbsp;Продукционное&nbsp;программирование</a>&nbsp;]</nobr><!--webbot bot="Navigation" i-checksum="60326" endspan --><A NAME="_descriptor">
+<H1>
+</A><A NAME="_class"></A>Описание ядра</H1>
+<UL>
+ <LI><A HREF="#common_remarcs">Общие замечания.</A></li>
+ <LI><A HREF="#system_classes">Системные классы (класс CLASS).</A></li>
+ <LI><A HREF="#class_descript">Описания системных классов</A></li>
+ <LI><A HREF="#classes_categ">Категории классов (класс CATEG).</A></li>
+ <LI><A HREF="#asp_categ">Категории аспектов (класс ATYPE).</A></li>
+ <LI><A HREF="#relat_categ">Категории отношений (класс LTYPE).</A></li>
+ <LI><A HREF="#system_relats">Системные отношения (класс LINK).</A></li>
+ <LI><A HREF="#system_rel">Описание системных отношений.</A></li>
+ <LI><A HREF="#plot">Схема ядра</A></li>
+</UL>
+<H2><A NAME="common_remarcs">Общие замечания.</A></H2>
+<P>&nbsp;</P>
+<P>Ядром сети называются метаданные, служащие для
+описания метаданных. Ядро состоит из множества
+системных объектов и связей, появляющихся в сети в
+момент её инициализации и остающихся неизменными всё
+время работы с сетью.</P>
+<H2><A NAME="system_classes"></A>Системные классы (класс CLASS).</H2>
+
+<TABLE BORDER="1" CELLSPACING="0" CELLPADDING="3" STYLE="font-weight: bold" BGCOLOR="#C0C0C0">
+ <TR>
+  <TH STYLE="color: #FFFFFF" BGCOLOR="#000000">Имя класса</TH>
+  <TH STYLE="color: #FFFFFF" BGCOLOR="#000000">Назначение (содержание)
+  класса</TH>
+  <TH STYLE="color: #FFFFFF" BGCOLOR="#000000">Категория класса</TH>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_CLASS">CLASS</A></TD>
+  <TD>Дескрипторы классов</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_CATEG">CATEG</A></TD>
+  <TD>Категории классов</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_LINK">LINK</A></TD>
+  <TD>Дескрипторы отношений</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_LTYPE">LTYPE</A></TD>
+  <TD>Категории отношений</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_SLOT">SLOT</A></TD>
+  <TD>Дескрипторы аспектов</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_ATYPE">ATYPE</A></TD>
+  <TD>Категории аспектов</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_KEY">KEY_</A></TD>
+  <TD>Ключи отношений</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_INT">INT</A></TD>
+  <TD>Целые числа</TD>
+  <TD>VALUE</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_NUM">NUM</A></TD>
+  <TD>Действительные числа</TD>
+  <TD>VALUE</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_STR">STR</A></TD>
+  <TD>Символьные строки</TD>
+  <TD>VALUE</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_TOBJ">TOBJ</A></TD>
+  <TD>Всеобщий суперкласс для всех классов</TD>
+  <TD>SUPER</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#ALT">ALT</A></TD>
+  <TD>Альтернативы ассоциаций</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_COND">COND</A></TD>
+  <TD>Условия ассоциаций</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_VAR">VARI</A></TD>
+  <TD>Переменные ассоциаций</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_LITER">LITER</A></TD>
+  <TD>Контейнеры литералов (константных значений)</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_REF">REF</A></TD>
+  <TD>Ссылки на объекты в условиях/действиях</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#AMEM">AMEM</A></TD>
+  <TD>Суперкласс для членов условий ассоциаций</TD>
+  <TD>SUPER</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#RULE">RULE</A></TD>
+  <TD>Дескрипторы правил</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_RALT">RALT</A></TD>
+  <TD>Альтернативы правил</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_RCOND">RCOND</A></TD>
+  <TD>Условия ЛЧ и действия ПЧ правил</TD>
+  <TD>DATA</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_RVAR">RVAR</A></TD>
+  <TD>Переменные правил</TD>
+  <TD>ITEM</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#AVAL">AVAL</A></TD>
+  <TD>Суперкласс для значений-литералов</TD>
+  <TD>SUPER</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#ACOND">ACOND</A></TD>
+  <TD>Суперкласс для условий/действий ассоциаций и
+  правил</TD>
+  <TD>SUPER</TD>
+ </TR>
+ <TR>
+  <TD><A HREF="#cla_RARG">RARG</A></TD>
+  <TD>Суперкласс для членов условий/действий правил</TD>
+  <TD>SUPER</TD>
+ </TR>
+
+</TABLE>
+
+<H2><A NAME="class_descript"></A>Описания системных классов</H2>
+<H3><A NAME="ACOND">Класс ACOND</A></H3>
+<P>Этот суперкласс объединяет все общие свойства
+условий и действий составляющих ассоциации и правила.</P>
+<H3><A NAME="ALT">Класс ALT</A></H3>
+<P>Объекты класса представляют альтернативы
+ассоциаций, т.е. <B>AND</B>-группы условий объединенные
+подразумеваемым <B>OR</B>.</P>
+<H3><A NAME="AMEM"></A>Класс AMEM</H3>
+<P>Это абстрактный класс (не содержащий представителей)
+для членов условий в виртуальных отношениях. В него
+входят два класса: <B>VAR</B> - переменных и <B>REF</B> - ссылок.</P>
+<H3><A NAME="cla_ATYPE"></A>Класс ATYPE</H3>
+<P>Класс сущностей - категорий аспектов. Его
+представители - <A HREF="#_Категории_аспектов_(класс">дескрипторы
+категорий</A> аспектов - 4 штуки.</P>
+<H3><A NAME="AVAL">Класс AVAL</A></H3>
+<P>Суперкласс объединяющий все классы значений (категории
+<A HREF="glo.htm#values">VALUE</A>).</P>
+<H3><A NAME="cla_CATEG"></A>Класс CATEG</H3>
+<P>Класс сущностей - категорий классов. Его
+представители - <A HREF="#_Категории_классов_(класс">дескрипторы
+категорий классов</A> - 4 штуки.</P>
+<H3><A NAME="cla_CLASS"></A>Класс CLASS</H3>
+<P>Это <A HREF="glo.htm#_class">класс</A> сущностей - <A HREF="glo.htm#descriptor">дескрипторов</A>
+всех <A HREF="glo.htm#class">классов</A>. См. <A HREF="#_Системные_классы_(класс">таблицу
+представителей класса CLASS</A>.</P>
+<H3><A NAME="cla_COND"></A>Класс COND</H3>
+<P>Это класс неименованных структур - условий в
+виртуальных отношениях. Условия как бы &quot;состоят&quot;
+из одного <A HREF="#PRED">предиката</A> - представителя <A HREF="#_Класс_LINK">класса
+LINK</A>, и нескольких <A HREF="#MEMS">членов</A> - представителей
+абстрактного <A HREF="#_Класс_AMEM">класса AMEM</A>.</P>
+<H3><A NAME="cla_INT"></A>Класс INT</H3>
+<P>Это класс значений - целых чисел.</P>
+<H3><A NAME="cla_KEY"></A>Класс KEY_</H3>
+<P>Это класс структур, описателей-ключей для отношений/ассоциаций.
+Эти описатели связаны с входящими в их состав
+аспектами и со своими отношениями.</P>
+<H3><A NAME="cla_LINK"></A>Класс LINK</H3>
+<P>Это <A HREF="glo.htm#_class">класс</A> сущностей - <A HREF="glo.htm#descriptor">дескрипторов</A>
+всех <A HREF="glo.htm#relation">отношений</A>. См. <A HREF="#_Системные_отношения_(класс">таблицу
+представителей класса LINK</A>.</P>
+<H3><A NAME="cla_LITER">Класс LITER</A></H3>
+<P>Объекты-значения могут входить в условия/действия в
+виде аргументов, но входят туда не непосредственно, а в
+оболочке из <A HREF="glo.htm#struct">структур</A> этого класса.</P>
+<H3><A NAME="cla_LTYPE"></A>Класс LTYPE</H3>
+<P>Класс сущностей - категорий отношений. Его
+представители - <A HREF="#_Категории_отношений_(класс">дескрипторы
+категорий отношений</A> - 3 штуки.</P>
+<H3><A NAME="cla_NUM"></A>Класс NUM</H3>
+<P>Это класс значений - действительных чисел.</P>
+<H3><A NAME="cla_RALT">Класс RALT</A></H3>
+<P>Алтернативы (группы действий, соединенные
+подразумеваемым OR) для правил.</P>
+<H3><A NAME="cla_RARG">Класс RARG</A></H3>
+<P>Суперкласс для аргументов объектов RCOND.</P>
+<H3><A NAME="cla_RCOND">Класс RCOND</A></H3>
+<P>Это класс структур представляющих условия ЛЧ и
+действий ПЧ правил. Условия и действия работают по
+разному но формально устроены одинаково.</P>
+<H3><A NAME="cla_REF"></A>Класс REF</H3>
+<P>Это класс структур - <A HREF="#ROBJ">ссылок на объекты-константы</A>
+в отношениях.</P>
+<H3><A NAME="RULE">Класс RULE</A></H3>
+<P>Класс сущностей - описателей правил.</P>
+<H3><A NAME="cla_RVAR">Класс RVAR</A></H3>
+<P>Переменные в правилах. Переменные локально
+именуются внутри правила.</P>
+<H3><A NAME="cla_SLOT"></A>Класс SLOT</H3>
+<P>Это <A HREF="glo.htm#_class">класс</A> сущностей - <A HREF="glo.htm#descriptor">дескрипторов</A>
+всех <A HREF="glo.htm#aspect">аспектов</A>. Эти дескрипторы
+локально именуются в пределах своих отношений (ассоциаций).</P>
+<H3><A NAME="cla_STR"></A>Класс STR</H3>
+<P>Это класс значений - текстовых строчек.</P>
+<H3><A NAME="cla_TOBJ"></A>Класс TOBJ</H3>
+<P>Это особый абстрактный класс, являющийся всеобщим
+суперклассом. Всякий класс является его наследником.
+Поэтому если доменом некоторого аспекта является этот
+класс, то в соответствующих слотах связи может быть
+любой объект.</P>
+<H3><A NAME="cla_VAR"></A>Класс VARI</H3>
+<P>Это класс сущностей - переменных ассоциаций (виртуальных
+отношений) Переменные локально именуются внутри
+ассоциации. При нескольких альтернативах множество
+переменных ассоциации разбивается на
+непересекающиеся подмножества для альтернатив, т.е. в
+разных альтернативах не могут встретиться
+одноименные переменные.</P>
+<H2><A NAME="classes_categ"></A>Категории классов (класс CATEG).</H2>
+
+<TABLE BORDER="1" CELLSPACING="0" CELLPADDING="3" BGCOLOR="#C0C0C0">
+ <TR>
+  <TH>ITEM</TH>
+  <TD>Сущности или Именованные объекты</TD>
+ </TR>
+ <TR>
+  <TH>DATA</TH>
+  <TD>Структуры</TD>
+ </TR>
+ <TR>
+  <TH>SUPER</TH>
+  <TD>Суперклассы (абстрактные классы)</TD>
+ </TR>
+ <TR>
+  <TH>VALUE</TH>
+  <TD>Значения</TD>
+ </TR>
+
+</TABLE>
+
+<H2><A NAME="asp_categ"></A>Категории аспектов (класс ATYPE).</H2>
+
+<TABLE BORDER="1" CELLSPACING="0" CELLPADDING="3" BGCOLOR="#C0C0C0">
+ <TR>
+  <TH>UNIQ</TH>
+  <TD>Одиночные аспекты</TD>
+ </TR>
+ <TR>
+  <TH>SET</TH>
+  <TD>Множественные аспекты</TD>
+ </TR>
+ <TR>
+  <TH>LIST</TH>
+  <TD>Списочные аспекты</TD>
+ </TR>
+ <TR>
+  <TH>TARGET</TH>
+  <TD>Результирующие аспекты</TD>
+ </TR>
+
+</TABLE>
+
+<H2><A NAME="relat_categ"></A> Категории отношений (класс LTYPE).</H2>
+
+<TABLE BORDER="1" CELLSPACING="0" CELLPADDING="3" BGCOLOR="#C0C0C0">
+ <TR>
+  <TH>PRIM</TH>
+  <TD>Примитивные ассоциации, функции и операции</TD>
+ </TR>
+ <TR>
+  <TH>REAL</TH>
+  <TD>Реальные отношения</TD>
+ </TR>
+ <TR>
+  <TH>VIRT</TH>
+  <TD>Ассоциации и события</TD>
+ </TR>
+
+</TABLE>
+
+<H2><A NAME="system_relats"></A>Системные отношения (класс LINK).</H2>
+
+<TABLE BORDER="2" CELLSPACING="1" CELLPADDING="1" BGCOLOR="#C0C0C0" WIDTH="743" STYLE="font-weight: bold">
+ <THEAD>
+  <TR>
+   <TH ROWSPAN="2">Имя отношения</TH>
+   <TH ROWSPAN="2">Назначение отношения</TH>
+   <TH COLSPAN="4">Домены и <A HREF="#z1">категории<SUP>*</SUP></A> аспектов</TH>
+  </TR>
+  <TR>
+   <TD COLSPAN="2">№ 1</TD>
+   <TD COLSPAN="2">№2</TD>
+  </TR>
+  <TR>
+   <TH COLSPAN="6" ALIGN="center">Отношения-свойства классов</TH>
+  </TR>
+  <TR>
+   <TD WIDTH="128"><A HREF="#NAME">NAME</A></TD>
+   <TD>Словарь представителей класса (3 аспекта<A HREF="#z2">**</A>)</TD>
+   <TD>CLASS</TD>
+   <TD>S</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#DOMAIN">DOMAIN</A></TD>
+   <TD>Связь атрибут-домен</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>CLASS</TD>
+   <TD>L</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#ISA">ISA</A></TD>
+   <TD>Наследование классов</TD>
+   <TD>CLASS</TD>
+   <TD>L</TD>
+   <TD>CLASS</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#categ">CATEG</A></TD>
+   <TD>Категория класса</TD>
+   <TD>CLASS</TD>
+   <TD>U</TD>
+   <TD>CATEG</TD>
+   <TD>L</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#ROOTATR">ROOTATR</A></TD>
+   <TD>Порождающий аспект класса (для таблиц)</TD>
+   <TD>CLASS</TD>
+   <TD>U</TD>
+   <TD>SLOT</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#BODYATR">BODYATR</A></TD>
+   <TD>Аспект - содержимое класса (для таблиц)</TD>
+   <TD>CLASS</TD>
+   <TD>U</TD>
+   <TD>SLOT</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#GENLNK">GENLNK</A></TD>
+   <TD>Именующее отношение класса</TD>
+   <TD>CLASS</TD>
+   <TD>U</TD>
+   <TD>LINK</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TH COLSPAN="6" ALIGN="center">Отношения свойств отношений</TH>
+  </TR>
+  <TR>
+   <TD><A HREF="#LTYPE">LTYPE</A></TD>
+   <TD>Категория отношения</TD>
+   <TD>LINK</TD>
+   <TD>U</TD>
+   <TD>LTYPE</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#NAME">ANAME</A></TD>
+   <TD>Словарь аспектов отношения (3 аспекта<A HREF="#z2">**</A>)</TD>
+   <TD>LINK</TD>
+   <TD>L</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#SL_LK">SL_LK</A></TD>
+   <TD>Аспекты отношения по порядку</TD>
+   <TD>LINK</TD>
+   <TD>L</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#LKEY">KEYS</A></TD>
+   <TD>Ключи отношения</TD>
+   <TD>LINK</TD>
+   <TD>S</TD>
+   <TD>KEY_</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TH COLSPAN="6" ALIGN="center">Отношения свойств аспектов</TH>
+  </TR>
+  <TR>
+   <TD><A HREF="#ATYPE">ATYPE</A></TD>
+   <TD>Категория аспекта</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>ATYPE</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#HOLD">HOLD</A></TD>
+   <TD>Признак аспектов владеющих объектом</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>-----</TD>
+   <TD>&nbsp;</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#POLY">POLY</A></TD>
+   <TD>Признак полиморфных аспектов</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>-----</TD>
+   <TD>&nbsp;</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#LOCAL">LOCAL</A></TD>
+   <TD>Признак локально выбираемых аспектов</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>-----</TD>
+   <TD>&nbsp;</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#LOCAL">SOUR</A></TD>
+   <TD>Признак исходных аспектов</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>-----</TD>
+   <TD>&nbsp;</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#TITLE">TITLE</A></TD>
+   <TD>Заголовок аспектного столбца</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#TITLR">TITLR</A></TD>
+   <TD>Заголовок объектного столбца</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#MASK">MASK</A></TD>
+   <TD>Формат ввода атрибутных значений</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#NO_TXT">NO_TXT</A></TD>
+   <TD>Текст, заменяющий пустые ячейки таблиц</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#WIDE">WIDE</A></TD>
+   <TD>Ширина атрибутного столбца</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>INT</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#WIDER">WIDER</A></TD>
+   <TD>Ширина аспектного столбца</TD>
+   <TD>SLOT</TD>
+   <TD>U</TD>
+   <TD>INT</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TH COLSPAN="6">Отношения, обеспечивающие вычислительную
+   модель</TH>
+  </TR>
+  <TR>
+   <TD><A HREF="#VARS">VARS</A></TD>
+   <TD>Переменные виртуального аспекта</TD>
+   <TD>SLOT</TD>
+   <TD>L</TD>
+   <TD>VAR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#NAME">VNAME</A></TD>
+   <TD>Словарь переменных ассоциации (3 аспекта<A HREF="#z2">**</A>)</TD>
+   <TD>LINK</TD>
+   <TD>L</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#NAME">RVARS</A></TD>
+   <TD>Словарь переменных правила (3 аспекта<A HREF="#z2">**</A>)</TD>
+   <TD>LINK</TD>
+   <TD>L</TD>
+   <TD>STR</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#_Отношение_CONDS">CONDS</A></TD>
+   <TD>Условия виртуального отношения</TD>
+   <TD>LINK</TD>
+   <TD>S</TD>
+   <TD>COND</TD>
+   <TD>U</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#PRED">PRED</A></TD>
+   <TD>Отношение-предикат условия</TD>
+   <TD>COND</TD>
+   <TD>U</TD>
+   <TD>LINK</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#MEMS">MEMS</A></TD>
+   <TD>Члены условия</TD>
+   <TD>COND</TD>
+   <TD>L</TD>
+   <TD>AMEM</TD>
+   <TD>S</TD>
+  </TR>
+  <TR>
+   <TD><A HREF="#ROBJ">ROBJ</A></TD>
+   <TD>Указатель на объект-константу</TD>
+   <TD>AMEM</TD>
+   <TD>U</TD>
+   <TD>TOBJ</TD>
+   <TD>S</TD>
+  </TR>
+ </THEAD>
+
+</TABLE>
+
+Примечания: <B>(*)</B> <A NAME="z1">Категории аспектов</A>: <B>U-UNIQ,
+S-SET, L-LIST</B>
+<P><A NAME="z2"><B>(**)</B></A> Именующие отношения <B>NAME, ANAME, VNAME RVARS</B>
+имеют по три аспекта, аспект №3 имеет категорию <B>U,</B> и
+домен формально <B>TOBJ, SLOT VARI RVAR </B>соответственно.</P>
+<HR>
+<H2><A NAME="system_rel"></A>Описание системных отношений.</H2>
+<H3><A NAME="basic_rels">Отношения, описывающие структуру сети.</A></H3>
+<H3 STYLE="margin-left:0cm">Отношение <A NAME="categ"><B>CATEG</B></A></H3>
+<P>Формат:</P>
+<P><B>CATEG:<A HREF="ddl.htm#rel_defin">LINK</A>(CAT1:&amp;CLASS,CAT2:(&amp;CATEG))</B></P>
+<P>Это отношение задаёт категорию класса, категория
+выбирается из класса <B>CATEG</B>. Если категория не задана,
+для класса по умолчанию предполагается категория <B>ITEM</B>.</P>
+<H3>Отношение <A NAME="DOMAIN"><B>DOMAIN</B></A>.</H3>
+<P>Формат:</P>
+<P><B>DOMAIN:<A HREF="ddl.htm#rel_defin">LINK</A>(DOMAIN:&amp;SLOT,ATTRIBS:(&amp;CLASS))</B></P>
+<P>Это отношение связывает класс домен с его аспектами -
+атрибутами. Для каждого аспекта указание домена
+обязательно. Класс может не иметь собственных
+атрибутов, (однако, если он не наследует атрибутов от
+суперклассов, то от такого класса мало пользы).</P>
+<H3><A NAME="ISA">Отношение </A><B>ISA</B></H3>
+<P>Формат:</P>
+<P><B>ISA:<A HREF="ddl.htm#rel_defin">LINK</A>(ISA:(&amp;CLASS),BASE_FOR:{&amp;CLASS})</B></P>
+<P>Это отношение связывает классы в структуру
+наследования. Если задано <B>ISA(A,B)</B> это значит, что
+класс <B>A</B> &nbsp;наследует от класса <B>B</B> все его
+атрибуты (вместе с теми, который класс <B>B</B>
+унаследовал сам от своих суперклассов). В указанном
+отношении наследующий класс называется <B><A HREF="glo.htm#derived_class">наследником</A></B>,
+а второй класс - <B><A HREF="glo.htm#ancestor_class">предком</A></B>.</P>
+<H3 STYLE="margin-left:0cm"><A NAME="NAME">Отношение </A><B>NAME</B>.</H3>
+<P>Формат:</P>
+<P><B>NAME:<A HREF="ddl.htm#rel_defin">LINK</A>(ITEMS:{&amp;CLASS},NAME_OF:STR,CLASS:TOBJ)</B></P>
+<P>Это трехместное отношение играет особую роль в
+системе. Оно связывает классы категории <B>ITEM</B> с их
+представителями и именами этих представителей. 1-й
+слот связи <B>NAME</B> связан с классом, 2-й - связан со
+строковым объектом, представляющим имя, а третий слот
+связан с объектом представителем класса. Фактически
+отношение NAME представляет собой множество словарей
+для объектов глобально доступных классов.</P>
+<H3><A NAME="GENLNK">Отношение </A><B>GENLNK</B></H3>
+<P>Формат:</P>
+<P><B>GENLK:<A HREF="ddl.htm#rel_defin">LINK</A>(GENLK:&amp;CLASS,GENCL:&amp;LINK)</B></P>
+<P>Это отношение задаёт для локального класса его
+именующее отношение. Локально доступные классы имеют
+именующее отношение, которое используется для этих
+классов вместо <A HREF="#NAME">NAME</A>. Именующее отношение
+должно иметь тот же формат, что и <A HREF="#NAME">NAME</A>. Доменом
+его 1-го аспекта должен быть &quot;старший&quot; класс,
+объекты которого содержат словари для локального
+класса. (Например, для класса Улица &quot;старшим&quot;
+классом может быть Город). Домен 2-го аспекта - класс <B>STR</B>
+(для имен). Доменом третьего аспекта должен быть тот же
+локальный класс, для которого это отношение является
+именующим.</P>
+<H3><A NAME="LTYPE">Отношение </A><B>LTYPE</B></H3>
+<P>Формат:</P>
+<P><B>LTYPE:<A HREF="ddl.htm#rel_defin">LINK</A>(LTYPE:LINK,LTYPE_OF:{&amp;LTYPE})</B></P>
+<P>Это отношение задаёт категорию отношения.
+Категорией отношений могут быть три объекта из
+одноименного класса <B>LTYPE</B>:<B>PRIM</B>, <B>REAL</B>, <B>VIRT</B>. По
+умолчанию категория нового отношения равна <B>REAL</B>.
+Отношения <B>REAL</B> настоящие, в том смысле, что для них
+фактически существуют связи (факты) в базе данных (в
+сети). Отношения оставшихся двух категорий
+вычисляются тем или иным образом.</P>
+<H3><A NAME="SL_LK">Отношение</A> <B>SL_LK</B></H3>
+<P>Формат:<B>SL_LK:<A HREF="ddl.htm#rel_defin">LINK</A>(LINK_SLOTS:(&amp;LINK),SLOT_LINK:SLOT)</B></P>
+<P>Данное отношение связывает дескриптор отношения со
+списком дескрипторов его аспектов. Каждый аспект
+должен принадлежать к некоторому отношению. Каждое
+отношение должно иметь хотя бы один аспект.</P>
+<H3><A NAME="LKEY">Отношение </A><B>KEYS</B></H3>
+<P><B>KEYS:<A HREF="ddl.htm#rel_defin">LINK</A>(KEYS:(&amp;LINK),RELAT:&amp;KEY_)</B></P>
+<P>Данное отношение связывает дескриптор отношения со
+списком дескрипторов<SPAN STYLE="mso-spacerun: yes">&nbsp; </SPAN>его
+ключей.</P>
+<H3><A NAME="SKEY">Отношение </A><B>ASPKEY</B></H3>
+<P>Формат:</P>
+<P><B>ASPKEY:<A HREF="ddl.htm#rel_defin">LINK</A>(ASPKEY:{&amp;SLOT},KEYASP:(&amp;KEY_))</B></P>
+<P>Это отношение связывает дескриптор ключа с
+дескрипторами составляющих этот ключ аспектов. Аспект
+может входить в два ключа, хотя это довольно редкий
+случай.</P>
+<H3><A NAME="ATYPE">Отношение </A><B>ATYPE</B></H3>
+<P>Формат:</P>
+<P><B>ATYPE:<A HREF="ddl.htm#rel_defin">LINK</A>(ATYPE:&amp;SLOT,TYPE_OF:{&amp;ATYPE})</B></P>
+<P>Это отношение задает категорию аспекта. По умолчанию
+категорией аспекта считается категория <B>SET</B>.</P>
+<H3><A NAME="HOLD">Отношение </A><B>HOLD</B></H3>
+<P>Формат:</P>
+<P><B>HOLD:<A HREF="ddl.htm#rel_defin">LINK</A>(HOLD:&amp;SLOT)</B></P>
+<P>Унарное отношение<B> HOLD</B>, отмечает соответствующим
+признаком дескрипторы аспектов, владеющих объектами.
+При удалении связи, все объекты, соединенные со
+слотами аспектов, имеющих этот признак, также
+автоматически удаляются. Это значит, что объекты через
+такие слоты соединяются со своими объектами &quot;хозяевами&quot;,
+частями которых они являются.</P>
+<H3><A NAME="POLY">Отношение </A><B>POLY</B></H3>
+<P>Формат:</P>
+<P><B>POLY:<A HREF="ddl.htm#rel_defin">LINK</A>(POLY:&amp;SLOT)</B></P>
+<P>Унарное отношение <B>POLY </B>задаёт признак полиморфных
+аспектов. Полиморфными считаются аспекты могущие
+принадлежать объектам нескольких классов. Эти классы
+должны быть наследниками домена данного аспекта. Если
+домен аспекта принадлежит категории <B>SUPER</B>, то этот
+аспект считается полиморфным по умолчанию.</P>
+<H3><A NAME="LOCAL">Отношение LOCAL</A></H3>
+<P>Формат: <B>LOCAL:<A HREF="ddl.htm#rel_defin">LINK</A>(LOCAL:&amp;SLOT)</B></P>
+<P>Унарное отношение <B>LOCAL</B>, отмечает соответствующим
+признаком дескрипторы локально выбираемых аспектов.</P>
+<HR>
+<H2>Отношения, поддерживающие интерфейс пользователя.</H2>
+<H3><A NAME="TITLE">Отношение </A><B>TITLE</B></H3>
+<P>Формат:</P>
+<P><B>TITLE:<A HREF="ddl.htm#rel_defin">LINK</A>(TITLE:&amp;SLOT,TITLE_OF:STR)</B></P>
+<P>Это отношение задаёт текстовую строку - заголовок
+аспектного столбца таблицы для данного аспекта. По
+умолчанию для заголовка используется имя аспекта.</P>
+<H3><A NAME="TITLR">Отношение </A><B>TITLR</B></H3>
+<P>Формат:</P>
+<P><B>TITLR:<A HREF="ddl.htm#rel_defin">LINK</A>(TITLER:&amp;SLOT,TITLEROF:STR)</B></P>
+<P>Это отношение задаёт текстовую строку - заголовок
+объектного столбца таблицы для данного аспекта. По
+умолчанию для заголовка используется имя аспекта.</P>
+<H3><A NAME="WIDE">Отношение </A><B>WIDE</B></H3>
+<P>Формат:</P>
+<P><B>WIDE:<A HREF="ddl.htm#rel_defin">LINK</A>(WIDE:&amp;SLOT,WIDE_OF:INT)</B></P>
+<P>Это отношение задаёт ширину <I>аспектного</I>
+ столбца таблицы для данного аспекта. При
+корректировке ширины столбца пользователем с помощью
+мыши, установленная ширина запоминается в значении
+данного свойства, и потом при сохранении сети в файле
+базы данных запоминается там до следующего сеанса.</P>
+<H3><A NAME="WIDER">Отношение </A><B>WIDER</B></H3>
+<P>Формат:</P>
+<P><B>WIDER:<A HREF="ddl.htm#rel_defin">LINK</A>(WIDER:&amp;SLOT,WIDER_OF:INT)</B></P>
+<P>Это отношение задаёт ширину <I>объектного</I>
+ столбца таблицы для данного аспекта. Используется
+аналогично <B>WIDE.</B></P>
+<H3>&nbsp;<A NAME="MASK">Отношение </A><B>MASK</B></H3>
+<P>Формат:</P>
+<P><B>MASK:<A HREF="ddl.htm#rel_defin">LINK</A>(MASK:&amp;SLOT,MASK_OF:STR)</B></P>
+<P>Это отношение задаёт текстовую строку - формат для
+вводимого значения простого аспекта. Простой аспект,
+это одиночный аспект бинарного отношения. Например,
+аспект <B>MASK</B> является простым.</P>
+<H3><A NAME="NO_TXT">Отношение </A><B>NO_TXT</B></H3>
+<P>Формат:</P>
+<P><B>NO_TXT:<A HREF="ddl.htm#rel_defin">LINK</A>(NO_TXT:&amp;SLOT,NO_TXT_OF:STR)</B></P>
+<P>Это отношение задаёт текстовую строку, выводимую по
+умолчанию в клетках таблицы соответствующих пустому
+значению аспекта. Например, может быть задано <B>NO_TXT(Жена,&quot;Холост&quot;)</B></P>
+<H3><A NAME="BODYATR">Отношение </A><B>BODYATR</B></H3>
+<P>Формат:</P>
+<P><B>BODYATR:<A HREF="ddl.htm#rel_defin">LINK</A>(BODYATR:&amp;CLASS,BODY_OF:{SLOT})</B></P>
+<P>Это отношение задаёт для некоторого класса аспект <B>содержимого</B>.
+Когда у класса есть аспект содержимого, меняет своё
+поведение таблица просмотра: если в главной таблице
+просматриваются объекты данного класса и выбран
+объектный столбец, то в таблице просмотра
+показывается содержание аспекта содержимого.
+Например, в главной таблице мы можем выбирать
+заголовки разделов помощи (help), а в таблице просмотра
+будут показываться сами эти разделы, если сделать
+соответствующий аспект аспектом <B>содержимого</B> для
+класса &quot;Заголовок help-а&quot;.</P>
+<H3><A NAME="ROOTATR">Отношение <B>ROOTATR</B></A></H3>
+<P>Формат:</P>
+<P><B>ROOTATR:<A HREF="ddl.htm#rel_defin">LINK</A>(ROOTATR:&amp;CLASS,ROOT_OF:{SLOT})</B></P>
+<P>Это отношение задаёт для некоторого класса так
+называемый <B>порождающий</B> аспект. Когда у некоторого
+класса есть такой аспект, меняется реакция на клавишу
+Esc при просмотре таблицы состоящей из представителей
+этого класса. При этом происходит переход по
+порождающему аспекту к старшему объекту, взамен
+обычной реакции на клавишу Esc.</P>
+<HR>
+<H3><A NAME="COMP_MODEL_REL">Отношения, поддерживающие
+вычислительную модель.</A></H3>
+<P>Это отношения (<B>CONDS, MEMS, PRED, ROBJ, VARS</B>) а также
+примитивные ассоциации.</P>
+<H3><A NAME="_Отношение_CONDS">Отношение CONDS</A></H3>
+<P>Формат:</P>
+<P><B>CONDS:<A HREF="ddl.htm#rel_defin">LINK</A>(CONDS:{&amp;LINK},COND_OF:COND)</B></P>
+<P>Это отношение связывает дескриптор виртуального
+отношения с его условиями.</P>
+<H3><A NAME="MEMS">Отношение </A><SPAN>MEMS</SPAN></H3>
+<P>Формат:</P>
+<P><B>MEMS:<A HREF="ddl.htm#rel_defin">LINK</A>(MEMS:(&amp;COND),MEMB_OF:{AMEM})</B></P>
+<P>Это отношение связывает условие виртуального
+отношения с его членами.</P>
+<H3><A NAME="PRED"></A>Отношение PRED</H3>
+<P>Формат:</P>
+<P><B>PRED:<A HREF="ddl.htm#rel_defin">LINK</A>(PRED:&amp;COND,PRED_OF:{&amp;LINK})</B></P>
+<P>Это отношение связывает условие виртуального
+отношения с дескриптором отношения-предиката, т.е. с
+типом этого условия.</P>
+<H3><A NAME="ROBJ"></A>Отношение ROBJ</H3>
+<P>Формат:</P>
+<P><B>ROBJ:<A HREF="ddl.htm#rel_defin">LINK</A>(REF:&amp;AMEM,REF_OF:{&amp;TOBJ})</B></P>
+<P>Это отношение связывает член условия виртуального
+отношения - ссылку с тем объектом, на который она
+ссылается. Связь с этим объектом нужна только для
+объектов класса <B>REF</B>, но аспект распространяется и на
+<B>VAR</B>, для того чтобы в таблице членов условия был
+виден аспект <B>REF</B>.</P>
+<H3><A NAME="VARS"></A>Отношение VARS</H3>
+<P>Формат:</P>
+<P><B>VARS:<A HREF="ddl.htm#rel_defin">LINK</A>(VARS:(&amp;SLOT),VAR_OF:VAR)</B></P>
+<P>Это отношение связывает аспект-параметр
+виртуального отношения с соответствующими ему
+переменными.</P>
+<HR>
+<H3><A NAME="REL_FORMATS">Форматы всех системных классов
+отношений.</A></H3>
+<P>Ниже приводится описание ядра на языке
+представления знаний. При сохранении базы данных это
+описание пропускается. При загрузке - добавляется
+автоматически.</P>
+<P><B>CLASS:CLASS(NAME\ITEMS,CATEG\CAT1,DOMAIN\ATTRIBS,&nbsp; ISA\ISA,ISA\BASE_FOR,BODYATR\BODYATR,
+ROOTATR\ROOTATR,GENLK\GENLK)<BR>
+ TOBJ:CLASS(NAME\CLASS,SET\SET1,SET\SET2,LET\LET1,LET\LET2,<BR>
+  &nbsp;&nbsp; INT\INT1,NUM\NUM1,STR\STR1,TOINT\TOINT1,TOINT\TOINT2,<BR>
+   &nbsp;&nbsp; TONUM\TONUM1,TONUM\TONUM2,TOSTR\TOSTR1,TOSTR\TOSTR2,ROBJ\REF_OF)<BR>
+    INT:CLASS(WIDE\WIDE_OF,WIDER\WIDER_OF,NE\NE1,NE\NE2,<BR>
+     &nbsp;&nbsp;&nbsp; GE\GE1,GE\GE2,LE\LE1,LE\LE2,LT\LT1,LT\LT2,GT\GT1,GT\GT2,<BR>
+      &nbsp;&nbsp;&nbsp; EQ\EQ1,EQ\EQ2,ADD\ADD1,ADD\ADD2,DIV\DIV1,DIV\DIV2,<BR>
+       &nbsp;&nbsp;&nbsp; MUL\MUL1,MUL\MUL2,SUB\SUB1,SUB\SUB2,INT\INT2,NUM\NUM2)<BR>
+        LINK:CLASS(ANAME\ASPECTS,SL_LK\LINK_SLOTS,LKEY\LKEY,<BR>
+         &nbsp;&nbsp;&nbsp; KEYS\KEYS,VNAME\VARIABLES,LTYPE\LTYPE,GENLK\GENCL,<BR>
+          &nbsp;&nbsp; ALTS\ALTS,PRED\PRED_OF,CONDS\CONDS,RPRED\RULES)<BR>
+           NUM:CLASS()<BR>
+            SLOT:CLASS(DOMAIN\DOMAIN,ANAME\ASPOFLK, ATYPE\ATYPE,<BR>
+             &nbsp;&nbsp; HOLD\HOLD,POLY\POLY,SL_LK\SLOT_LINK,SKEY\SKEY,<BR>
+              &nbsp;&nbsp; ASPKEY\ASPKEY,SOUR\SOUR,VARIS\VARIS,TITLE\TITLE,<BR>
+               &nbsp;&nbsp; TITLR\TITLER,MASK\MASK,NO_TXT\NO_TXT, WIDE\WIDE,WIDER\WIDER,<BR>
+                &nbsp;&nbsp; LOCAL\LOCAL,BODYATR\BODY_OF,ROOTATR\ROOT_OF,VARS\VARS,<BR>
+                 &nbsp;&nbsp; GENLK=ANAME)<BR>
+                  STR:CLASS(NAME\NAME_OF,ANAME\ANAM2,TITLE\TITLE_OF,<BR>
+                   &nbsp;&nbsp; TITLR\TITLEROF,MASK\MASK_OF,NO_TXT\NO_TXT_OF,<BR>
+                    &nbsp;&nbsp; VNAME\VNAM2,CAT\CAT1,CAT\CAT2,STR\STR2,RVARS\VNAME)<BR>
+                     ATYPE:CLASS(ATYPE\TYPE_OF)<BR>
+                      AKEY:CLASS()<BR>
+                       KEY_:CLASS(KEYS\RELAT,ASPKEY\KEYASP)<BR>
+                        KEY:CLASS(SKEY\KSLOT,LKEY\KLINK)<BR>
+                         CATEG:CLASS(CATEG\CAT2)<BR>
+                          AMEM:CLASS(MEMS\MEMB_OF)<BR>
+                           COND:CLASS(CONDI\COND_ALT,PRED\PRED,MEMS\MEMS,CONDS\COND_OF)<BR>
+                            LTYPE:CLASS(LTYPE\LTYPE_OF)<BR>
+                             REF:CLASS(ROBJ\REF)<BR>
+                              VAR:CLASS(VARS\VAR_OF)<BR>
+                               VARI:CLASS(VARIS\VAR_OF,VNAME\VAR_OF_REL,
+                               ALVA\VAR_OF_ALT,GENLK=VNAME)<BR>
+                                ALT:CLASS(ALTS\ALT_OF,ALVA\ALTVARS,CONDI\CONDI)<BR>
+                                 AVAL:CLASS(LVAL\VAL_OF_LIT)<BR>
+                                  LITER:CLASS(LVAL\LIT_VALUE)<BR>
+                                   ACOND:CLASS(NEG\NEG,ONCE\ONCE,REP\REP)<BR>
+                                    RARG:CLASS(RARGS\COND)<BR>
+                                     RALT:CLASS(RALTS\RULE,RACTS\ACTS)<BR>
+                                      RCOND:CLASS(RCONDS\RULE,RARGS\ARGS,RPRED\PRED,RACTS\ALT)<BR>
+                                       RULE:CLASS(RCONDS\RCONDS,RALTS\RALTS,RVARS\VARS)<BR>
+                                        RVAR:CLASS(RVARS\RULE,GENLK=RVARS)<BR>
+                                         ANAME:LINK(ASPECTS:{&amp;LINK},ANAM2:[STR],ASPOFLK:SLOT)<BR>
+                                          ATYPE:LINK(ATYPE:&amp;SLOT,TYPE_OF:{&amp;ATYPE})<BR>
+                                           BODYATR:LINK(BODYATR:&amp;CLASS,BODY_OF:{SLOT})<BR>
+                                            CATEG:LINK(CAT1:&amp;CLASS,CAT2:(&amp;CATEG))<BR>
+                                             DOMAIN:LINK(DOMAIN:&amp;SLOT,ATTRIBS:(&amp;CLASS))<BR>
+                                              GENLK:LINK(GENLK:&amp;CLASS,GENCL:&amp;LINK)<BR>
+                                               HOLD:LINK(HOLD:&amp;SLOT)<BR>
+                                                ISA:LINK(ISA:(&amp;CLASS),BASE_FOR:{&amp;CLASS})<BR>
+                                                 LKEY:LINK(LKEY:(&amp;LINK),KLINK:&amp;KEY)<BR>
+                                                  KEYS:LINK(KEYS:(&amp;LINK),RELAT:&amp;KEY_)<BR>
+                                                   ASPKEY:LINK(ASPKEY:{&amp;SLOT},KEYASP:(&amp;KEY_))<BR>
+                                                    SKEY:LINK(SKEY:{&amp;SLOT},KSLOT:(&amp;KEY))<BR>
+                                                     LOCAL:LINK(LOCAL:&amp;SLOT)<BR>
+                                                      MASK:LINK(MASK:&amp;SLOT,MASK_OF:STR)<BR>
+                                                       MEMS:LINK(MEMS:(&amp;COND),MEMB_OF:{AMEM})<BR>
+                                                        NAME:LINK(ITEMS:{&amp;CLASS},NAME_OF:[STR],CLASS:TOBJ)<BR>
+                                                         NEG:LINK(NEG:&amp;ACOND)<BR>
+                                                          NO_TXT:LINK(NO_TXT:&amp;SLOT,NO_TXT_OF:STR)<BR>
+                                                           ONCE:LINK(ONCE:&amp;ACOND)<BR>
+                                                            POLY:LINK(POLY:&amp;SLOT)<BR>
+                                                             REP:LINK(REP:&amp;ACOND)<BR>
+                                                              ROOTATR:LINK(ROOTATR:&amp;CLASS,ROOT_OF:{SLOT})<BR>
+                                                               SL_LK:LINK(LINK_SLOTS:(&amp;LINK),SLOT_LINK:SLOT)<BR>
+                                                                SOUR:LINK(SOUR:&amp;SLOT)<BR>
+                                                                 TITLE:LINK(TITLE:&amp;SLOT,TITLE_OF:STR)<BR>
+                                                                  TITLR:LINK(TITLER:&amp;SLOT,TITLEROF:STR)<BR>
+                                                                   WIDE:LINK(WIDE:&amp;SLOT,WIDE_OF:INT)<BR>
+                                                                    WIDER:LINK(WIDER:&amp;SLOT,WIDER_OF:INT)<BR>
+                                                                     VARS:LINK(VARS:(&amp;SLOT),VAR_OF:VAR)<BR>
+                                                                      PRED:LINK(PRED:&amp;COND,PRED_OF:{&amp;LINK})<BR>
+                                                                       CONDS:LINK(CONDS:{&amp;LINK},COND_OF:COND)<BR>
+                                                                        ROBJ:LINK(REF:&amp;REF,REF_OF:{&amp;TOBJ})<BR>
+                                                                         LTYPE:LINK(LTYPE:LINK,LTYPE_OF:{&amp;LTYPE})<BR>
+                                                                          VNAME:LINK(VARIABLES:{&amp;LINK},VNAM2:[STR],VAR_OF_REL:VARI)<BR>
+                                                                           VARIS:LINK(VARIS:(&amp;SLOT),VAR_OF:&amp;VARI)<BR>
+                                                                            ALTS:LINK(ALTS:(&amp;LINK),ALT_OF:ALT)<BR>
+                                                                             ALVA:LINK(ALTVARS:{&amp;ALT},VAR_OF_ALT:&amp;VARI)<BR>
+                                                                              LVAL:LINK(LIT_VALUE:&amp;LITER,VAL_OF_LIT:AVAL)<BR>
+                                                                               CONDI:LINK(CONDI:{&amp;ALT},COND_ALT:COND)<BR>
+                                                                                RCONDS:LINK(RCONDS:{&amp;RULE},RULE:RCOND)<BR>
+                                                                                 RALTS:LINK(RALTS:(&amp;RULE),RULE:RALT)<BR>
+                                                                                  RVARS:LINK(VARS:{&amp;RULE},VNAME:[STR],RULE:RVAR)<BR>
+                                                                                   RARGS:LINK(ARGS:(&amp;RCOND),COND:{RARG})<BR>
+                                                                                    RPRED:LINK(PRED:&amp;RCOND,RULES:{&amp;LINK})<BR>
+                                                                                     RACTS:LINK(ACTS:(&amp;RALT),ALT:RCOND)<BR>
+                                                                                      ADD:LINK(ADD1:[*INT],ADD2:*INT)<BR>
+                                                                                       CAT:LINK(CAT1:[*STR],CAT2:*STR)<BR>
+                                                                                        SET:LINK(SET1:[&amp;TOBJ],SET2:*TOBJ)<BR>
+                                                                                         DIV:LINK(DIV1:[*INT],DIV2:*INT)<BR>
+                                                                                          EQ:LINK(EQ1:*INT,EQ2:*INT)<BR>
+                                                                                           GE:LINK(GE1:*INT,GE2:*INT)<BR>
+                                                                                            GT:LINK(GT1:*INT,GT2:*INT)<BR>
+                                                                                             INT:LINK(INT1:[&amp;TOBJ],INT2:*INT)<BR>
+                                                                                              LE:LINK(LE1:*INT,LE2:*INT)<BR>
+                                                                                               LET:LINK(LET1:[*TOBJ],LET2:*TOBJ)<BR>
+                                                                                                LT:LINK(LT1:*INT,LT2:*INT)<BR>
+                                                                                                 MUL:LINK(MUL1:[*INT],MUL2:*INT)<BR>
+                                                                                                  NE:LINK(NE1:*INT,NE2:*INT)<BR>
+                                                                                                   NUM:LINK(NUM1:[&amp;TOBJ],NUM2:*INT)<BR>
+                                                                                                    STR:LINK(STR1:[&amp;TOBJ],STR2:*STR)<BR>
+                                                                                                     SUB:LINK(SUB1:[*INT],SUB2:*INT)<BR>
+                                                                                                      TOINT:LINK(TOINT1:[*TOBJ],TOINT2:*TOBJ)<BR>
+                                                                                                       TONUM:LINK(TONUM1:[*TOBJ],TONUM2:*TOBJ)<BR>
+                                                                                                        TOSTR:LINK(TOSTR1:[*TOBJ],TOSTR2:*TOBJ)<BR>
+                                                                                                         SET:ATYPE<BR>
+                                                                                                          LIST:ATYPE<BR>
+                                                                                                           UNIQ:ATYPE<BR>
+                                                                                                            TARGET:ATYPE<BR>
+                                                                                                             REAL:LTYPE<BR>
+                                                                                                              VIRT:LTYPE<BR>
+                                                                                                               PRIM:LTYPE<BR>
+                                                                                                                ITEM:CATEG<BR>
+                                                                                                                 DATA:CATEG<BR>
+                                                                                                                  SUPER:CATEG<BR>
+                                                                                                                   VALUE:CATEG<BR>
+                                                                                                                    POLY(NAME\ITEMS)<BR>
+                                                                                                                     LOCAL(SL_LK\SLOT_LINK)<BR>
+                                                                                                                      LOCAL(VARIS\VARIS)<BR>
+                                                                                                                       LOCAL(VARIS\VAR_OF)<BR>
+                                                                                                                        LOCAL(ALVA\VAR_OF_ALT)<BR>
+                                                                                                                         LOCAL(MEMS\MEMS)<BR>
+                                                                                                                          POLY(MEMS\MEMB_OF)<BR>
+                                                                                                                           LOCAL(MEMS\MEMB_OF)<BR>
+                                                                                                                            POLY(ROBJ\REF_OF)<BR>
+                                                                                                                             POLY(LVAL\VAL_OF_LIT)<BR>
+                                                                                                                              LOCAL(VARS\VARS)<BR>
+                                                                                                                               LOCAL(RARGS\ARGS)<BR>
+                                                                                                                                POLY(RARGS\COND)<BR>
+                                                                                                                                 LOCAL(RARGS\COND)<BR>
+                                                                                                                                  CATEG(CLASS,ITEM)<BR>
+                                                                                                                                   CATEG(CATEG,ITEM)<BR>
+                                                                                                                                    CATEG(KEY,ITEM)<BR>
+                                                                                                                                     CATEG(LINK,ITEM)<BR>
+                                                                                                                                      CATEG(LTYPE,ITEM)<BR>
+                                                                                                                                       CATEG(SLOT,ITEM)<BR>
+                                                                                                                                        CATEG(VAR,ITEM)<BR>
+                                                                                                                                         CATEG(VARI,ITEM)<BR>
+                                                                                                                                          CATEG(ATYPE,ITEM)<BR>
+                                                                                                                                           CATEG(RULE,ITEM)<BR>
+                                                                                                                                            CATEG(RVAR,ITEM)<BR>
+                                                                                                                                             CATEG(ALT,DATA)<BR>
+                                                                                                                                              CATEG(COND,DATA)<BR>
+                                                                                                                                               CATEG(KEY_,DATA)<BR>
+                                                                                                                                                CATEG(LITER,DATA)<BR>
+                                                                                                                                                 CATEG(REF,DATA)<BR>
+                                                                                                                                                  CATEG(RALT,DATA)<BR>
+                                                                                                                                                   CATEG(RCOND,DATA)<BR>
+                                                                                                                                                    CATEG(AMEM,SUPER)<BR>
+                                                                                                                                                     CATEG(AVAL,SUPER)<BR>
+                                                                                                                                                      CATEG(AKEY,SUPER)<BR>
+                                                                                                                                                       CATEG(TOBJ,SUPER)<BR>
+                                                                                                                                                        CATEG(ACOND,SUPER)<BR>
+                                                                                                                                                         CATEG(RARG,SUPER)<BR>
+                                                                                                                                                          ISA(COND,ACOND)<BR>
+                                                                                                                                                           ISA(INT,AVAL)<BR>
+                                                                                                                                                            CATEG(INT,VALUE)<BR>
+                                                                                                                                                             CATEG(NUM,VALUE)<BR>
+                                                                                                                                                              CATEG(STR,VALUE)<BR>
+                                                                                                                                                               ISA(KEY,AKEY)<BR>
+                                                                                                                                                                ISA(KEY_,AKEY)<BR>
+                                                                                                                                                                 ISA(LITER,AMEM)<BR>
+                                                                                                                                                                  ISA(LITER,RARG)<BR>
+                                                                                                                                                                   ISA(NUM,AVAL)<BR>
+                                                                                                                                                                    ISA(REF,AMEM)<BR>
+                                                                                                                                                                     ISA(REF,RARG)<BR>
+                                                                                                                                                                      ISA(STR,AVAL)<BR>
+                                                                                                                                                                       ISA(VAR,AMEM)<BR>
+                                                                                                                                                                        ISA(VARI,AMEM)<BR>
+                                                                                                                                                                         ISA(RCOND,ACOND)<BR>
+                                                                                                                                                                          ISA(RVAR,RARG)<BR>
+                                                                                                                                                                           LTYPE(ALTS,REAL)<BR>
+                                                                                                                                                                            LTYPE(ALVA,REAL)<BR>
+                                                                                                                                                                             LTYPE(ANAME,REAL)<BR>
+                                                                                                                                                                              LTYPE(ATYPE,REAL)<BR>
+                                                                                                                                                                               LTYPE(BODYATR,REAL)<BR>
+                                                                                                                                                                                LTYPE(CATEG,REAL)<BR>
+                                                                                                                                                                                 LTYPE(CONDI,REAL)<BR>
+                                                                                                                                                                                  LTYPE(CONDS,REAL)<BR>
+                                                                                                                                                                                   LTYPE(DOMAIN,REAL)<BR>
+                                                                                                                                                                                    LTYPE(GENLK,REAL)<BR>
+                                                                                                                                                                                     LTYPE(HOLD,REAL)<BR>
+                                                                                                                                                                                      LTYPE(ISA,REAL)<BR>
+                                                                                                                                                                                       LTYPE(LKEY,REAL)<BR>
+                                                                                                                                                                                        LTYPE(KEYS,REAL)<BR>
+                                                                                                                                                                                         LTYPE(MASK,REAL)<BR>
+                                                                                                                                                                                          LTYPE(MEMS,REAL)<BR>
+                                                                                                                                                                                           LTYPE(NAME,REAL)<BR>
+                                                                                                                                                                                            LTYPE(NO_TXT,REAL)<BR>
+                                                                                                                                                                                             LTYPE(LOCAL,REAL)<BR>
+                                                                                                                                                                                              LTYPE(POLY,REAL)<BR>
+                                                                                                                                                                                               LTYPE(PRED,REAL)<BR>
+                                                                                                                                                                                                LTYPE(ROBJ,REAL)<BR>
+                                                                                                                                                                                                 LTYPE(ROOTATR,REAL)<BR>
+                                                                                                                                                                                                  LTYPE(SL_LK,REAL)<BR>
+                                                                                                                                                                                                   LTYPE(SKEY,REAL)<BR>
+                                                                                                                                                                                                    LTYPE(ASPKEY,REAL)<BR>
+                                                                                                                                                                                                     LTYPE(SOUR,REAL)<BR>
+                                                                                                                                                                                                      LTYPE(TITLE,REAL)<BR>
+                                                                                                                                                                                                       LTYPE(TITLR,REAL)<BR>
+                                                                                                                                                                                                        LTYPE(LTYPE,REAL)<BR>
+                                                                                                                                                                                                         LTYPE(LVAL,REAL)<BR>
+                                                                                                                                                                                                          LTYPE(VARIS,REAL)<BR>
+                                                                                                                                                                                                           LTYPE(VARS,REAL)<BR>
+                                                                                                                                                                                                            LTYPE(VNAME,REAL)<BR>
+                                                                                                                                                                                                             LTYPE(WIDE,REAL)<BR>
+                                                                                                                                                                                                              LTYPE(WIDER,REAL)<BR>
+                                                                                                                                                                                                               LTYPE(RCONDS,REAL)<BR>
+                                                                                                                                                                                                                LTYPE(RALTS,REAL)<BR>
+                                                                                                                                                                                                                 LTYPE(RVARS,REAL)<BR>
+                                                                                                                                                                                                                  LTYPE(RARGS,REAL)<BR>
+                                                                                                                                                                                                                   LTYPE(RPRED,REAL)<BR>
+                                                                                                                                                                                                                    LTYPE(RACTS,REAL)<BR>
+                                                                                                                                                                                                                     LTYPE(NE,PRIM)<BR>
+                                                                                                                                                                                                                      LTYPE(EQ,PRIM)<BR>
+                                                                                                                                                                                                                       LTYPE(LE,PRIM)<BR>
+                                                                                                                                                                                                                        LTYPE(LET,PRIM)<BR>
+                                                                                                                                                                                                                         LTYPE(GE,PRIM)<BR>
+                                                                                                                                                                                                                          LTYPE(LT,PRIM)<BR>
+                                                                                                                                                                                                                           LTYPE(GT,PRIM)<BR>
+                                                                                                                                                                                                                            LTYPE(ADD,PRIM)<BR>
+                                                                                                                                                                                                                             LTYPE(CAT,PRIM)<BR>
+                                                                                                                                                                                                                              LTYPE(DIV,PRIM)<BR>
+                                                                                                                                                                                                                               LTYPE(MUL,PRIM)<BR>
+                                                                                                                                                                                                                                LTYPE(SUB,PRIM)<BR>
+                                                                                                                                                                                                                                 LTYPE(INT,PRIM)<BR>
+                                                                                                                                                                                                                                  LTYPE(NUM,PRIM)<BR>
+                                                                                                                                                                                                                                   LTYPE(STR,PRIM)<BR>
+                                                                                                                                                                                                                                    LTYPE(SET,PRIM)<BR>
+                                                                                                                                                                                                                                     LTYPE(TOINT,PRIM)<BR>
+                                                                                                                                                                                                                                      LTYPE(TONUM,PRIM)<BR>
+                                                                                                                                                                                                                                       LTYPE(TOSTR,PRIM)<BR>
+                                                                                                                                                                                                                                        LTYPE(NEG,REAL)<BR>
+                                                                                                                                                                                                                                         LTYPE(ONCE,REAL)<BR>
+                                                                                                                                                                                                                                          LTYPE(REP,REAL)<BR>
+                                                                                                                                                                                                                                          </B></P>
+                                                                                                                                                                                                                                         <H2><A NAME="plot">Графическая
+                                                                                                                                                                                                                                         схема
+                                                                                                                                                                                                                                         ядра</A></H2>
+                                                                                                                                                                                                                                         <P><IMG BORDER="0" SRC="nucleo.img/plot.png" WIDTH="800" HEIGHT="1095">
+
+                                                                                                                                                                                                                                        <!--msnavigation--></td></tr><!--msnavigation--></table><!--msnavigation--><table border="0" cellpadding="0" cellspacing="0" width="100%"><tr><td>
+<hr>
+<table WIDTH="100%" BORDER="1">
+  <tr>
+    <td NOWRAP WIDTH="35%" ALIGN="center">
+    <h5>Все права защищены. © 200<span lang="en-us">6</span> Александр Иосифович 
+    Пацкин</h5>
+    </td>
+    <td ALIGN="middle" WIDTH="25%" NOWRAP>
+    <h5 ALIGN="center"><a href="http://packin.ru/index.htm">http://packin.ru</a></h5>
+    </td>
+    <td WIDTH="40%" NOWRAP ALIGN="center">
+    <h5 ALIGN="center">Copyright. © 200<span lang="en-us">6</span> by
+    <span lang="en-us">Alexander Packin</span></h5>
+    </td>
+  </tr>
+  <tr>
+    <td NOWRAP WIDTH="35%">
+    <h5>Александр Иосифович Пацкин <a HREF="mailto:aleksandr@tochka.ru">
+    [mailto:aleksandr@tochka.ru]</a>.</h5>
+    </td>
+    <td ALIGN="center" WIDTH="25%" NOWRAP>
+    <h5><b>03 декабря, 2006</b></h5>
+    </td>
+    <td WIDTH="40%" NOWRAP>
+    <h4 ALIGN="center"><a HREF="#_top"><b>К началу документа.</b></a></h4>
+    </td>
+  </tr>
+</table>
+
+</td></tr><!--msnavigation--></table></BODY>
+
+                                                                                                                                                                                                                                       </HTML>
