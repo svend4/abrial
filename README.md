@@ -1,316 +1,87 @@
-# 🚀 Abrial: Transparent Semantic Knowledge Engine
+# Abrial
 
-> **GitHub for knowledge.** Collaborative, auditable, distributed, open-source.
+Abrial stores knowledge bases and attributed facts in PostgreSQL. The Rust API and React client support private and public bases, fact editing, text search, a graph of saved facts, and a history of changes. Each fact records an entity, a property, a JSON value, a user-supplied confidence score and an optional source.
 
-[![GitHub stars](https://img.shields.io/github/stars/abrial-ecosystem/abrial?style=social)](https://github.com/abrial-ecosystem/abrial)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange)](https://www.rust-lang.org/)
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-green)](https://nodejs.org/)
+## Run locally with Docker Compose
 
-## 🎯 Why Abrial?
+Install Docker with Compose v2 (including `up --wait`). From the repository root, create a local configuration and start the application.
 
-**The Problem:**
-- ChatGPT can't explain itself (black box AI)
-- Regulators demand transparency for AI decisions
-- Enterprise data is siloed across 5+ systems
-- No semantic system exists for Russian language
-
-**The Solution:**
-
-Abrial is an open-source semantic knowledge engine that:
-
-✅ **Transparent:** Every fact has source, reasoning, confidence score (5-level provenance)
-✅ **Distributed:** P2P sync like Google Docs (no central server required)
-✅ **Semantic:** Understands relationships and reasoning (not just raw data)
-✅ **Compliant:** GDPR, HIPAA, SOC 2 built-in
-✅ **Russian-native:** First semantic system designed for Russian language
-✅ **Production-ready:** Built on proven Russian NLP (Ariadna2 morphology + Roget ontology)
-
----
-
-## ⚡ Quick Start (5 Minutes)
-
-### Installation
-
-```bash
-# Clone repository
-git clone https://github.com/abrial-ecosystem/abrial.git
-cd abrial
-
-# Start with Docker (requires Docker & Docker Compose)
-docker-compose up -d
-
-# Backend runs on http://localhost:8000
-# Frontend runs on http://localhost:3000
+```sh
+node scripts/init-env.mjs
+docker compose up --build --wait
 ```
 
-### Try It
+The first command uses Node.js to generate a random database password and a personal API token in the ignored `.env` file. It preserves an existing file. With Docker alone, copy [.env.example](.env.example) to `.env`, set a random URL-safe database password and set `ABRIAL_API_KEYS` to a user name, a colon and an independently generated token of at least 32 printable ASCII characters. A 64-character random hexadecimal string works for each secret.
 
-1. Open http://localhost:3000
-2. Create a knowledge base
-3. Add a fact: "AI needs provenance"
-4. Run semantic search
-5. View provenance (why this fact is true)
+Open [the web interface](http://localhost:3000). Copy the **token after `local:`** from the generated `.env` into the access-key field. Create a private knowledge base, add a fact with its source, then search for part of its entity, property or value. Open its history to see the recorded author and changes. The graph reflects facts in the selected base. A second account can read a public base, while private bases require an explicit grant.
 
----
+The frontend proxies `/api/v1` to the backend. [API readiness](http://localhost:8000/api/v1/health) also works directly. Both published ports bind to loopback. PostgreSQL stays on the Compose network. Set `FRONTEND_PORT` or `BACKEND_PORT` in `.env` if a port is already in use.
 
-## 🏗️ Architecture
-
-```
-┌─────────────────┐
-│   React UI      │  Graph visualization + semantic search
-└────────┬────────┘
-         │
-┌────────▼──────────────────┐
-│  REST API (Actix-Web)     │  API Gateway + authentication
-└────────┬──────────────┬───┘
-         │              │
-    ┌────▼────┐    ┌────▼────────────────┐
-    │ Rust    │    │  Semantic Core      │
-    │ Backend │    ├─ Ariadna2 (parsing) │
-    └────┬────┘    ├─ Roget (ontology)   │
-         │         ├─ CRDT (sync)        │
-         │         └─ Provenance Chain   │
-         │
-┌────────▼──────────────────┐
-│   Data Layer              │
-├─ PostgreSQL (facts)       │
-├─ Redis (cache)            │
-└─ Elasticsearch (search)   │
+```sh
+docker compose ps
+docker compose logs backend
+docker compose down
 ```
 
----
+The named PostgreSQL volume keeps data across stops and rebuilds.
 
-## 📦 What's Included
+## Accounts and access
 
-### Documentation (16 files in `/docs`)
-- **detailed_opinion_2026-12-02.md** — Full technical vision
-- **deep_innovations_detailed.md** — 39 innovations breakdown
-- **financial_model_projections.md** — SaaS financial forecasts
-- **strategic_roadmap_2026-2029.md** — 3-year product roadmap
-- **go_to_market_strategy.md** — Sales & marketing plan
-- And 11 more comprehensive guides
+Set `ABRIAL_API_KEYS` to comma-separated `name:token` pairs. User names are stable identifiers for ownership, permissions and history. Generate a distinct token for each person. Rotating a token while keeping its name retains that user's grants. Apply configuration changes with `docker compose up -d backend`. An empty key list permits only anonymous reading of public data. A configured key authorizes creation of a base, and its creator receives administrator access to it.
 
-### Implementation
-- **backend/** — Rust/Actix-web API server
-- **frontend/** — React + D3.js graph visualization
-- **migrations/** — PostgreSQL schema setup
-- **.github/workflows/** — CI/CD pipelines
+Send the token in an `Authorization: Bearer` header for authenticated API calls. Keep the local environment file private. The supplied HTTP configuration is intended for loopback. A network deployment requires TLS in front of the service and a deployment-specific secret store.
 
-### Core Components
-- **Ariadna2** — Russian morphological parser (C:\Ariadna2)
-- **Roget** — Semantic ontology (C:\Roget)
-- **Abrial 3.0** — Knowledge database engine (C:\Abrial3)
+## Migrations and existing installations
 
----
+The API owns migrations and waits for PostgreSQL before serving traffic. Fresh databases receive the initial schema and its successors. On a database initialized by the earlier Compose entrypoint, the API checks the existing schema before adopting it into SQLx migration history. An unrecognized or partial schema requires operator review.
 
-## 🔥 39 Innovations
+For an existing volume, **keep the original Compose project name, volume, database user and actual database password** when first starting the new version. Back up the database first. Changing the password in `.env` alone does not change the PostgreSQL role inside an existing volume. Use `\password abrial_dev` in an authenticated PostgreSQL session to rotate it, update `.env` with the matching URL-safe password, and recreate the backend. Avoid a volume reset during migration.
 
-This project includes **39 documented innovations** organized into 5 categories:
+Private legacy bases with no assigned user stay private. A database operator can grant a known account access to one specific base. In `docker compose exec postgres psql -U abrial_dev -d abrial`, select the intended base and run the transaction with the correct identifiers.
 
-### Category 1: Architecture (5)
-- Unified semantic engine
-- Multilingual morphology framework
-- Roget universal knowledge structure
-- Bi-directional linking
-- Reflexive schema
-
-### Category 2: Provenance & Explainability (5)
-- 5-level provenance (Executive → CEO → Manager → Technical → Auditor)
-- Alternative reasoning paths
-- Failed attempts exploration
-- Confidence calibration
-- Continuous learning from feedback
-
-### Category 3: Synchronization (5)
-- CRDT-based P2P sync
-- Blockchain-style immutability
-- Semantic conflict resolution
-- Timestamped versioning
-- Global consensus mechanism
-
-### Category 4: UI/UX (5)
-- Visual semantic graph editor
-- NLP conversational interface
-- Real-time collaboration
-- Multi-modal queries
-- Stakeholder-specific dashboards
-
-### Category 5: Ecosystem (5)
-- Unified knowledge interchange format
-- Multi-language morphology framework
-- AI-powered suggestions
-- Knowledge marketplace
-- Open-source community
-
-**Plus:** 14 specialized innovations (fairness, compliance, enterprise features)
-
-[See full list →](./docs/40_innovations_part2_deep_dive.md)
-
----
-
-## 💰 Business Model
-
-| Tier | Price | Features | Customers |
-|------|-------|----------|-----------|
-| **Community** | Free | Public graph, 1 GB storage | Developers, researchers |
-| **Professional** | $500/mo | Private KB, 10 GB, P2P sync | Startups, mid-market |
-| **Enterprise** | $5K+/mo | Unlimited, compliance, SLA | Banks, healthcare, legal |
-| **Marketplace** | 30% revenue share | Custom ontologies, integrations | Community developers |
-
-**Financial Model:** $5.1M Year 1 → $107M Year 5 (baseline scenario)
-
-[See detailed model →](./docs/FINANCIAL_MODELS_DETAILED.md)
-
----
-
-## 🚀 Launch Timeline
-
-| Phase | Timeline | Goals |
-|-------|----------|-------|
-| **MVP** | Weeks 1-8 | Local dev stack, GitHub launch, 1,000 stars |
-| **Growth** | Months 2-3 | 5 pilot customers, $20K MRR, 5,000 stars |
-| **Scale** | Months 4-6 | 20 customers, Series A conversations |
-| **Market** | Year 2+ | 1,000+ customers, $100M+ ARR |
-
----
-
-## 📖 Documentation
-
-- 📚 [Getting Started](./docs/getting-started.md) — 5-minute tutorial
-- 🏗️ [Architecture](./docs/architecture.md) — System design deep-dive
-- 🔌 [API Reference](./docs/api.md) — REST endpoints
-- 🛡️ [Security & Compliance](./docs/security.md) — GDPR, HIPAA, SOC 2
-- 💼 [Implementation Plan](./docs/MASTER_IMPLEMENTATION_PLAN.md) — 4-week roadmap
-- 💎 [Investor Pitch](./docs/FINAL_PITCH_INVESTOR_READY.md) — VC-ready presentation
-
----
-
-## 🛠️ Development
-
-### Prerequisites
-- Rust 1.75+
-- Node.js 18+
-- Docker & Docker Compose
-- PostgreSQL 15+ (or via Docker)
-
-### Setup
-
-```bash
-# Install dependencies
-cargo build --release
-npm install --prefix frontend
-
-# Run tests
-cargo test
-
-# Start development
-make dev
+```sql
+SELECT id, name FROM knowledge_bases ORDER BY name, id;
+\prompt 'Existing knowledge-base UUID: ' kb_id
+\prompt 'Configured user name: ' account
+BEGIN;
+INSERT INTO permissions (kb_id, user_id, permission_level)
+VALUES (:'kb_id'::uuid, :'account', 'admin')
+ON CONFLICT (kb_id, user_id)
+DO UPDATE SET permission_level = EXCLUDED.permission_level;
+COMMIT;
 ```
 
-### Common Tasks
+Existing facts can have an unknown original author. Newly recorded events identify the acting account. Deleting a fact preserves its history for accounts allowed to read that base. History contains prior values. An operator must define retention and access policies appropriate to the data before storing sensitive information.
 
-```bash
-make build          # Build both backend and frontend
-make test           # Run all tests
-make dev            # Start dev environment (docker-compose + cargo run)
-make fmt            # Format code (cargo fmt + prettier)
-make lint           # Lint code (clippy)
-make clean          # Remove build artifacts
+## Configuration and development
+
+| Setting | Use |
+| --- | --- |
+| `POSTGRES_PASSWORD` | Required by Compose. Use a URL-safe random password. |
+| `ABRIAL_API_KEYS` | Server-side mapping of account names to personal tokens. |
+| `DATABASE_URL` | PostgreSQL connection for a native backend. Compose constructs it on its private network. |
+| `API_HOST`, `API_PORT` | Backend listener. Compose sets its internal port to 8000. |
+| `RUST_LOG` | Rust tracing filter. |
+| `FRONTEND_PORT`, `BACKEND_PORT` | Published Compose ports, default 3000 and 8000. |
+| `ABRIAL_DEV_API_TARGET` | Optional backend origin for the Vite dev/preview proxy. Defaults to `http://127.0.0.1:8000`. The browser always uses its own origin. |
+
+For a native development run, install Rust 1.96.1, Node.js 24 and PostgreSQL 15 with the `uuid-ossp` and `pgcrypto` extensions available. Create an empty application database, supply its `DATABASE_URL`, and set `ABRIAL_API_KEYS` for writes. In one terminal run the backend from the repository root. In a second terminal run Vite. Its local development proxy targets the API on port 8000.
+
+```sh
+cargo run --locked --manifest-path backend/Cargo.toml
 ```
 
----
+```sh
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
 
-## 🤝 Contributing
+See the URL printed by Vite. Use [the contribution guide](CONTRIBUTING.md) to run tests, including the PostgreSQL integration suite and the Chromium workflow.
 
-We welcome contributions! Here's how:
+## API and project materials
 
-### Quick Start
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/my-feature`)
-3. Commit your changes (`git commit -m 'Add my feature'`)
-4. Push to the branch (`git push origin feature/my-feature`)
-5. Open a Pull Request
-
-### Guidelines
-- Follow Rust conventions (use `cargo fmt` and `cargo clippy`)
-- Write tests for new features
-- Update documentation
-- Keep commits atomic and well-described
-
-[See full contributing guide →](./CONTRIBUTING.md)
-
----
-
-## 📋 Roadmap
-
-### Q4 2024: MVP ✅
-- ✅ Core semantic engine
-- ✅ React frontend
-- ✅ REST API
-- ✅ CRDT sync (beta)
-
-### Q1 2025: Growth 🚧
-- 🚧 GraphQL API
-- 🚧 Mobile apps
-- 🚧 Marketplace (beta)
-- 🚧 50K GitHub stars
-
-### Q2 2025: Scale 🚧
-- 🚧 15+ language support
-- 🚧 AI-powered suggestions
-- 🚧 Enterprise analytics
-- 🚧 100K GitHub stars
-
-[See detailed roadmap →](./docs/ROADMAP.md)
-
----
-
-## 🌍 Community
-
-- 💬 [Discussions](https://github.com/abrial-ecosystem/abrial/discussions) — Ask questions, share ideas
-- 🐛 [Issues](https://github.com/abrial-ecosystem/abrial/issues) — Report bugs
-- 📢 [Twitter](https://twitter.com/abrial_dev) — Latest updates
-- 💌 [Newsletter](https://substack.com/abrial) — Weekly digest
-
----
-
-## 📄 License
-
-MIT License — see [LICENSE](./LICENSE) for details
-
-**You can use Abrial for:**
-- ✅ Commercial projects
-- ✅ Private modifications
-- ✅ Distributing copies
-
-**You must:**
-- ✅ Include license copy
-- ✅ State significant changes
-
----
-
-## 🙏 Credits
-
-Built on three proven Russian systems:
-
-- **Ariadna2** (2001) — Morphological parser for Russian NLP
-- **Roget** (1998) — Universal semantic ontology
-- **Abrial 3.0** (2005) — Knowledge database engine
-
-Modernized and open-sourced for the transparent AI era.
-
----
-
-## 🎯 Next Steps
-
-1. **Try it:** `docker-compose up -d` (5 minutes)
-2. **Read docs:** [Getting Started Guide](./docs/getting-started.md)
-3. **Report issues:** [GitHub Issues](https://github.com/abrial-ecosystem/abrial/issues)
-4. **Contribute:** [Contributing Guide](./CONTRIBUTING.md)
-
----
-
-**Built with ❤️ by the Abrial community**
-
-*Transparent AI for the future. Open source. Russian-native. Production-ready.*
+- [API examples](READY_TO_USE_CODE_EXAMPLES.md) and [executable JavaScript example](docs/tools/api-example.mjs).
+- [Security controls and outstanding work](SECURITY_COMPLIANCE_CHECKLIST.md).
+- [Price assumptions](PRICING_STRATEGY.md) and [financial projections](FINANCIAL_MODELS_DETAILED.md).
+- [Research and proposed roadmap](docs/strategic_roadmap_2026-2029.md). Current search matches text. P2P replication, inference, morphology integration and formal compliance assessments are outside the implemented release.
+- [Historical Abrial manual](abrial_doc-2006-12-17/doc/index.htm) and [original archive](abrial_doc-2006-12-17.zip). The legacy material credits Alexander Packin. The project has no documented license grant for that material. The [MIT license](LICENSE) describes the modern project.

@@ -21,7 +21,16 @@ UPDATE provenance_chains h SET kb_id = f.kb_id FROM facts f WHERE f.id = h.fact_
 ALTER TABLE provenance_chains ALTER COLUMN kb_id SET NOT NULL;
 ALTER TABLE provenance_chains DROP CONSTRAINT provenance_chains_fact_id_fkey;
 ALTER TABLE provenance_chains ALTER COLUMN source TYPE text;
-ALTER TABLE provenance_chains ADD COLUMN event_order bigserial;
+ALTER TABLE provenance_chains ADD COLUMN event_order bigint;
+CREATE SEQUENCE abrial_history_order OWNED BY provenance_chains.event_order;
+-- Existing entries may have been inserted out of chronological order.
+WITH ordered AS (
+    SELECT id, row_number() OVER (ORDER BY created_at, id) AS position FROM provenance_chains
+)
+UPDATE provenance_chains h SET event_order = o.position FROM ordered o WHERE h.id = o.id;
+SELECT setval('abrial_history_order', COALESCE(max(event_order), 1), count(*) > 0) FROM provenance_chains;
+ALTER TABLE provenance_chains ALTER COLUMN event_order SET DEFAULT nextval('abrial_history_order');
+ALTER TABLE provenance_chains ALTER COLUMN event_order SET NOT NULL;
 ALTER TABLE provenance_chains ADD COLUMN action text NOT NULL DEFAULT 'legacy';
 CREATE INDEX idx_history_fact_order ON provenance_chains(fact_id, event_order DESC);
 CREATE INDEX idx_facts_kb_page ON facts(kb_id, created_at DESC, id DESC);

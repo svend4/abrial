@@ -16,7 +16,8 @@ services:
   backend:
     build: ./backend
     environment:
-      DATABASE_URL: postgresql://abrial_dev:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/abrial
+      DATABASE_URL: postgresql://abrial_dev@postgres:5432/abrial
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       ABRIAL_API_KEYS: ${ABRIAL_API_KEYS:-}
       API_HOST: 0.0.0.0
       API_PORT: "8000"

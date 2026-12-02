@@ -1,126 +1,64 @@
-.PHONY: help setup build test dev run clean fmt lint docker-up docker-down migrate seed
+.DEFAULT_GOAL := help
+.PHONY: help setup build test check lint fmt dev run docker-up docker-down docker-clean docker-logs migrate seed clean
 
 help:
-	@echo "Abrial Development Commands"
-	@echo "=============================="
-	@echo ""
-	@echo "Setup & Installation:"
-	@echo "  make setup          Install all dependencies (Rust + Node)"
-	@echo "  make build          Build both backend and frontend"
-	@echo ""
-	@echo "Development:"
-	@echo "  make dev            Start dev environment (docker + cargo run)"
-	@echo "  make run            Run backend only (cargo run)"
-	@echo "  make test           Run all tests"
-	@echo "  make fmt            Format code (cargo fmt + prettier)"
-	@echo "  make lint           Lint code (clippy + eslint)"
-	@echo ""
-	@echo "Docker:"
-	@echo "  make docker-up      Start PostgreSQL, Redis, Elasticsearch"
-	@echo "  make docker-down    Stop all containers"
-	@echo "  make docker-logs    View container logs"
-	@echo "  make docker-clean   Remove all containers and volumes"
-	@echo ""
-	@echo "Database:"
-	@echo "  make migrate        Run database migrations"
-	@echo "  make seed           Seed database with example data"
-	@echo ""
-	@echo "Cleanup:"
-	@echo "  make clean          Remove build artifacts"
-	@echo ""
+	@echo "make setup        Generate local .env and install frontend development dependencies"
+	@echo "make dev          Build and start PostgreSQL, the API, and the web UI"
+	@echo "make build        Build the two application images"
+	@echo "make test         Run Rust, frontend and documentation checks"
+	@echo "make migrate      Start the API and apply pending database migrations"
+	@echo "make seed         Create example data using ABRIAL_API_KEY"
+	@echo "make docker-down  Stop the stack and retain data"
 
 setup:
-	@echo "Installing Rust dependencies..."
-	cd backend && cargo build
-	@echo "Installing Node.js dependencies..."
-	cd frontend && npm install
-	@echo "✓ Setup complete!"
+	node scripts/init-env.mjs
+	npm --prefix frontend ci
 
 build:
-	@echo "Building backend..."
-	cd backend && cargo build --release
-	@echo "Building frontend..."
-	cd frontend && npm run build
-	@echo "✓ Build complete!"
+	node scripts/init-env.mjs
+	docker compose build
 
-test:
-	@echo "Running Rust tests..."
-	cd backend && cargo test
-	@echo "Running TypeScript tests..."
-	cd frontend && npm test
-	@echo "✓ Tests complete!"
-
-dev:
-	@echo "Starting development environment..."
-	docker-compose up -d
-	@echo "Waiting for services to be ready..."
-	sleep 5
-	@echo "Starting backend server..."
-	cd backend && cargo run
+dev docker-up:
+	node scripts/init-env.mjs
+	docker compose up --build --wait
 
 run:
-	@echo "Starting backend server..."
-	cd backend && cargo run
+	cargo run --locked --manifest-path backend/Cargo.toml
 
-fmt:
-	@echo "Formatting Rust code..."
-	cd backend && cargo fmt
-	@echo "Formatting TypeScript/React..."
-	cd frontend && npm run format || npx prettier --write src
-	@echo "✓ Code formatted!"
-
-lint:
-	@echo "Linting Rust code..."
-	cd backend && cargo clippy -- -D warnings
-	@echo "Linting TypeScript/React..."
-	cd frontend && npm run lint || npx eslint src --max-warnings 0
-	@echo "✓ Linting complete!"
-
-docker-up:
-	@echo "Starting Docker containers..."
-	docker-compose up -d
-	@echo "Waiting for services..."
-	sleep 10
-	@echo "✓ Services running!"
-	@echo ""
-	@echo "Services:"
-	@echo "  PostgreSQL:    localhost:5432 (user: abrial_dev, pass: dev_password_123)"
-	@echo "  Redis:         localhost:6379"
-	@echo "  Elasticsearch: http://localhost:9200"
-
-docker-down:
-	@echo "Stopping containers..."
-	docker-compose down
-	@echo "✓ Containers stopped"
-
-docker-logs:
-	docker-compose logs -f
-
-docker-clean:
-	@echo "Removing all containers and volumes..."
-	docker-compose down -v
-	@echo "✓ Cleaned!"
-
-migrate:
-	@echo "Running database migrations..."
-	psql -h localhost -U abrial_dev -d abrial -f backend/migrations/001_initial_schema.sql
-	@echo "✓ Migrations complete!"
-
-seed:
-	@echo "Seeding database with example data..."
-	psql -h localhost -U abrial_dev -d abrial -f backend/migrations/002_seed_data.sql
-	@echo "✓ Database seeded!"
-
-clean:
-	@echo "Cleaning build artifacts..."
-	cd backend && cargo clean
-	cd frontend && rm -rf node_modules build dist
-	@echo "✓ Cleaned!"
+test:
+	cargo test --locked --manifest-path backend/Cargo.toml
+	npm --prefix frontend test
+	node docs/tools/check-docs.mjs
 
 check:
-	@echo "Running checks..."
-	cd backend && cargo check
-	cd frontend && npm run type-check
-	@echo "✓ All checks passed!"
+	cargo check --locked --all-targets --manifest-path backend/Cargo.toml
+	npm --prefix frontend run type-check
+	node docs/tools/check-docs.mjs
 
-.DEFAULT_GOAL := help
+lint:
+	cargo clippy --locked --all-targets --manifest-path backend/Cargo.toml -- -D warnings
+	npm --prefix frontend run lint
+
+fmt:
+	cargo fmt --manifest-path backend/Cargo.toml
+	npm --prefix frontend run format
+
+migrate:
+	node scripts/init-env.mjs
+	docker compose up --build --wait postgres backend
+
+seed:
+	node docs/tools/api-example.mjs --seed
+
+docker-down:
+	docker compose down
+
+docker-clean:
+	docker compose down -v
+
+docker-logs:
+	docker compose logs -f
+
+clean:
+	cargo clean --manifest-path backend/Cargo.toml
+	node -e "require('node:fs').rmSync('frontend/dist',{recursive:true,force:true})"

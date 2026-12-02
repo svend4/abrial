@@ -1,64 +1,37 @@
 # Contributing to Abrial
 
-We welcome contributions! This document provides guidelines for contributing.
+Start with the [local setup](README.md) and the [code of conduct](CODE_OF_CONDUCT.md). Keep changes focused and add regression coverage when behavior changes.
 
-## Code of Conduct
+## Checks from the repository root
 
-Please read [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) first.
+Use Rust 1.96.1 and Node.js 24. Install frontend dependencies with `npm --prefix frontend ci`.
 
-## Getting Started
-
-1. Fork the repository
-2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/abrial.git`
-3. Create a branch: `git checkout -b feature/your-feature-name`
-4. Set up environment: `make setup`
-
-## Development Workflow
-
-### Running Tests
-```bash
-make test
+```sh
+cargo fmt --manifest-path backend/Cargo.toml -- --check
+cargo clippy --locked --all-targets --manifest-path backend/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path backend/Cargo.toml
+npm --prefix frontend run lint
+npm --prefix frontend test
+npm --prefix frontend run build
+node docs/tools/check-docs.mjs
 ```
 
-### Code Quality
-```bash
-make fmt      # Format code
-make lint     # Check for issues
+For the database integration suite, point `TEST_DATABASE_URL` at a disposable PostgreSQL 15 database whose test role can create schemas and install the two extensions. Include ignored tests explicitly.
+
+```sh
+cargo test --locked --manifest-path backend/Cargo.toml -- --include-ignored
 ```
 
-### Starting Development
-```bash
-make dev      # Start full development environment
+## Check a clean startup
+
+Start the stack from a fresh clone using the [README](README.md). Set `ABRIAL_BASE_URL` to the UI origin (default `http://localhost:3000`) and `ABRIAL_API_KEY` to a valid local test account token. Run the HTTP example, then the end-to-end browser test. The tests create their own knowledge bases. Use a disposable database for this run.
+
+```sh
+node docs/tools/api-example.mjs
+npm --prefix frontend ci
+cd frontend
+npx --no-install playwright install chromium
+npm run test:e2e
 ```
 
-## Submitting Changes
-
-1. Make your changes
-2. Write or update tests
-3. Run `make fmt` to format code
-4. Run `make test` to verify
-5. Commit with descriptive message
-6. Push and create a Pull Request
-
-## Commit Messages
-
-- Use present tense ("Add feature" not "Added feature")
-- Use imperative mood ("Move cursor to..." not "Moves cursor to...")
-- Limit to 50 characters
-- Reference issues when applicable
-
-## Pull Request Process
-
-1. Update documentation if needed
-2. Add tests for new functionality
-3. Ensure all tests pass
-4. Wait for review and address feedback
-5. Squash commits if requested
-
-## Questions?
-
-- Open an issue for bugs
-- Use Discussions for questions
-- Check existing issues first
-
-Thank you for contributing! 🎉
+The CI clean-start job builds both containers, waits for health, exercises the API through the frontend proxy, restarts the backend, and runs the Chromium workflow. Technical and operational examples should use the current API. Keep research, historical documents and forecasts identifiable as such.

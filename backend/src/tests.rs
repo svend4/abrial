@@ -87,15 +87,27 @@ async fn migrations_permissions_and_fact_lifecycle() {
     .unwrap();
     let old_fact: Uuid = sqlx::query_scalar("INSERT INTO facts(kb_id,entity_id,property,value) VALUES($1,'old','item','1') RETURNING id")
         .bind(old).fetch_one(&mut legacy).await.unwrap();
+    sqlx::query(
+        "INSERT INTO provenance_chains(fact_id,level,source,created_at)
+        VALUES($1,5,'newer','2025-01-02'),($1,5,'older','2025-01-01')",
+    )
+    .bind(old_fact)
+    .execute(&mut legacy)
+    .await
+    .unwrap();
     db::migrate(&mut legacy).await.unwrap();
     db::migrate(&mut legacy).await.unwrap();
-    let imported: (String, Option<String>) =
-        sqlx::query_as("SELECT action,created_by FROM provenance_chains WHERE fact_id=$1")
-            .bind(old_fact)
-            .fetch_one(&mut legacy)
-            .await
-            .unwrap();
+    let imported: (String, Option<String>) = sqlx::query_as(
+        "SELECT action,created_by FROM provenance_chains WHERE fact_id=$1 AND action='import'",
+    )
+    .bind(old_fact)
+    .fetch_one(&mut legacy)
+    .await
+    .unwrap();
     assert_eq!(imported, ("import".to_owned(), None));
+    let prior: Vec<String> = sqlx::query_scalar("SELECT source FROM provenance_chains WHERE fact_id=$1 AND action='legacy' ORDER BY event_order")
+        .bind(old_fact).fetch_all(&mut legacy).await.unwrap();
+    assert_eq!(prior, ["older", "newer"]);
     legacy.close().await.unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(2)
