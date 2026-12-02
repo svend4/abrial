@@ -1,0 +1,21 @@
+# Документация Abrial
+
+[Начало работы](../README.md) · [Исходный аудит](../AUDIT_2026-12-02.md) · [Исторические материалы](HISTORICAL_MATERIALS.md)
+
+- [HISTORICAL_MATERIALS.md](HISTORICAL_MATERIALS.md)
+- [additional_innovations_5_directions.md](additional_innovations_5_directions.md)
+- [case_studies_implementation.md](case_studies_implementation.md)
+- [comparison_with_ai2dtab.md](comparison_with_ai2dtab.md)
+- [competitive_analysis_comprehensive.md](competitive_analysis_comprehensive.md)
+- [critical_additions_meta_analysis.md](critical_additions_meta_analysis.md)
+- [deep_innovations_detailed.md](deep_innovations_detailed.md)
+- [detailed_opinion_2026-12-02.md](detailed_opinion_2026-12-02.md)
+- [expanded_innovations_26-35.md](expanded_innovations_26-35.md)
+- [final_wave_7_radical_ideas.md](final_wave_7_radical_ideas.md)
+- [financial_model_projections.md](financial_model_projections.md)
+- [gaps_and_additions_comprehensive.md](gaps_and_additions_comprehensive.md)
+- [go_to_market_strategy.md](go_to_market_strategy.md)
+- [ip_patent_strategy.md](ip_patent_strategy.md)
+- [strategic_roadmap_2026-2029.md](strategic_roadmap_2026-2029.md)
+- [talent_acquisition_strategy.md](talent_acquisition_strategy.md)
+- [ultimate_innovations_8_final.md](ultimate_innovations_8_final.md)
