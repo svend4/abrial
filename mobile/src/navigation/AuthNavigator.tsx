@@ -1,17 +1,8 @@
 import React from 'react';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { View, Text } from 'react-native';
+import { LoginScreen } from '@screens/LoginScreen';
 
 const Stack = createNativeStackNavigator();
-
-// Placeholder screen for login
-function LoginScreen() {
-  return (
-    <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-      <Text>Login Screen (Coming Soon)</Text>
-    </View>
-  );
-}
 
 /**
  * Auth navigator - shows login/signup screens
@@ -21,9 +12,16 @@ export default function AuthNavigator() {
     <Stack.Navigator
       screenOptions={{
         headerShown: false,
+        animationEnabled: true,
       }}
     >
-      <Stack.Screen name="Login" component={LoginScreen} />
+      <Stack.Screen
+        name="Login"
+        component={LoginScreen}
+        options={{
+          animationTypeForReplace: true,
+        }}
+      />
     </Stack.Navigator>
   );
 }
