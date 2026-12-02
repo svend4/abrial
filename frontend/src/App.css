@@ -33,16 +33,47 @@ body {
 .app-header {
   background: linear-gradient(135deg, var(--primary), var(--secondary));
   color: white;
-  padding: 20px;
+  padding: 15px 20px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .app-header h1 {
   font-size: 24px;
   font-weight: 600;
+  flex: 1;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  font-size: 14px;
+}
+
+.user-info {
+  background: rgba(255, 255, 255, 0.2);
+  padding: 6px 12px;
+  border-radius: 4px;
+}
+
+.logout-btn {
+  background: rgba(255, 255, 255, 0.3);
+  color: white;
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: all 0.2s;
+}
+
+.logout-btn:hover {
+  background: rgba(255, 255, 255, 0.5);
 }
 
 .status {
@@ -347,22 +378,86 @@ code {
   border-radius: 8px;
 }
 
+/* Page Styling */
+.page {
+  background: white;
+  padding: 20px;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+}
+
+.page h2 {
+  margin-bottom: 20px;
+  color: var(--primary);
+  font-size: 24px;
+}
+
+.success-message {
+  background: #d4edda;
+  color: #155724;
+  padding: 12px;
+  border-radius: 4px;
+  margin-top: 15px;
+  border-left: 4px solid #28a745;
+}
+
+/* Fact Selector */
+.fact-selector {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 20px;
+  align-items: center;
+}
+
+.fact-selector label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fact-selector input {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 14px;
+  min-width: 200px;
+}
+
+.fact-selector input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(74, 144, 226, 0.1);
+}
+
 @media (max-width: 768px) {
   .app-header {
-    flex-direction: column;
-    gap: 15px;
-    text-align: center;
+    flex-wrap: wrap;
+    padding: 10px 15px;
+  }
+
+  .app-header h1 {
+    font-size: 18px;
+    min-width: 100%;
+  }
+
+  .header-right {
+    width: 100%;
+    justify-content: space-around;
+    font-size: 12px;
+    gap: 8px;
   }
 
   .app-nav {
-    flex-direction: column;
-    gap: 0;
+    flex-wrap: wrap;
+    padding: 0 10px;
   }
 
   .app-nav a {
-    padding: 10px 0;
-    border-bottom: none;
-    border-right: 2px solid transparent;
+    padding: 10px 8px;
+    font-size: 12px;
+  }
+
+  .app-main {
+    padding: 15px;
   }
 
   .search-form {
@@ -371,5 +466,14 @@ code {
 
   .features {
     grid-template-columns: 1fr;
+  }
+
+  .fact-selector {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .fact-selector input {
+    width: 100%;
   }
 }
