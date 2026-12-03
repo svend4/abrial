@@ -1,11 +1,25 @@
 use serde::{Deserialize, Serialize};
 use actix_web::dev::ServiceRequest;
 use base64::Engine;
+use super::jwt::JwtManager;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AuthUser {
     pub user_id: String,
     pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
 }
 
 pub fn extract_bearer_token(req: &ServiceRequest) -> Option<String> {
@@ -21,27 +35,30 @@ pub fn extract_bearer_token(req: &ServiceRequest) -> Option<String> {
         })
 }
 
-pub fn validate_token(token: &str) -> Option<AuthUser> {
-    // Placeholder for JWT validation
-    // Real implementation would:
-    // 1. Decode JWT token
-    // 2. Verify signature
-    // 3. Check expiration
-    // 4. Extract user_id and permissions
-
-    // For now, accept any token and assign basic permissions
-    if !token.is_empty() {
-        Some(AuthUser {
-            user_id: format!("user_{}", token[..8].to_lowercase()),
-            permissions: vec![
-                "read_facts".to_string(),
-                "read_kb".to_string(),
-                "write_facts".to_string(),
-                "write_kb".to_string(),
-            ],
-        })
+pub fn extract_bearer_token_from_str(auth_header: &str) -> Option<String> {
+    if auth_header.starts_with("Bearer ") {
+        Some(auth_header[7..].to_string())
     } else {
         None
+    }
+}
+
+pub fn validate_token(token: &str, jwt_manager: &JwtManager) -> Option<AuthUser> {
+    match jwt_manager.validate_token(token) {
+        Ok(claims) => {
+            Some(AuthUser {
+                user_id: claims.user_id.clone(),
+                permissions: vec![
+                    "read_facts".to_string(),
+                    "read_kb".to_string(),
+                    "write_facts".to_string(),
+                    "write_kb".to_string(),
+                    "delete_facts".to_string(),
+                    "delete_kb".to_string(),
+                ],
+            })
+        }
+        Err(_) => None,
     }
 }
 
@@ -56,8 +73,6 @@ pub fn get_basic_auth(req: &ServiceRequest) -> Option<(String, String)> {
         .and_then(|s| {
             if s.starts_with("Basic ") {
                 let encoded = &s[6..];
-                // Simple base64 decode (placeholder)
-                // Format: "username:password" base64 encoded
                 if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) {
                     if let Ok(creds) = String::from_utf8(decoded) {
                         let parts: Vec<&str> = creds.split(':').collect();
@@ -71,36 +86,17 @@ pub fn get_basic_auth(req: &ServiceRequest) -> Option<(String, String)> {
         })
 }
 
-pub fn validate_basic_auth(username: &str, password: &str) -> Option<AuthUser> {
-    // Placeholder for password validation
-    // Real implementation would query database or authentication service
-
-    // For now, accept any non-empty credentials
-    if !username.is_empty() && !password.is_empty() {
-        Some(AuthUser {
-            user_id: username.to_string(),
-            permissions: vec![
-                "read_facts".to_string(),
-                "read_kb".to_string(),
-            ],
-        })
-    } else {
-        None
-    }
+pub fn validate_basic_auth(username: &str, password: &str) -> bool {
+    // Simple validation: non-empty username and password
+    // In production, would validate against database
+    !username.is_empty() && !password.is_empty()
 }
 
 // Helper function to extract user from request
-pub fn extract_user(req: &ServiceRequest) -> Option<AuthUser> {
+pub fn extract_user(req: &ServiceRequest, jwt_manager: &JwtManager) -> Option<AuthUser> {
     // Try Bearer token first
     if let Some(token) = extract_bearer_token(req) {
-        if let Some(user) = validate_token(&token) {
-            return Some(user);
-        }
-    }
-
-    // Fall back to Basic auth
-    if let Some((username, password)) = get_basic_auth(req) {
-        if let Some(user) = validate_basic_auth(&username, &password) {
+        if let Some(user) = validate_token(&token, jwt_manager) {
             return Some(user);
         }
     }

@@ -11,6 +11,7 @@ mod auth;
 mod cache;
 
 use handlers::*;
+use auth::jwt::JwtManager;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -22,6 +23,9 @@ async fn main() -> std::io::Result<()> {
 
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgresql://abrial_dev:dev_password_123@localhost:5432/abrial".to_string());
+
+    let jwt_secret = env::var("JWT_SECRET")
+        .unwrap_or_else(|_| "dev_secret_key_change_in_production".to_string());
 
     // Create database pool
     let pool = PgPoolOptions::new()
@@ -36,20 +40,34 @@ async fn main() -> std::io::Result<()> {
         .await
         .expect("Failed to run migrations");
 
+    // Initialize JWT manager
+    let jwt_manager = JwtManager::new(jwt_secret);
+
     println!("✓ Database connected");
+    println!("✓ JWT authentication enabled");
     println!("✓ Starting Abrial API server on http://0.0.0.0:8000");
 
     // Start HTTP server
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(pool.clone()))
+            .app_data(web::Data::new(jwt_manager.clone()))
             .wrap(middleware::Logger::default())
             .service(
                 web::scope("/api/v1")
-                    // Health check
+                    // Health check (public)
                     .route("/health", web::get().to(health_check))
 
-                    // Facts endpoints
+                    // Authentication endpoints (public)
+                    .service(
+                        web::scope("/auth")
+                            .route("/login", web::post().to(handlers::auth::login))
+                            .route("/register", web::post().to(handlers::auth::register))
+                            .route("/refresh", web::post().to(handlers::auth::refresh_token))
+                            .route("/me", web::get().to(handlers::auth::get_current_user))
+                    )
+
+                    // Facts endpoints (protected)
                     .service(
                         web::scope("/facts")
                             .route("", web::post().to(facts::create_fact))
