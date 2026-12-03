@@ -21,19 +21,21 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 thiserror = "1.0"
 futures = "0.3"
-# redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }  # TODO: Week 2 - Redis caching
-# elasticsearch = "0.21"  # TODO: Week 2 - Elasticsearch full-text search
-# rand = "0.8"  # TODO: Week 2 - Random ID generation
+redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }
+# elasticsearch = "9.1.0-alpha.1"  # TODO: Week 3 - Elasticsearch full-text search
+rand = "0.8"
 dotenv = "0.15"
-# anyhow = "1.0"  # TODO: Week 2 - Error handling improvements
+anyhow = "1.0"
 bytes = "1.5"
 base64 = "0.22"
-# clap = { version = "4.4", features = ["derive"] }  # TODO: Week 2 - CLI arguments
+clap = { version = "4.4", features = ["derive"] }
 lazy_static = "1.4"
 parking_lot = "0.12"
+jsonwebtoken = "9.2"
+hex = "0.4"
 
 # Semantic & NLP
-# automerge = "0.5"  # TODO: Week 2 - CRDT for conflict-free sync
+# automerge = "0.5"  # TODO: Week 3 - CRDT for conflict-free sync
 
 [dev-dependencies]
 tokio-test = "0.4"

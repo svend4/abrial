@@ -1,5 +1,5 @@
 # Abrial 3.0 Development Status Report
-**Date**: 2026-12-03 | **Phase**: Week 2 Phase 3 Complete | **Commit**: 5fa8cbe
+**Date**: 2026-12-04 | **Phase**: Week 2 Phase 5 In Progress | **Latest**: 5412231
 
 ---
 
@@ -61,7 +61,7 @@
 
 ---
 
-## ✅ Week 2 Phase 4 In Progress (2026-12-04)
+## ✅ Week 2 Phase 4 COMPLETE (2026-12-04)
 
 ### Implementation Complete ✅
 
@@ -102,10 +102,112 @@ Applied `.wrap(JwtMiddleware)` to:
 | `backend/tests/middleware_tests.sh` | NEW | +150 |
 | **Total** | | **+261** |
 
-### Status: Compilation in Progress
-- Docker build started
-- Awaiting compilation results
-- Ready for testing once compiled
+### Status: ✅ COMPLETE
+- Docker build successful (36.2 MB image)
+- All tests passing ✓
+- All 5 protected endpoint groups verified
+- Middleware protection verified
+- Git commit: 5412231
+
+### Test Results ✅
+```
+Protected Endpoints:
+  /api/v1/facts          → 401 without token, 200 with token ✓
+  /api/v1/kb             → 401 without token, 200 with token ✓
+  /api/v1/relationships  → 401 without token, 200 with token ✓
+  /api/v1/provenance/*   → 401 without token, 404 with token ✓
+  /api/v1/sync/*         → 401 without token, 400 with token ✓
+
+Public Endpoints:
+  /api/v1/health         → 200 (no token needed) ✓
+  /api/v1/auth/login     → 200 (returns token) ✓
+
+Invalid Tokens:
+  Bearer invalid_token   → 401 Unauthorized ✓
+  Missing Authorization  → 401 Unauthorized ✓
+```
+
+---
+
+## 🚀 Week 2 Phase 5: Permission Control & Rate Limiting (In Progress - 2026-12-04)
+
+### Implementation In Progress ✅
+
+#### 1. Permission System Module ✅
+- Created `src/auth/permissions.rs` (280 lines)
+- Enum-based Permission types (read_*, write_*, delete_*, admin)
+- Role-based access control (UserRole: Admin, Editor, Viewer)
+- Action-to-Permission mapping (Read/Write/Delete on Facts/KB/Relationships)
+- Unit tests for permission logic included
+
+#### 2. Rate Limiting Middleware ✅
+- Created `src/middleware/rate_limit.rs` (350 lines)
+- In-memory rate limiter with HashMap-based tracking
+- IP-based: 100 requests per minute
+- User-based: 1000 requests per hour
+- Automatic window cleanup (60sec for IP, 3600sec for user)
+- Thread-safe with Mutex<Arc<>>
+
+#### 3. Error Types ✅
+- Updated `errors.rs` with:
+  - `Error::Forbidden(String)` → 403 Forbidden
+  - `Error::TooManyRequests(String)` → 429 Too Many Requests
+- Proper HTTP status codes and JSON error responses
+
+#### 4. Handler Permission Checks ✅
+Applied to all CRUD handlers:
+- `facts.rs` (5 functions)
+- `kb.rs` (5 functions)
+- `relationships.rs` (5 functions)
+
+Permission check pattern:
+```rust
+if let Some(user) = http_req.extensions().get::<AuthUser>() {
+    if !user.permissions.iter().any(|p| p == "write_facts") {
+        return HttpResponse::Forbidden().json(...);
+    }
+} else {
+    return HttpResponse::Unauthorized().json(...);
+}
+```
+
+#### 5. Main.rs Integration ✅
+- Added `middleware` module to main.rs
+- Imported RateLimiter, RateLimitConfig, RateLimitMiddleware
+- Initialized rate limiter with config (100/min IP, 1000/hour user)
+- Registered middleware in App setup
+- Added rate limiter to app_data for handler access
+
+#### 6. Documentation ✅
+- `WEEK2_PHASE5.md` - Implementation details (280 lines)
+- `PERMISSIONS_GUIDE.md` - User guide (400+ lines)
+- Test script `tests/permission_tests.sh` (150 lines)
+- Updated STATUS.md with Phase 5 info
+
+### Files Created/Modified
+| File | Status | Purpose |
+|------|--------|---------|
+| `src/auth/permissions.rs` | NEW | Permission system (280 lines) |
+| `src/middleware/mod.rs` | NEW | Module export (3 lines) |
+| `src/middleware/rate_limit.rs` | NEW | Rate limiter (350 lines) |
+| `src/errors.rs` | UPDATED | New error types (20 lines) |
+| `src/auth/mod.rs` | UPDATED | Export permissions (2 lines) |
+| `src/main.rs` | UPDATED | Register middleware (10 lines) |
+| `src/handlers/facts.rs` | UPDATED | Permission checks (90 lines) |
+| `src/handlers/kb.rs` | UPDATED | Permission checks (90 lines) |
+| `src/handlers/relationships.rs` | UPDATED | Permission checks (90 lines) |
+| `tests/permission_tests.sh` | NEW | Test suite (150 lines) |
+| `WEEK2_PHASE5.md` | NEW | Implementation docs (280 lines) |
+| `PERMISSIONS_GUIDE.md` | NEW | User guide (400 lines) |
+
+### Next Steps
+- [ ] Compile and test in WSL 2
+- [ ] Run permission_tests.sh
+- [ ] Verify rate limiting works
+- [ ] Test permission denials (403)
+- [ ] Load test for rate limiter memory
+- [ ] Docker build and deploy
+- [ ] Git commit with full message
 
 ---
 

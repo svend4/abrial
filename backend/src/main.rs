@@ -9,10 +9,12 @@ mod db;
 mod errors;
 mod auth;
 mod cache;
+mod middleware;
 
 use handlers::*;
 use auth::jwt::JwtManager;
 use auth::middleware::JwtMiddleware;
+use middleware::{RateLimiter, RateLimitConfig, RateLimitMiddleware};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -44,8 +46,16 @@ async fn main() -> std::io::Result<()> {
     // Initialize JWT manager
     let jwt_manager = JwtManager::new(jwt_secret);
 
+    // Initialize rate limiter
+    let rate_limit_config = RateLimitConfig {
+        ip_requests_per_minute: 100,
+        user_requests_per_hour: 1000,
+    };
+    let rate_limiter = RateLimiter::new(rate_limit_config);
+
     println!("✓ Database connected");
     println!("✓ JWT authentication enabled");
+    println!("✓ Rate limiting enabled (100 req/min per IP, 1000 req/hour per user)");
     println!("✓ Starting Abrial API server on http://0.0.0.0:8000");
 
     // Start HTTP server
@@ -53,7 +63,9 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(jwt_manager.clone()))
+            .app_data(web::Data::new(rate_limiter.clone()))
             .wrap(middleware::Logger::default())
+            .wrap(RateLimitMiddleware::new(rate_limiter.clone()))
             .service(
                 web::scope("/api/v1")
                     // Health check (public)

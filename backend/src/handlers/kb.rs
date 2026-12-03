@@ -1,8 +1,9 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpResponse, HttpRequest};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use crate::auth::AuthUser;
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct KnowledgeBase {
@@ -23,8 +24,24 @@ pub struct CreateKBRequest {
 
 pub async fn create_kb(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     req: web::Json<CreateKBRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_kb") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to create knowledge bases"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let id = Uuid::new_v4();
     let now = Utc::now();
     let is_public = req.is_public.unwrap_or(false);
@@ -58,8 +75,24 @@ pub async fn create_kb(
 
 pub async fn read_kb(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_kb") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to read knowledge bases"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query_as::<_, KnowledgeBase>(
         "SELECT id, name, description, is_public, created_at, updated_at FROM knowledge_bases WHERE id = $1"
     )
@@ -83,7 +116,25 @@ pub async fn read_kb(
     }
 }
 
-pub async fn list_kb(pool: web::Data<PgPool>) -> HttpResponse {
+pub async fn list_kb(
+    pool: web::Data<PgPool>,
+    http_req: HttpRequest,
+) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_kb") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to list knowledge bases"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query_as::<_, KnowledgeBase>(
         "SELECT id, name, description, is_public, created_at, updated_at FROM knowledge_bases LIMIT 100"
     )
@@ -113,9 +164,25 @@ pub struct UpdateKBRequest {
 
 pub async fn update_kb(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateKBRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_kb") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to update knowledge bases"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let kb_id = id.into_inner();
     let now = Utc::now();
 
@@ -171,8 +238,24 @@ pub async fn update_kb(
 
 pub async fn delete_kb(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "delete_kb") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to delete knowledge bases"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
         .bind(id.into_inner())
         .execute(pool.get_ref())

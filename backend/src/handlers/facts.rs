@@ -1,8 +1,9 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpResponse, HttpRequest};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use crate::auth::AuthUser;
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Fact {
@@ -36,8 +37,24 @@ pub struct UpdateFactRequest {
 
 pub async fn create_fact(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     req: web::Json<CreateFactRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_facts") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to create facts"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let id = Uuid::new_v4();
     let now = Utc::now();
 
@@ -73,8 +90,24 @@ pub async fn create_fact(
 
 pub async fn read_fact(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_facts") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to read facts"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query_as::<_, Fact>(
         "SELECT id, kb_id, entity_id, property, value, confidence, provenance, created_at, updated_at FROM facts WHERE id = $1"
     )
@@ -100,8 +133,24 @@ pub async fn read_fact(
 
 pub async fn list_facts(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_facts") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to list facts"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let kb_id_str = query.get("kb_id");
 
     let result = if let Some(kb_id_str) = kb_id_str {
@@ -141,9 +190,25 @@ pub async fn list_facts(
 
 pub async fn update_fact(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateFactRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_facts") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to update facts"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let fact_id = id.into_inner();
     let now = Utc::now();
 
@@ -200,8 +265,24 @@ pub async fn update_fact(
 
 pub async fn delete_fact(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "delete_facts") {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to delete facts"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query("DELETE FROM facts WHERE id = $1")
         .bind(id.into_inner())
         .execute(pool.get_ref())

@@ -1,9 +1,10 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpResponse, HttpRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use crate::auth::AuthUser;
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Relationship {
@@ -36,8 +37,24 @@ pub struct UpdateRelationshipRequest {
 
 pub async fn create_relationship(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     req: web::Json<CreateRelationshipRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_relationships") {
+            return HttpResponse::Forbidden().json(json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to create relationships"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let id = Uuid::new_v4();
     let now = Utc::now();
     let entities_json = json!(req.entities);
@@ -73,8 +90,24 @@ pub async fn create_relationship(
 
 pub async fn read_relationship(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_relationships") {
+            return HttpResponse::Forbidden().json(json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to read relationships"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query_as::<_, Relationship>(
         "SELECT id, kb_id, relation_type, entities, properties, confidence, created_at, updated_at FROM relationships WHERE id = $1"
     )
@@ -100,8 +133,24 @@ pub async fn read_relationship(
 
 pub async fn list_relationships(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "read_relationships") {
+            return HttpResponse::Forbidden().json(json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to list relationships"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let kb_id_str = query.get("kb_id");
 
     let result = if let Some(kb_id_str) = kb_id_str {
@@ -141,9 +190,25 @@ pub async fn list_relationships(
 
 pub async fn update_relationship(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateRelationshipRequest>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "write_relationships") {
+            return HttpResponse::Forbidden().json(json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to update relationships"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let rel_id = id.into_inner();
     let now = Utc::now();
 
@@ -203,8 +268,24 @@ pub async fn update_relationship(
 
 pub async fn delete_relationship(
     pool: web::Data<PgPool>,
+    http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    // Check permission
+    if let Some(user) = http_req.extensions().get::<AuthUser>() {
+        if !user.permissions.iter().any(|p| p == "delete_relationships") {
+            return HttpResponse::Forbidden().json(json!({
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to delete relationships"
+            }));
+        }
+    } else {
+        return HttpResponse::Unauthorized().json(json!({
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required"
+        }));
+    }
+
     let result = sqlx::query("DELETE FROM relationships WHERE id = $1")
         .bind(id.into_inner())
         .execute(pool.get_ref())

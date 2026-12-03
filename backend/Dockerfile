@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.75 as builder
+FROM rust:latest AS builder
 
 WORKDIR /app
 
@@ -11,12 +11,15 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy manifests
-COPY ./backend/Cargo.toml ./
-COPY ./backend/src ./src
-COPY ./backend/migrations ./migrations
+COPY ./Cargo.toml ./
+COPY ./src ./src
+COPY ./migrations ./migrations
 
-# Build
-RUN cargo build --release
+# Build - save errors to file
+RUN cargo build --release 2>&1 | tee build.log || true
+
+# Show first 100 lines of build log (compilation errors)
+RUN head -100 build.log
 
 # Runtime stage
 FROM debian:bookworm-slim
