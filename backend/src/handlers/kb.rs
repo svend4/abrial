@@ -1,10 +1,10 @@
 use actix_web::{web, HttpResponse};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct KnowledgeBase {
     pub id: Uuid,
     pub name: String,
@@ -99,6 +99,98 @@ pub async fn list_kb(pool: web::Data<PgPool>) -> HttpResponse {
             tracing::error!("Failed to list knowledge bases: {}", e);
             HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": "Failed to list knowledge bases"
+            }))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateKBRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub is_public: Option<bool>,
+}
+
+pub async fn update_kb(
+    pool: web::Data<PgPool>,
+    id: web::Path<Uuid>,
+    req: web::Json<UpdateKBRequest>,
+) -> HttpResponse {
+    let kb_id = id.into_inner();
+    let now = Utc::now();
+
+    let existing = sqlx::query("SELECT id FROM knowledge_bases WHERE id = $1")
+        .bind(kb_id)
+        .fetch_optional(pool.get_ref())
+        .await;
+
+    match existing {
+        Ok(Some(_)) => {
+            let result = sqlx::query_as::<_, KnowledgeBase>(
+                r#"
+                UPDATE knowledge_bases
+                SET name = COALESCE($1, name),
+                    description = COALESCE($2, description),
+                    is_public = COALESCE($3, is_public),
+                    updated_at = $4
+                WHERE id = $5
+                RETURNING id, name, description, is_public, created_at, updated_at
+                "#
+            )
+            .bind(&req.name)
+            .bind(&req.description)
+            .bind(req.is_public)
+            .bind(now)
+            .bind(kb_id)
+            .fetch_one(pool.get_ref())
+            .await;
+
+            match result {
+                Ok(kb) => HttpResponse::Ok().json(kb),
+                Err(e) => {
+                    tracing::error!("Failed to update knowledge base: {}", e);
+                    HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "Failed to update knowledge base"
+                    }))
+                }
+            }
+        }
+        Ok(None) => {
+            HttpResponse::NotFound().json(serde_json::json!({
+                "error": "Knowledge base not found"
+            }))
+        }
+        Err(e) => {
+            tracing::error!("Database error: {}", e);
+            HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "Database error"
+            }))
+        }
+    }
+}
+
+pub async fn delete_kb(
+    pool: web::Data<PgPool>,
+    id: web::Path<Uuid>,
+) -> HttpResponse {
+    let result = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(id.into_inner())
+        .execute(pool.get_ref())
+        .await;
+
+    match result {
+        Ok(res) if res.rows_affected() > 0 => {
+            HttpResponse::NoContent().finish()
+        }
+        Ok(_) => {
+            HttpResponse::NotFound().json(serde_json::json!({
+                "error": "Knowledge base not found"
+            }))
+        }
+        Err(e) => {
+            tracing::error!("Failed to delete knowledge base: {}", e);
+            HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "Failed to delete knowledge base"
             }))
         }
     }

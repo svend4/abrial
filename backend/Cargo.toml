@@ -9,29 +9,31 @@ description = "Transparent Semantic Knowledge Engine - API Server"
 
 [dependencies]
 actix-web = "4.4"
+actix-web-httpauth = "0.8"
 actix-rt = "2.9"
 tokio = { version = "1.35", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono"] }
-uuid = { version = "1.6", features = ["v4", "serde"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+uuid = { version = "1.9", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 thiserror = "1.0"
 futures = "0.3"
-redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }
-elasticsearch = "0.21"
-rand = "0.8"
+# redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }  # TODO: Week 2 - Redis caching
+# elasticsearch = "0.21"  # TODO: Week 2 - Elasticsearch full-text search
+# rand = "0.8"  # TODO: Week 2 - Random ID generation
 dotenv = "0.15"
-anyhow = "1.0"
+# anyhow = "1.0"  # TODO: Week 2 - Error handling improvements
 bytes = "1.5"
-clap = { version = "4.4", features = ["derive"] }
+base64 = "0.22"
+# clap = { version = "4.4", features = ["derive"] }  # TODO: Week 2 - CLI arguments
 lazy_static = "1.4"
 parking_lot = "0.12"
 
 # Semantic & NLP
-automerge = "0.5"
+# automerge = "0.5"  # TODO: Week 2 - CRDT for conflict-free sync
 
 [dev-dependencies]
 tokio-test = "0.4"
