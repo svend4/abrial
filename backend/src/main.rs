@@ -7,6 +7,8 @@ mod handlers;
 mod models;
 mod db;
 mod errors;
+mod auth;
+mod cache;
 
 use handlers::*;
 
@@ -63,6 +65,55 @@ async fn main() -> std::io::Result<()> {
                             .route("", web::post().to(kb::create_kb))
                             .route("", web::get().to(kb::list_kb))
                             .route("/{id}", web::get().to(kb::read_kb))
+                            .route("/{id}", web::put().to(kb::update_kb))
+                            .route("/{id}", web::delete().to(kb::delete_kb))
+                    )
+
+                    // Relationships endpoints
+                    .service(
+                        web::scope("/relationships")
+                            .route("", web::post().to(relationships::create_relationship))
+                            .route("", web::get().to(relationships::list_relationships))
+                            .route("/{id}", web::get().to(relationships::read_relationship))
+                            .route("/{id}", web::put().to(relationships::update_relationship))
+                            .route("/{id}", web::delete().to(relationships::delete_relationship))
+                    )
+
+                    // Provenance endpoints
+                    .service(
+                        web::scope("/provenance")
+                            .route("/{fact_id}", web::get().to(provenance::get_provenance_chain))
+                            .route("", web::post().to(provenance::add_provenance_level))
+                            .route("/{fact_id}/trace", web::get().to(provenance::trace_provenance))
+                            .route("/{fact_id}/verify", web::get().to(provenance::verify_provenance_chain))
+                    )
+
+                    // CRDT/Sync endpoints
+                    .service(
+                        web::scope("/sync")
+                            .route("/state", web::get().to(sync::get_sync_state))
+                            .route("/apply", web::post().to(sync::apply_crdt_operation))
+                            .route("/changes", web::get().to(sync::get_changes_since))
+                            .route("/resolve", web::post().to(sync::resolve_conflict))
+                    )
+
+                    // Search endpoints
+                    .service(
+                        web::scope("/search")
+                            .route("", web::post().to(search::full_text_search))
+                            .route("/semantic", web::post().to(search::semantic_search))
+                            .route("/entity", web::get().to(search::search_by_entity))
+                            .route("/property", web::get().to(search::search_by_property))
+                    )
+
+                    // Semantic/NLP endpoints
+                    .service(
+                        web::scope("/semantic")
+                            .route("/parse", web::post().to(semantic::parse_text))
+                            .route("/classify", web::post().to(semantic::classify_semantic))
+                            .route("/rules", web::post().to(semantic::apply_nlp_rules))
+                            .route("/morphology", web::get().to(semantic::morphological_analysis))
+                            .route("/similarity", web::get().to(semantic::semantic_similarity))
                     )
             )
     })
