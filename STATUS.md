@@ -61,6 +61,54 @@
 
 ---
 
+## ✅ Week 2 Phase 4 In Progress (2026-12-04)
+
+### Implementation Complete ✅
+
+#### 1. JWT Middleware Module ✅
+- Created `src/auth/middleware.rs` (103 lines)
+- Implements Actix-web Transform trait
+- Validates Bearer tokens from Authorization header
+- Returns 401 Unauthorized for invalid/missing tokens
+- Stores authenticated user in request extensions
+
+#### 2. Protected Routes ✅
+Applied `.wrap(JwtMiddleware)` to:
+- `/api/v1/facts/*` (all CRUD operations)
+- `/api/v1/kb/*` (all CRUD operations)
+- `/api/v1/relationships/*` (all CRUD operations)
+- `/api/v1/provenance/*` (all operations)
+- `/api/v1/sync/*` (all operations)
+
+#### 3. Public Endpoints (No middleware)
+- `GET /api/v1/health` - Health check
+- `POST /api/v1/auth/login` - Get JWT token
+- `POST /api/v1/auth/register` - Register user
+- `POST /api/v1/auth/refresh` - Refresh token
+- `GET /api/v1/auth/me` - Get current user
+
+#### 4. Test Suite ✅
+- Created `tests/middleware_tests.sh` (150 lines)
+- Tests all protected endpoints with/without tokens
+- Tests invalid token rejection
+- Tests valid token acceptance
+
+### Files Changed
+| File | Status | Lines |
+|------|--------|-------|
+| `backend/src/auth/middleware.rs` | NEW | +103 |
+| `backend/src/auth/mod.rs` | UPDATED | +2 |
+| `backend/src/main.rs` | UPDATED | +6 |
+| `backend/tests/middleware_tests.sh` | NEW | +150 |
+| **Total** | | **+261** |
+
+### Status: Compilation in Progress
+- Docker build started
+- Awaiting compilation results
+- Ready for testing once compiled
+
+---
+
 ## ✅ Week 2 Phase 3 Complete (2026-12-03)
 
 ### Deliverables Completed

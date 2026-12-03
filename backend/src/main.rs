@@ -12,6 +12,7 @@ mod cache;
 
 use handlers::*;
 use auth::jwt::JwtManager;
+use auth::middleware::JwtMiddleware;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -70,6 +71,7 @@ async fn main() -> std::io::Result<()> {
                     // Facts endpoints (protected)
                     .service(
                         web::scope("/facts")
+                            .wrap(JwtMiddleware)
                             .route("", web::post().to(facts::create_fact))
                             .route("", web::get().to(facts::list_facts))
                             .route("/{id}", web::get().to(facts::read_fact))
@@ -77,9 +79,10 @@ async fn main() -> std::io::Result<()> {
                             .route("/{id}", web::delete().to(facts::delete_fact))
                     )
 
-                    // Knowledge bases endpoints
+                    // Knowledge bases endpoints (protected)
                     .service(
                         web::scope("/kb")
+                            .wrap(JwtMiddleware)
                             .route("", web::post().to(kb::create_kb))
                             .route("", web::get().to(kb::list_kb))
                             .route("/{id}", web::get().to(kb::read_kb))
@@ -87,9 +90,10 @@ async fn main() -> std::io::Result<()> {
                             .route("/{id}", web::delete().to(kb::delete_kb))
                     )
 
-                    // Relationships endpoints
+                    // Relationships endpoints (protected)
                     .service(
                         web::scope("/relationships")
+                            .wrap(JwtMiddleware)
                             .route("", web::post().to(relationships::create_relationship))
                             .route("", web::get().to(relationships::list_relationships))
                             .route("/{id}", web::get().to(relationships::read_relationship))
@@ -97,18 +101,20 @@ async fn main() -> std::io::Result<()> {
                             .route("/{id}", web::delete().to(relationships::delete_relationship))
                     )
 
-                    // Provenance endpoints
+                    // Provenance endpoints (protected)
                     .service(
                         web::scope("/provenance")
+                            .wrap(JwtMiddleware)
                             .route("/{fact_id}", web::get().to(provenance::get_provenance_chain))
                             .route("", web::post().to(provenance::add_provenance_level))
                             .route("/{fact_id}/trace", web::get().to(provenance::trace_provenance))
                             .route("/{fact_id}/verify", web::get().to(provenance::verify_provenance_chain))
                     )
 
-                    // CRDT/Sync endpoints
+                    // CRDT/Sync endpoints (protected)
                     .service(
                         web::scope("/sync")
+                            .wrap(JwtMiddleware)
                             .route("/state", web::get().to(sync::get_sync_state))
                             .route("/apply", web::post().to(sync::apply_crdt_operation))
                             .route("/changes", web::get().to(sync::get_changes_since))
