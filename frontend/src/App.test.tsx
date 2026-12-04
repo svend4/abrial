@@ -1549,4 +1549,163 @@ describe('Abrial Frontend UI', () => {
     expect(await screen.findByText(/Deleted MACRO\\Bio/)).toBeInTheDocument();
     expect(mutated).toHaveBeenCalledTimes(2);
   });
+
+  it('displays EXPLAIN ANALYZE plan in SemanticSearch', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/explain')) {
+        return jsonResponse({
+          expr: 'Брат(Анна, B)',
+          relation: 'Брат',
+          relation_type: 'VIRT',
+          strategy: 'DynamicSchedule',
+          selected_slot: null,
+          estimated_rows: 2,
+          uses_tabling: false,
+          clauses: [
+            {
+              clause_index: 0,
+              head: 'Брат(X, Y)',
+              recursive: false,
+              steps: [
+                {
+                  order: 1,
+                  atom: 'Родитель(X, Z)',
+                  kind: 'REAL',
+                  strategy: "IndexedLookup(slot 0 'Ребёнок')",
+                  priority: 71,
+                  estimated_rows: 1,
+                  bound_vars: ['X', 'Z'],
+                },
+              ],
+            },
+          ],
+          recommendations: [],
+          analyzed: true,
+          actual_rows: 2,
+          actual_steps: 9,
+          elapsed_us: 45,
+        });
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: url } }, 404);
+    });
+
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <SemanticSearch kbId="family" preset="family" />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Explain Plan' }));
+    expect(await screen.findByText(/Strategy: DynamicSchedule/)).toBeInTheDocument();
+    expect(screen.getByText(/Actual: 2 row\(s\) · 9 steps · 45 µs/)).toBeInTheDocument();
+  });
+
+  it('supports v3.5 Engine Tools (branches, static analysis, embedded tests, SHA-256 chain) in WorkspaceOverview', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/branches') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            active_branch: 'main',
+            branch: {
+              name: 'exp',
+              parent_branch: 'main',
+              base_revision: 1,
+              head_revision: 1,
+              updated_at: 1700000100,
+              active: false,
+            },
+          },
+          201,
+        );
+      }
+      if (url.includes('/branches')) {
+        return jsonResponse({
+          active_branch: 'main',
+          count: 1,
+          branches: [
+            {
+              name: 'main',
+              parent_branch: null,
+              base_revision: 1,
+              head_revision: 1,
+              updated_at: 1700000000,
+              active: true,
+            },
+          ],
+        });
+      }
+      if (url.includes('/analysis')) {
+        return jsonResponse({
+          stratified: true,
+          strata: { Родитель: 0, Брат: 0 },
+          negative_cycles: [],
+          rule_cycles: [],
+          conflicts: [],
+          edges: [
+            {
+              from: 'Брат',
+              from_kind: 'VR',
+              to: 'Родитель',
+              edge_kind: 'read',
+              negative: false,
+            },
+          ],
+          warnings: [],
+        });
+      }
+      if (url.includes('/tests/run')) {
+        return jsonResponse({
+          total: 1,
+          passed: 1,
+          failed: 0,
+          results: [{ name: 'TestSmoke', passed: true, message: 'all 1 expectation(s) passed', steps: 2 }],
+        });
+      }
+      if (url.includes('/provenance/verify')) {
+        return jsonResponse({
+          valid: true,
+          checked_entries: 3,
+          legacy_entries: 0,
+          head_hash: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+          broken_at_seq: null,
+          reason: null,
+        });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 1,
+          can_undo: false,
+          can_redo: false,
+          undo_label: null,
+          redo_label: null,
+          total: 0,
+          entries: [],
+        });
+      }
+      if (url.includes('/revisions')) {
+        return jsonResponse({ id: 'family', current_revision: 1, revisions: [1] });
+      }
+      return jsonResponse({ ...sampleWorkspaceDetail, active_branch: 'main' });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={vi.fn()} />);
+    expect(await screen.findByText('v3.5 Engine Tools')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Rules' }));
+    expect(await screen.findByText(/Stratified: Yes/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Tests' }));
+    expect(await screen.findByText(/Embedded Tests: 1\/1 passed/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Verify SHA-256 Chain' }));
+    expect(await screen.findByText(/SHA-256 Chain: VALID/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('New branch name'), { target: { value: 'exp' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Branch' }));
+    expect(await screen.findByText(/Created branch 'exp'/)).toBeInTheDocument();
+  });
 });

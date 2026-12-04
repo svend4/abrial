@@ -1,33 +1,45 @@
+pub mod analysis;
 pub mod ddl;
 pub mod error;
+pub mod explain;
 pub mod graph;
 pub mod ids;
 pub mod json;
+pub mod merge;
 pub mod nav;
 pub mod nucleo;
 pub mod primitives;
+pub mod provenance;
 pub mod rules;
 pub mod schema;
+pub mod sha256;
 pub mod storage;
 pub mod tx;
 pub mod vr;
 
+pub use analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
 pub use ddl::{
     export_ddl, export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_query_atom,
     ExportScope, LoadReport,
 };
 pub use error::{AbrialError, AbrialResult};
+pub use explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 pub use json::{parse_json, JsonValue};
+pub use merge::{
+    three_way_merge, MergeConflict, MergeConflictKind, MergeReport, MergeStats, MergeStrategy,
+};
 pub use nav::{AspectSummary, CursorPosition, NavVirtualArg, NavVirtualTuple};
 pub use nucleo::NucleoIds;
 pub use primitives::PrimitiveOp;
-pub use rules::{RuleExecOptions, TxReport};
+pub use provenance::{FactProvenance, WhyNotReport, WhyNotSuggestion};
+pub use rules::{RuleExecOptions, TestCaseReport, TestSuiteReport, TxReport};
 pub use schema::{
     AspectDef, AspectForm, AssociationDef, ClassColumnSpec, ClassDef, FactRecord, LinkDef,
     ObjectRecord, RuleDef,
 };
+pub use sha256::{sha256_bytes, sha256_hex};
 pub use storage::{AspectInput, Network, NetworkStats};
 pub use tx::{Savepoint, TxTraceEvent};
 pub use vr::{DerivationNode, QueryArg, QueryOptions, QueryResult, QueryRow};

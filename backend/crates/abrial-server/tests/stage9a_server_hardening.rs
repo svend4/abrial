@@ -302,15 +302,7 @@ fn diskstore_corruption_recovery_and_journal_compaction() {
     // Verify `DiskStore::compact_journal` trims to `MAX_JOURNAL_ENTRIES`.
     let disk = DiskStore::open(data_dir.clone()).unwrap();
     let entries: Vec<JournalEntry> = (1..=650)
-        .map(|i| JournalEntry {
-            seq: i,
-            revision: i,
-            timestamp: 1000 + i,
-            op: "test".to_string(),
-            summary: format!("entry {i}"),
-            steps: 0,
-            events_count: 0,
-        })
+        .map(|i| JournalEntry::signed(i, i, 1000 + i, "test", format!("entry {i}"), 0, 0, "", ""))
         .collect();
     disk.compact_journal("beta", &entries).unwrap();
     let read_back = disk.read_journal("beta").unwrap();

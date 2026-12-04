@@ -1,6 +1,7 @@
 use crate::ddl::ast::{
     AspectSpecAst, AssociationClause, ClassDeclAst, CondAtomAst, FactAst, LinkDeclAst,
-    ObjectDeclAst, Quantifier, RuleAst, Span, Statement, StructDeclAst, TermAst,
+    ObjectDeclAst, Quantifier, RuleAst, Span, Statement, StructDeclAst, TermAst, TestActionAst,
+    TestCaseAst, TestExpectAst,
 };
 use crate::ddl::lexer::{tokenize, Token, TokenKind};
 use crate::error::{AbrialError, AbrialResult};
@@ -122,6 +123,10 @@ impl Parser {
                         let name = single_segment(&path, start_span, "RULE")?;
                         self.parse_rule_body(name, start_span)
                     }
+                    "TEST" if matches!(self.peek().kind, TokenKind::LParen) => {
+                        let name = single_segment(&path, start_span, "TEST")?;
+                        self.parse_test_body(name, start_span)
+                    }
                     _ => Ok(Statement::ObjectDecl(ObjectDeclAst {
                         path,
                         class_name: rhs,
@@ -131,7 +136,7 @@ impl Parser {
             }
             TokenKind::LParen => {
                 let rel_name = single_segment(&path, start_span, "relation")?;
-                let args = self.parse_arg_list()?;
+                let (args, arg_roles) = self.parse_arg_list()?;
                 // Peek past optional newlines? No: `:-` can be on same line or next line after `)`.
                 let saved = self.pos;
                 self.skip_newlines();
@@ -142,6 +147,7 @@ impl Parser {
                     Ok(Statement::Association(AssociationClause {
                         rel_name,
                         head_args: args,
+                        head_roles: arg_roles,
                         body,
                         span: start_span,
                     }))
@@ -154,6 +160,7 @@ impl Parser {
                     Ok(Statement::Fact(FactAst {
                         rel_name,
                         args,
+                        arg_roles,
                         span: start_span,
                     }))
                 }
@@ -376,9 +383,115 @@ impl Parser {
         Ok((aspect_type, hold, is_ref, is_source, domain_name))
     }
 
+    /// Checks whether a `RULE(...)` body begins with an optional directive preamble terminated by `;`
+    /// before `=>` at parenthesis depth 0 (`PRIORITY=...`, `ENABLED=...`, `REQUIRE(...)`, `ENSURE(...)`).
+    fn has_rule_directive_header(&self) -> bool {
+        let mut depth = 0usize;
+        let mut idx = self.pos;
+        while idx < self.tokens.len() {
+            match self.tokens[idx].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Semicolon if depth == 0 => return true,
+                TokenKind::FatArrow if depth == 0 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
     fn parse_rule_body(&mut self, name: String, span: Span) -> AbrialResult<Statement> {
         self.expect(TokenKind::LParen, "'(' to start RULE")?;
         self.skip_newlines();
+
+        let mut priority: i32 = 0;
+        let mut enabled: bool = true;
+        let mut require: Vec<CondAtomAst> = Vec::new();
+        let mut ensure: Vec<CondAtomAst> = Vec::new();
+
+        if self.has_rule_directive_header() {
+            while !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                let dtok = self.peek().clone();
+                let dname = self.parse_name(false)?;
+                match dname.to_ascii_uppercase().as_str() {
+                    "PRIORITY" => {
+                        self.expect(TokenKind::Eq, "'=' after PRIORITY")?;
+                        let tok = self.peek().clone();
+                        match tok.kind {
+                            TokenKind::Int(v) => {
+                                self.advance();
+                                priority = i32::try_from(v).map_err(|_| AbrialError::Parse {
+                                    line: tok.span.line,
+                                    col: tok.span.col,
+                                    message: format!("PRIORITY value {v} out of i32 range"),
+                                })?;
+                            }
+                            _ => {
+                                return Err(AbrialError::Parse {
+                                    line: tok.span.line,
+                                    col: tok.span.col,
+                                    message: format!(
+                                        "expected integer after PRIORITY=, found {:?}",
+                                        tok.kind
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    "ENABLED" => {
+                        self.expect(TokenKind::Eq, "'=' after ENABLED")?;
+                        let tok = self.peek().clone();
+                        let val = self.parse_name(false)?;
+                        match val.to_ascii_lowercase().as_str() {
+                            "true" | "1" => enabled = true,
+                            "false" | "0" => enabled = false,
+                            _ => {
+                                return Err(AbrialError::Parse {
+                                    line: tok.span.line,
+                                    col: tok.span.col,
+                                    message: format!(
+                                        "expected 'true' or 'false' after ENABLED=, found '{val}'"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    "REQUIRE" => {
+                        let atoms = self.parse_parenthesized_cond_list("REQUIRE")?;
+                        require.extend(atoms);
+                    }
+                    "ENSURE" => {
+                        let atoms = self.parse_parenthesized_cond_list("ENSURE")?;
+                        ensure.extend(atoms);
+                    }
+                    _ => {
+                        return Err(AbrialError::Parse {
+                            line: dtok.span.line,
+                            col: dtok.span.col,
+                            message: format!(
+                                "unknown RULE directive '{dname}' (expected PRIORITY, ENABLED, REQUIRE, or ENSURE)"
+                            ),
+                        });
+                    }
+                }
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::Semicolon, "';' after RULE directive preamble")?;
+            self.skip_newlines();
+        }
 
         // Parse LHS conditions until `=>`
         let mut lhs = Vec::new();
@@ -448,10 +561,132 @@ impl Parser {
 
         Ok(Statement::Rule(RuleAst {
             name,
+            priority,
+            enabled,
+            require,
+            ensure,
             lhs,
             alternatives,
             span,
         }))
+    }
+
+    fn parse_parenthesized_cond_list(&mut self, label: &str) -> AbrialResult<Vec<CondAtomAst>> {
+        self.expect(TokenKind::LParen, &format!("'(' to start {label}(...)"))?;
+        self.skip_newlines();
+        let mut atoms = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            atoms.push(self.parse_cond_atom()?);
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, &format!("')' to close {label}(...)"))?;
+        Ok(atoms)
+    }
+
+    fn parse_test_body(&mut self, name: String, span: Span) -> AbrialResult<Statement> {
+        self.expect(TokenKind::LParen, "'(' to start TEST")?;
+        self.skip_newlines();
+        let mut actions = Vec::new();
+        let mut expects = Vec::new();
+
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let item_span = self.peek().span;
+            let kw = self.parse_name(false)?;
+            match kw.to_ascii_uppercase().as_str() {
+                "ASSERT" => {
+                    self.expect(TokenKind::LParen, "'(' after ASSERT")?;
+                    self.skip_newlines();
+                    let fact = self.parse_inline_fact()?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RParen, "')' after ASSERT(...)")?;
+                    actions.push(TestActionAst::Assert(fact));
+                }
+                "EVENT" => {
+                    self.expect(TokenKind::LParen, "'(' after EVENT")?;
+                    self.skip_newlines();
+                    let fact = self.parse_inline_fact()?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RParen, "')' after EVENT(...)")?;
+                    actions.push(TestActionAst::Event(fact));
+                }
+                "RETRACT" => {
+                    self.expect(TokenKind::LParen, "'(' after RETRACT")?;
+                    self.skip_newlines();
+                    let fact = self.parse_inline_fact()?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RParen, "')' after RETRACT(...)")?;
+                    actions.push(TestActionAst::Retract(fact));
+                }
+                "EXPECT" => {
+                    self.expect(TokenKind::LParen, "'(' after EXPECT")?;
+                    self.skip_newlines();
+                    let atom = self.parse_cond_atom()?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RParen, "')' after EXPECT(...)")?;
+                    expects.push(TestExpectAst::QueryNonEmpty(atom));
+                }
+                "EXPECT_EMPTY" => {
+                    self.expect(TokenKind::LParen, "'(' after EXPECT_EMPTY")?;
+                    self.skip_newlines();
+                    let atom = self.parse_cond_atom()?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RParen, "')' after EXPECT_EMPTY(...)")?;
+                    expects.push(TestExpectAst::QueryEmpty(atom));
+                }
+                "EXPECT_ROLLBACK" => {
+                    if matches!(self.peek().kind, TokenKind::LParen) {
+                        self.advance();
+                        self.skip_newlines();
+                        self.expect(TokenKind::RParen, "')' after EXPECT_ROLLBACK(")?;
+                    }
+                    expects.push(TestExpectAst::Rollback);
+                }
+                _ => {
+                    return Err(AbrialError::Parse {
+                        line: item_span.line,
+                        col: item_span.col,
+                        message: format!(
+                            "unknown TEST item '{kw}' (expected ASSERT, EVENT, RETRACT, EXPECT, EXPECT_EMPTY, or EXPECT_ROLLBACK)"
+                        ),
+                    });
+                }
+            }
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')' to close TEST")?;
+        if matches!(self.peek().kind, TokenKind::Dot) {
+            self.advance();
+        }
+        Ok(Statement::Test(TestCaseAst {
+            name,
+            actions,
+            expects,
+            span,
+        }))
+    }
+
+    fn parse_inline_fact(&mut self) -> AbrialResult<FactAst> {
+        let span = self.peek().span;
+        let rel_name = self.parse_name(false)?;
+        let (args, arg_roles) = self.parse_arg_list()?;
+        Ok(FactAst {
+            rel_name,
+            args,
+            arg_roles,
+            span,
+        })
     }
 
     fn parse_cond_list_until_dot(&mut self) -> AbrialResult<Vec<CondAtomAst>> {
@@ -489,23 +724,41 @@ impl Parser {
             _ => Quantifier::None,
         };
         let rel_name = self.parse_name(false)?;
-        let args = self.parse_arg_list()?;
+        let (args, arg_roles) = self.parse_arg_list()?;
         Ok(CondAtomAst {
             quantifier,
             rel_name,
             args,
+            arg_roles,
             span,
         })
     }
 
-    fn parse_arg_list(&mut self) -> AbrialResult<Vec<TermAst>> {
+    fn parse_arg_list(&mut self) -> AbrialResult<(Vec<TermAst>, Vec<Option<String>>)> {
         self.expect(TokenKind::LParen, "'(' for argument list")?;
         let mut args = Vec::new();
+        let mut roles = Vec::new();
         self.skip_newlines();
         if !matches!(self.peek().kind, TokenKind::RParen) {
             loop {
                 self.skip_newlines();
+                let mut role: Option<String> = None;
+                if matches!(self.peek().kind, TokenKind::Word(_)) {
+                    let saved = self.pos;
+                    if let Ok(candidate) = self.parse_name(true) {
+                        if matches!(self.peek().kind, TokenKind::Eq) {
+                            self.advance();
+                            self.skip_newlines();
+                            role = Some(candidate);
+                        } else {
+                            self.pos = saved;
+                        }
+                    } else {
+                        self.pos = saved;
+                    }
+                }
                 args.push(self.parse_term()?);
+                roles.push(role);
                 self.skip_newlines();
                 if matches!(self.peek().kind, TokenKind::Comma) {
                     self.advance();
@@ -515,7 +768,10 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RParen, "')' to close argument list")?;
-        Ok(args)
+        if roles.iter().all(Option::is_none) {
+            roles.clear();
+        }
+        Ok((args, roles))
     }
 
     fn parse_term(&mut self) -> AbrialResult<TermAst> {

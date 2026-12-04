@@ -1,4 +1,4 @@
-use crate::ddl::ast::{CondAtomAst, Quantifier, TermAst};
+use crate::ddl::ast::{CondAtomAst, FactAst, Quantifier, TermAst, TestActionAst, TestExpectAst};
 use crate::ids::{AspectType, Categ, FactId, LinkType, ObjectId};
 use crate::storage::Network;
 use std::collections::HashSet;
@@ -275,6 +275,26 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
         let mut user_rules: Vec<_> = net.rules().filter(|r| !r.is_nucleo).collect();
         user_rules.sort_by_key(|r| r.id);
         for rule in user_rules {
+            let mut directives = Vec::new();
+            if rule.ast.priority != 0 {
+                directives.push(format!("PRIORITY={}", rule.ast.priority));
+            }
+            if !rule.ast.enabled {
+                directives.push("ENABLED=false".to_string());
+            }
+            if !rule.ast.require.is_empty() {
+                let req: Vec<String> = rule.ast.require.iter().map(format_atom).collect();
+                directives.push(format!("REQUIRE({})", req.join(", ")));
+            }
+            if !rule.ast.ensure.is_empty() {
+                let ens: Vec<String> = rule.ast.ensure.iter().map(format_atom).collect();
+                directives.push(format!("ENSURE({})", ens.join(", ")));
+            }
+            let header = if directives.is_empty() {
+                String::new()
+            } else {
+                format!("{}; ", directives.join(", "))
+            };
             let lhs: Vec<String> = rule.ast.lhs.iter().map(format_atom).collect();
             let alts: Vec<String> = rule
                 .ast
@@ -283,11 +303,40 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                 .map(|alt| alt.iter().map(format_atom).collect::<Vec<_>>().join(", "))
                 .collect();
             out.push_str(&format!(
-                "{}:RULE({} => {})\n",
+                "{}:RULE({}{} => {})\n",
                 rule.name,
+                header,
                 lhs.join(", "),
                 alts.join(" | ")
             ));
+        }
+
+        // 8. Declarative embedded TEST cases (v3.5; omitted when empty for 100% classic parity)
+        for tc in net.tests() {
+            let mut items = Vec::new();
+            for act in &tc.actions {
+                match act {
+                    TestActionAst::Assert(f) => {
+                        items.push(format!("ASSERT({})", format_fact_ast(f)))
+                    }
+                    TestActionAst::Event(f) => items.push(format!("EVENT({})", format_fact_ast(f))),
+                    TestActionAst::Retract(f) => {
+                        items.push(format!("RETRACT({})", format_fact_ast(f)))
+                    }
+                }
+            }
+            for exp in &tc.expects {
+                match exp {
+                    TestExpectAst::QueryNonEmpty(a) => {
+                        items.push(format!("EXPECT({})", format_atom(a)))
+                    }
+                    TestExpectAst::QueryEmpty(a) => {
+                        items.push(format!("EXPECT_EMPTY({})", format_atom(a)))
+                    }
+                    TestExpectAst::Rollback => items.push("EXPECT_ROLLBACK".to_string()),
+                }
+            }
+            out.push_str(&format!("{}:TEST({})\n", tc.name, items.join(", ")));
         }
     }
 
@@ -313,6 +362,28 @@ fn format_fact_arg(net: &Network, oid: ObjectId, is_poly: bool) -> String {
     display
 }
 
+fn format_args_with_roles(args: &[TermAst], roles: &[Option<String>]) -> String {
+    args.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let ts = format_term(t);
+            match roles.get(i).and_then(|r| r.as_deref()) {
+                Some(role) => format!("{role}={ts}"),
+                None => ts,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_fact_ast(f: &FactAst) -> String {
+    format!(
+        "{}({})",
+        f.rel_name,
+        format_args_with_roles(&f.args, &f.arg_roles)
+    )
+}
+
 fn format_atom(atom: &CondAtomAst) -> String {
     let q = match atom.quantifier {
         Quantifier::None => "",
@@ -320,8 +391,11 @@ fn format_atom(atom: &CondAtomAst) -> String {
         Quantifier::Once => "^",
         Quantifier::Rep => "@",
     };
-    let args: Vec<String> = atom.args.iter().map(format_term).collect();
-    format!("{q}{}({})", atom.rel_name, args.join(","))
+    format!(
+        "{q}{}({})",
+        atom.rel_name,
+        format_args_with_roles(&atom.args, &atom.arg_roles)
+    )
 }
 
 fn format_term(term: &TermAst) -> String {

@@ -218,6 +218,7 @@ impl<'a> VrEvaluator<'a> {
                 quantifier: Quantifier::None,
                 rel_name: rel_name.to_string(),
                 args: atom_terms,
+                arg_roles: Vec::new(),
                 span: Default::default(),
             };
             let ok = self.eval_primitive(op, &atom, &mut frame)?;
@@ -1866,6 +1867,16 @@ impl Network {
         args: &[QueryArg],
         options: QueryOptions,
     ) -> AbrialResult<QueryResult> {
+        let (res, _) = self.query_with_steps(rel_name, args, options)?;
+        Ok(res)
+    }
+
+    pub(crate) fn query_with_steps(
+        &self,
+        rel_name: &str,
+        args: &[QueryArg],
+        options: QueryOptions,
+    ) -> AbrialResult<(QueryResult, usize)> {
         let mut columns = Vec::new();
         for arg in args {
             if let QueryArg::Var(v) = arg {
@@ -1884,6 +1895,7 @@ impl Network {
             memo: HashMap::new(),
         };
         let raw_rows = evaluator.eval_call(rel_name, args, 0)?;
+        let steps = evaluator.steps;
 
         let mut rows = Vec::with_capacity(raw_rows.len());
         for (frame, trace) in raw_rows {
@@ -1916,19 +1928,55 @@ impl Network {
             });
         }
 
-        Ok(QueryResult {
-            relation: rel_name.to_string(),
-            columns,
-            rows,
-        })
+        Ok((
+            QueryResult {
+                relation: rel_name.to_string(),
+                columns,
+                rows,
+            },
+            steps,
+        ))
     }
 
     /// Parses and evaluates a textual Abrial query like `"Брат(Иван, X)"` or `"Beg(W1, B)"`.
     /// Qualified identifiers (`Obj:Class`) or existing domain objects become bound arguments;
     /// unbound identifiers become query variables.
     pub fn query_str(&self, expr: &str, options: QueryOptions) -> AbrialResult<QueryResult> {
-        let atom = parse_query_atom(expr)?;
+        let (res, _) = self.query_str_with_steps(expr, options)?;
+        Ok(res)
+    }
+
+    pub(crate) fn query_str_with_steps(
+        &self,
+        expr: &str,
+        options: QueryOptions,
+    ) -> AbrialResult<(QueryResult, usize)> {
+        let (rel_name, args) = self.resolve_query_str_args(expr)?;
+        self.query_with_steps(&rel_name, &args, options)
+    }
+
+    pub(crate) fn resolve_query_str_args(
+        &self,
+        expr: &str,
+    ) -> AbrialResult<(String, Vec<QueryArg>)> {
+        let mut atom = parse_query_atom(expr)?;
         let ldef = self.link_id(&atom.rel_name).map(|id| &self.links[&id]);
+        if atom.arg_roles.iter().any(Option::is_some) {
+            let Some(ld) = ldef else {
+                return Err(AbrialError::Query(format!(
+                    "named role arguments require a declared relation, not '{}'",
+                    atom.rel_name
+                )));
+            };
+            atom.args = crate::ddl::reorder_named_args(
+                ld,
+                &atom.arg_roles,
+                &atom.args,
+                true,
+                self.config().strict_v16,
+            )?;
+            atom.arg_roles.clear();
+        }
         let mut args = Vec::with_capacity(atom.args.len());
 
         for (idx, term) in atom.args.iter().enumerate() {
@@ -2008,7 +2056,7 @@ impl Network {
             }
         }
 
-        self.query(&atom.rel_name, &args, options)
+        Ok((atom.rel_name, args))
     }
 
     /// Resolves a compound local path `A\B\C` read-only by walking the `GENLK` class chain

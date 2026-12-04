@@ -1,5 +1,5 @@
-use abrial_core::json::json_str;
-use abrial_core::{parse_json, AbrialError, AbrialResult, JsonValue};
+use abrial_core::json::{json_opt_str, json_str};
+use abrial_core::{parse_json, sha256_hex, AbrialError, AbrialResult, JsonValue};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ pub struct WorkspaceMeta {
     pub updated_at: u64,
 }
 
-/// Single append-only audit entry stored in `<data_dir>/<kb_id>/journal.jsonl`.
+/// Single append-only cryptographic audit entry stored in `<data_dir>/<kb_id>/journal.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEntry {
     pub seq: u64,
@@ -45,19 +45,67 @@ pub struct JournalEntry {
     pub summary: String,
     pub steps: usize,
     pub events_count: usize,
+    pub ddl_hash: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
 }
 
 impl JournalEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn signed(
+        seq: u64,
+        revision: u64,
+        timestamp: u64,
+        op: impl Into<String>,
+        summary: impl Into<String>,
+        steps: usize,
+        events_count: usize,
+        ddl: &str,
+        prev_hash: &str,
+    ) -> Self {
+        let mut entry = Self {
+            seq,
+            revision,
+            timestamp,
+            op: op.into(),
+            summary: summary.into(),
+            steps,
+            events_count,
+            ddl_hash: sha256_hex(ddl.as_bytes()),
+            prev_hash: prev_hash.to_string(),
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = entry.compute_entry_hash();
+        entry
+    }
+
+    pub fn compute_entry_hash(&self) -> String {
+        let payload = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.seq,
+            self.revision,
+            self.timestamp,
+            self.op,
+            self.summary,
+            self.ddl_hash,
+            self.prev_hash
+        );
+        sha256_hex(payload.as_bytes())
+    }
+
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{}}}",
+            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{},\"ddl_hash\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
             self.seq,
             self.revision,
             self.timestamp,
             json_str(&self.op),
             json_str(&self.summary),
             self.steps,
-            self.events_count
+            self.events_count,
+            json_str(&self.ddl_hash),
+            json_str(&self.prev_hash),
+            json_str(&self.entry_hash)
         )
     }
 
@@ -73,8 +121,151 @@ impl JournalEntry {
                 .get("events_count")
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.0) as usize,
+            ddl_hash: v
+                .get("ddl_hash")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            prev_hash: v
+                .get("prev_hash")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            entry_hash: v
+                .get("entry_hash")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
         })
     }
+}
+
+/// Result of cryptographic SHA-256 hash-chain verification over a workspace journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainVerification {
+    pub valid: bool,
+    pub checked_entries: usize,
+    pub legacy_entries: usize,
+    pub head_hash: Option<String>,
+    pub broken_at_seq: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl ChainVerification {
+    pub fn to_json(&self) -> String {
+        let broken = self
+            .broken_at_seq
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            "{{\"valid\":{},\"checked_entries\":{},\"legacy_entries\":{},\"head_hash\":{},\"broken_at_seq\":{},\"reason\":{}}}",
+            self.valid,
+            self.checked_entries,
+            self.legacy_entries,
+            json_opt_str(self.head_hash.as_deref()),
+            broken,
+            json_opt_str(self.reason.as_deref())
+        )
+    }
+}
+
+/// Verifies integrity and hash-chain linkage of `entries` (backward-compatible with pre-9B legacy entries).
+pub fn verify_journal_chain(entries: &[JournalEntry]) -> ChainVerification {
+    let mut checked = 0usize;
+    let mut legacy = 0usize;
+    let mut prev_seen: Option<String> = None;
+
+    for e in entries {
+        if e.entry_hash.is_empty() {
+            if prev_seen.is_some() {
+                return ChainVerification {
+                    valid: false,
+                    checked_entries: checked,
+                    legacy_entries: legacy,
+                    head_hash: prev_seen,
+                    broken_at_seq: Some(e.seq),
+                    reason: Some(format!(
+                        "unsigned legacy entry seq={} appeared after signed entries",
+                        e.seq
+                    )),
+                };
+            }
+            legacy += 1;
+            continue;
+        }
+        let expected = e.compute_entry_hash();
+        if e.entry_hash != expected {
+            return ChainVerification {
+                valid: false,
+                checked_entries: checked,
+                legacy_entries: legacy,
+                head_hash: prev_seen,
+                broken_at_seq: Some(e.seq),
+                reason: Some(format!("entry_hash mismatch at seq={}", e.seq)),
+            };
+        }
+        if let Some(ref prev) = prev_seen {
+            if &e.prev_hash != prev {
+                return ChainVerification {
+                    valid: false,
+                    checked_entries: checked,
+                    legacy_entries: legacy,
+                    head_hash: prev_seen,
+                    broken_at_seq: Some(e.seq),
+                    reason: Some(format!("prev_hash linkage broken at seq={}", e.seq)),
+                };
+            }
+        }
+        prev_seen = Some(e.entry_hash.clone());
+        checked += 1;
+    }
+
+    ChainVerification {
+        valid: true,
+        checked_entries: checked,
+        legacy_entries: legacy,
+        head_hash: prev_seen,
+        broken_at_seq: None,
+        reason: None,
+    }
+}
+
+/// Persisted metadata for one branch stored inside `<data_dir>/<kb_id>/branches.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedBranchMeta {
+    pub name: String,
+    pub parent_branch: Option<String>,
+    pub base_revision: u64,
+    pub head_revision: u64,
+    pub updated_at: u64,
+}
+
+/// Persisted branch table for one workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedBranchesFile {
+    pub active_branch: String,
+    pub branches: Vec<PersistedBranchMeta>,
+}
+
+/// Validates a branch name against path traversal and unsafe characters.
+pub fn validate_branch_name(name: &str) -> AbrialResult<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(AbrialError::Schema(
+            "branch name must be 1..=64 characters".to_string(),
+        ));
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return Err(AbrialError::Schema(format!("invalid branch name '{name}'")));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(AbrialError::Schema(format!(
+            "invalid branch name '{name}' (allowed: ASCII letters, digits, '-', '_', '.')"
+        )));
+    }
+    Ok(())
 }
 
 /// Zero-dependency atomic file-system persistence store for Abrial workspaces.
@@ -308,6 +499,134 @@ impl DiskStore {
             }
         }
         Ok(entries)
+    }
+
+    pub fn save_branches_meta(
+        &self,
+        kb_id: &str,
+        meta: &PersistedBranchesFile,
+    ) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        let items: Vec<String> = meta
+            .branches
+            .iter()
+            .map(|b| {
+                format!(
+                    "    {{\"name\":{},\"parent_branch\":{},\"base_revision\":{},\"head_revision\":{},\"updated_at\":{}}}",
+                    json_str(&b.name),
+                    json_opt_str(b.parent_branch.as_deref()),
+                    b.base_revision,
+                    b.head_revision,
+                    b.updated_at
+                )
+            })
+            .collect();
+        let json = format!(
+            "{{\n  \"version\": 1,\n  \"active_branch\": {},\n  \"branches\": [\n{}\n  ]\n}}\n",
+            json_str(&meta.active_branch),
+            items.join(",\n")
+        );
+        atomic_write(&dir.join("branches.json"), json.as_bytes())
+    }
+
+    pub fn load_branches_meta(&self, kb_id: &str) -> AbrialResult<Option<PersistedBranchesFile>> {
+        let path = self.safe_workspace_dir(kb_id)?.join("branches.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        let parsed = parse_json(&raw)
+            .map_err(|e| AbrialError::Schema(format!("corrupted branches.json: {e}")))?;
+        let active_branch = parsed
+            .get("active_branch")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main")
+            .to_string();
+        let mut branches = Vec::new();
+        if let Some(arr) = parsed.get("branches").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if validate_branch_name(name).is_err() {
+                    continue;
+                }
+                let parent_branch = item
+                    .get("parent_branch")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let base_revision = item
+                    .get("base_revision")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as u64;
+                let head_revision = item
+                    .get("head_revision")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(base_revision as f64) as u64;
+                let updated_at = item
+                    .get("updated_at")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as u64;
+                branches.push(PersistedBranchMeta {
+                    name: name.to_string(),
+                    parent_branch,
+                    base_revision,
+                    head_revision,
+                    updated_at,
+                });
+            }
+        }
+        Ok(Some(PersistedBranchesFile {
+            active_branch,
+            branches,
+        }))
+    }
+
+    pub fn save_branch_snapshot(&self, kb_id: &str, branch: &str, ddl: &str) -> AbrialResult<()> {
+        validate_branch_name(branch)?;
+        let dir = self.safe_workspace_dir(kb_id)?.join("branches");
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(format!("{branch}.ab")), ddl.as_bytes())
+    }
+
+    pub fn save_branch_base(&self, kb_id: &str, branch: &str, ddl: &str) -> AbrialResult<()> {
+        validate_branch_name(branch)?;
+        let dir = self.safe_workspace_dir(kb_id)?.join("branches");
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(format!("{branch}.base.ab")), ddl.as_bytes())
+    }
+
+    pub fn load_branch_snapshot(&self, kb_id: &str, branch: &str) -> AbrialResult<Option<String>> {
+        validate_branch_name(branch)?;
+        let path = self
+            .safe_workspace_dir(kb_id)?
+            .join("branches")
+            .join(format!("{branch}.ab"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(fs::read_to_string(path)?))
+    }
+
+    pub fn load_branch_base(&self, kb_id: &str, branch: &str) -> AbrialResult<Option<String>> {
+        validate_branch_name(branch)?;
+        let path = self
+            .safe_workspace_dir(kb_id)?
+            .join("branches")
+            .join(format!("{branch}.base.ab"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(fs::read_to_string(path)?))
+    }
+
+    pub fn delete_branch_files(&self, kb_id: &str, branch: &str) -> AbrialResult<()> {
+        validate_branch_name(branch)?;
+        let dir = self.safe_workspace_dir(kb_id)?.join("branches");
+        let _ = fs::remove_file(dir.join(format!("{branch}.ab")));
+        let _ = fs::remove_file(dir.join(format!("{branch}.base.ab")));
+        Ok(())
     }
 
     pub fn delete_workspace(&self, kb_id: &str) -> AbrialResult<()> {

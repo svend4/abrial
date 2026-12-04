@@ -1,8 +1,10 @@
-use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermAst};
+use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermAst, TestCaseAst};
+use crate::ddl::{normalize_cond_atom, reorder_named_args};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 use crate::nucleo::{bootstrap_nucleo, NucleoIds};
-use crate::primitives::PrimitiveOp;
+use crate::primitives::{values_equal, PrimitiveOp};
+use crate::provenance::FactProvenance;
 use crate::schema::{
     AspectDef, AspectForm, AssociationDef, ClassColumnSpec, ClassDef, FactRecord, LinkDef,
     ObjectRecord, RuleDef,
@@ -137,6 +139,11 @@ pub struct Network {
     /// Materialized reflexive AST objects (`RALT`, `RCOND`, `RVAR`, `REF`, `LITER`, values) owned by each `RULE`.
     pub(crate) rule_ast_objects: HashMap<ObjectId, Vec<ObjectId>>,
 
+    /// Declarative embedded verification test cases (`Name:TEST(...)`, v3.5).
+    pub(crate) tests: BTreeMap<String, TestCaseAst>,
+    /// Persistent rule-transaction provenance keyed by `FactId` (v3.5).
+    pub(crate) fact_provenance: HashMap<FactId, FactProvenance>,
+
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
     pub(crate) active_events: Vec<FactId>,
@@ -181,6 +188,8 @@ impl Network {
             link_key_objects: HashMap::new(),
             vr_ast_objects: HashMap::new(),
             rule_ast_objects: HashMap::new(),
+            tests: BTreeMap::new(),
+            fact_provenance: HashMap::new(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),
@@ -1089,14 +1098,31 @@ impl Network {
     }
 
     /// Registers a virtual association clause (`VR`), upgrading the link's `ltype` to `Virt`.
-    pub fn add_association_clause(&mut self, clause: AssociationClause) -> AbrialResult<()> {
+    pub fn add_association_clause(&mut self, mut clause: AssociationClause) -> AbrialResult<()> {
         let link_id = self.link_id(&clause.rel_name).ok_or_else(|| {
             AbrialError::Schema(format!(
                 "association references undeclared relation '{}'",
                 clause.rel_name
             ))
         })?;
-        let arity = self.links[&link_id].arity();
+        let ldef = self.links[&link_id].clone();
+        if clause.head_roles.iter().any(Option::is_some) {
+            clause.head_args = reorder_named_args(
+                &ldef,
+                &clause.head_roles,
+                &clause.head_args,
+                false,
+                self.config.strict_v16,
+            )?;
+            clause.head_roles.clear();
+        }
+        let mut normalized_body = Vec::with_capacity(clause.body.len());
+        for atom in &clause.body {
+            normalized_body.push(normalize_cond_atom(self, atom, false)?);
+        }
+        clause.body = normalized_body;
+
+        let arity = ldef.arity();
         if clause.head_args.len() != arity {
             return Err(AbrialError::ArityMismatch {
                 relation: clause.rel_name.clone(),
@@ -1104,7 +1130,7 @@ impl Network {
                 actual: clause.head_args.len(),
             });
         }
-        if self.links[&link_id].is_nucleo {
+        if ldef.is_nucleo {
             return Err(AbrialError::ImmutableNucleo(format!(
                 "cannot attach association clause to Nucleo relation '{}'",
                 clause.rel_name
@@ -1142,13 +1168,51 @@ impl Network {
     }
 
     /// Registers a production rule (`RULE`), creates its reflexive descriptor, and indexes LHS predicates.
-    pub fn add_rule(&mut self, ast: RuleAst) -> AbrialResult<ObjectId> {
+    pub fn add_rule(&mut self, mut ast: RuleAst) -> AbrialResult<ObjectId> {
         if self.rule_by_name.contains_key(&ast.name) {
             return Err(AbrialError::Schema(format!(
                 "rule '{}' is already defined",
                 ast.name
             )));
         }
+        if self.config.strict_v16
+            && (ast.priority != 0
+                || !ast.enabled
+                || !ast.require.is_empty()
+                || !ast.ensure.is_empty())
+        {
+            return Err(AbrialError::Schema(format!(
+                "RULE '{}' uses v3.5 directives (PRIORITY/ENABLED/REQUIRE/ENSURE), which are disabled in strict_v16 mode",
+                ast.name
+            )));
+        }
+
+        // Normalize named-role arguments across LHS, REQUIRE, ENSURE, and RHS alternatives.
+        ast.lhs = ast
+            .lhs
+            .iter()
+            .map(|a| normalize_cond_atom(self, a, false))
+            .collect::<AbrialResult<Vec<_>>>()?;
+        ast.require = ast
+            .require
+            .iter()
+            .map(|a| normalize_cond_atom(self, a, false))
+            .collect::<AbrialResult<Vec<_>>>()?;
+        ast.ensure = ast
+            .ensure
+            .iter()
+            .map(|a| normalize_cond_atom(self, a, false))
+            .collect::<AbrialResult<Vec<_>>>()?;
+        let mut norm_alts = Vec::with_capacity(ast.alternatives.len());
+        for alt in &ast.alternatives {
+            let norm_alt = alt
+                .iter()
+                .map(|a| normalize_cond_atom(self, a, false))
+                .collect::<AbrialResult<Vec<_>>>()?;
+            norm_alts.push(norm_alt);
+        }
+        ast.alternatives = norm_alts;
+
         let rule_cls = self.nucleo().rule;
         let id = self.alloc_obj_id();
         let rec = ObjectRecord {
@@ -1279,6 +1343,75 @@ impl Network {
         self.insert_fact_raw(nuc.rel_name, vec![nuc.rule, rname_str, id], false, false)?;
         self.materialize_rule_ast(id, &ast_clone)?;
         Ok(id)
+    }
+
+    /// Updates a production rule's execution priority (higher runs earlier; ties break by name).
+    pub fn set_rule_priority(&mut self, name: &str, priority: i32) -> AbrialResult<()> {
+        let rid = *self
+            .rule_by_name
+            .get(name)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown rule '{name}'")))?;
+        let rdef = self
+            .rules
+            .get_mut(&rid)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown rule '{name}'")))?;
+        if rdef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify Nucleo rule '{name}'"
+            )));
+        }
+        rdef.ast.priority = priority;
+        Ok(())
+    }
+
+    /// Enables or disables a production rule without deleting its definition.
+    pub fn set_rule_enabled(&mut self, name: &str, enabled: bool) -> AbrialResult<()> {
+        let rid = *self
+            .rule_by_name
+            .get(name)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown rule '{name}'")))?;
+        let rdef = self
+            .rules
+            .get_mut(&rid)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown rule '{name}'")))?;
+        if rdef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify Nucleo rule '{name}'"
+            )));
+        }
+        rdef.ast.enabled = enabled;
+        Ok(())
+    }
+
+    /// Registers a declarative embedded `TEST` case (replaces any prior test with the same name).
+    pub fn add_test(&mut self, tc: TestCaseAst) -> AbrialResult<()> {
+        if self.config.strict_v16 {
+            return Err(AbrialError::Schema(format!(
+                "TEST '{}' is disabled in strict_v16 mode",
+                tc.name
+            )));
+        }
+        self.tests.insert(tc.name.clone(), tc);
+        Ok(())
+    }
+
+    /// Iterates over all declarative embedded `TEST` cases in deterministic name order.
+    pub fn tests(&self) -> impl Iterator<Item = &TestCaseAst> {
+        self.tests.values()
+    }
+
+    /// Removes a declarative embedded `TEST` case by name.
+    pub fn delete_test(&mut self, name: &str) -> bool {
+        self.tests.remove(name).is_some()
+    }
+
+    /// Records or updates the rule-transaction provenance for `fid`.
+    pub(crate) fn set_fact_provenance(&mut self, fid: FactId, prov: FactProvenance) {
+        let prev = self.fact_provenance.insert(fid, prov);
+        if self.tx_active {
+            self.undo_log
+                .push(UndoEntry::RestoreFactProvenance { id: fid, prev });
+        }
     }
 
     fn emit_ast_quantifier(&mut self, cond_oid: ObjectId, q: Quantifier) -> AbrialResult<()> {
@@ -1925,13 +2058,36 @@ impl Network {
                             });
                         }
                     }
-                    // Re-verify composite KEY(...) uniqueness on incident facts before mutating `id`.
+                    // Re-verify composite KEY(...) uniqueness using the smallest index bucket
+                    // (`aspect_obj_index` / `aspect_val_index`) instead of scanning all facts of the link.
                     if !f.is_event && !ldef.keys.is_empty() {
                         for key_indices in &ldef.keys {
                             if !key_indices.contains(&asp_idx) {
                                 continue;
                             }
-                            let candidates = self.facts_of_link(f.link_id);
+                            let mut best_cands: Option<Vec<FactId>> = None;
+                            for &ki in key_indices {
+                                let bucket = if f.args[ki] == id {
+                                    self.facts_for_slot_value_equiv(f.link_id, ki, &new_val)
+                                } else if let Some(val) =
+                                    self.objects.get(&f.args[ki]).and_then(|o| o.value.as_ref())
+                                {
+                                    self.facts_for_slot_value_equiv(f.link_id, ki, val)
+                                } else {
+                                    self.facts_for_slot_arg(f.link_id, ki, f.args[ki])
+                                };
+                                let replace = match &best_cands {
+                                    None => true,
+                                    Some(prev) => bucket.len() < prev.len(),
+                                };
+                                if replace {
+                                    best_cands = Some(bucket);
+                                    if best_cands.as_ref().is_some_and(Vec::is_empty) {
+                                        break;
+                                    }
+                                }
+                            }
+                            let candidates = best_cands.unwrap_or_default();
                             for cand_fid in candidates {
                                 if cand_fid == fid {
                                     continue;
@@ -1942,7 +2098,7 @@ impl Network {
                                             self.objects
                                                 .get(&cand.args[ki])
                                                 .and_then(|o| o.value.as_ref())
-                                                == Some(&new_val)
+                                                .is_some_and(|v| values_equal(v, &new_val))
                                         } else {
                                             self.objects_equal(cand.args[ki], f.args[ki])
                                         }
@@ -2830,6 +2986,36 @@ impl Network {
             .unwrap_or_default()
     }
 
+    /// O(1) symmetric value lookup covering `Int(k) <-> Num(k.0)` numeric equivalence.
+    pub(crate) fn facts_for_slot_value_equiv(
+        &self,
+        link_id: ObjectId,
+        aspect_idx: usize,
+        val: &Value,
+    ) -> Vec<FactId> {
+        let mut list = self.facts_for_slot_value(link_id, aspect_idx, val);
+        let alt = match val {
+            Value::Int(i) => Some(Value::num(*i as f64)),
+            Value::Num(n)
+                if n.is_finite()
+                    && (n - n.trunc()).abs() < 1e-12
+                    && *n >= (i64::MIN as f64)
+                    && *n <= (i64::MAX as f64) =>
+            {
+                Some(Value::Int(n.trunc() as i64))
+            }
+            _ => None,
+        };
+        if let Some(av) = alt {
+            for fid in self.facts_for_slot_value(link_id, aspect_idx, &av) {
+                if !list.contains(&fid) {
+                    list.push(fid);
+                }
+            }
+        }
+        list
+    }
+
     /// Returns all materialized facts of a relation `link_id`.
     pub fn facts_of_link(&self, link_id: ObjectId) -> Vec<FactId> {
         self.facts_by_link
@@ -2958,6 +3144,15 @@ impl Network {
                 && !self.objects.get(&arg_id).is_some_and(|o| o.is_nucleo)
             {
                 owned_to_cascade.push(arg_id);
+            }
+        }
+
+        if let Some(prev_prov) = self.fact_provenance.remove(&fid) {
+            if self.tx_active {
+                self.undo_log.push(UndoEntry::RestoreFactProvenance {
+                    id: fid,
+                    prev: Some(prev_prov),
+                });
             }
         }
 
@@ -3150,6 +3345,14 @@ impl Network {
                     self.aspect_obj_index
                         .insert((link_id, aspect_idx, obj_id), old_order);
                 }
+                UndoEntry::RestoreFactProvenance { id, prev } => match prev {
+                    Some(p) => {
+                        self.fact_provenance.insert(id, p);
+                    }
+                    None => {
+                        self.fact_provenance.remove(&id);
+                    }
+                },
             }
         }
 

@@ -1,8 +1,12 @@
+use crate::analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
 use crate::ddl::LoadReport;
+use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::Value;
+use crate::merge::{MergeConflict, MergeReport};
 use crate::nav::{AspectSummary, NavVirtualTuple};
-use crate::rules::TxReport;
+use crate::provenance::{FactProvenance, WhyNotReport, WhyNotSuggestion};
+use crate::rules::{TestCaseReport, TestSuiteReport, TxReport};
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
 use crate::tx::TxTraceEvent;
@@ -49,6 +53,12 @@ impl JsonValue {
         self.as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
             .map(|n| n as u64)
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        self.as_f64()
+            .filter(|n| n.is_finite() && n.fract() == 0.0)
+            .map(|n| n as i64)
     }
 
     pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
@@ -352,13 +362,14 @@ pub fn value_to_json(v: &Value) -> String {
 
 pub fn load_report_to_json(r: &LoadReport) -> String {
     format!(
-        "{{\"classes_loaded\":{},\"links_loaded\":{},\"objects_loaded\":{},\"facts_loaded\":{},\"associations_loaded\":{},\"rules_loaded\":{}}}",
+        "{{\"classes_loaded\":{},\"links_loaded\":{},\"objects_loaded\":{},\"facts_loaded\":{},\"associations_loaded\":{},\"rules_loaded\":{},\"tests_loaded\":{}}}",
         r.classes_loaded,
         r.links_loaded,
         r.objects_loaded,
         r.facts_loaded,
         r.associations_loaded,
-        r.rules_loaded
+        r.rules_loaded,
+        r.tests_loaded
     )
 }
 
@@ -450,9 +461,13 @@ pub fn association_def_to_json(a: &AssociationDef) -> String {
 
 pub fn rule_def_to_json(r: &RuleDef) -> String {
     format!(
-        "{{\"id\":{},\"name\":{},\"lhs_count\":{},\"alternatives_count\":{},\"is_nucleo\":{}}}",
+        "{{\"id\":{},\"name\":{},\"priority\":{},\"enabled\":{},\"require_count\":{},\"ensure_count\":{},\"lhs_count\":{},\"alternatives_count\":{},\"is_nucleo\":{}}}",
         r.id.get(),
         json_str(&r.name),
+        r.ast.priority,
+        r.ast.enabled,
+        r.ast.require.len(),
+        r.ast.ensure.len(),
         r.ast.lhs.len(),
         r.ast.alternatives.len(),
         r.is_nucleo
@@ -693,5 +708,243 @@ pub fn query_result_to_json(qr: &QueryResult) -> String {
         json_str(&qr.relation),
         cols.join(","),
         rows.join(",")
+    )
+}
+
+pub fn dependency_edge_to_json(e: &DependencyEdge) -> String {
+    format!(
+        "{{\"from\":{},\"from_kind\":{},\"to\":{},\"edge_kind\":{},\"negative\":{}}}",
+        json_str(&e.from),
+        json_str(&e.from_kind),
+        json_str(&e.to),
+        json_str(&e.edge_kind),
+        e.negative
+    )
+}
+
+pub fn rule_conflict_to_json(c: &RuleConflict) -> String {
+    format!(
+        "{{\"rule_a\":{},\"rule_b\":{},\"trigger_relation\":{},\"target_relation\":{},\"reason\":{}}}",
+        json_str(&c.rule_a),
+        json_str(&c.rule_b),
+        json_str(&c.trigger_relation),
+        json_str(&c.target_relation),
+        json_str(&c.reason)
+    )
+}
+
+pub fn analysis_report_to_json(r: &AnalysisReport) -> String {
+    let strata: Vec<String> = r
+        .strata
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", json_str(k)))
+        .collect();
+    let neg_cycles: Vec<String> = r
+        .negative_cycles
+        .iter()
+        .map(|c| {
+            let items: Vec<String> = c.iter().map(|s| json_str(s)).collect();
+            format!("[{}]", items.join(","))
+        })
+        .collect();
+    let rule_cycles: Vec<String> = r
+        .rule_cycles
+        .iter()
+        .map(|c| {
+            let items: Vec<String> = c.iter().map(|s| json_str(s)).collect();
+            format!("[{}]", items.join(","))
+        })
+        .collect();
+    let conflicts: Vec<String> = r.conflicts.iter().map(rule_conflict_to_json).collect();
+    let edges: Vec<String> = r.edges.iter().map(dependency_edge_to_json).collect();
+    let warnings: Vec<String> = r.warnings.iter().map(|w| json_str(w)).collect();
+    format!(
+        "{{\"stratified\":{},\"strata\":{{{}}},\"negative_cycles\":[{}],\"rule_cycles\":[{}],\"conflicts\":[{}],\"edges\":[{}],\"warnings\":[{}]}}",
+        r.stratified,
+        strata.join(","),
+        neg_cycles.join(","),
+        rule_cycles.join(","),
+        conflicts.join(","),
+        edges.join(","),
+        warnings.join(",")
+    )
+}
+
+pub fn impact_report_to_json(r: &ImpactReport) -> String {
+    let dv: Vec<String> = r.direct_vrs.iter().map(|s| json_str(s)).collect();
+    let tv: Vec<String> = r.transitive_vrs.iter().map(|s| json_str(s)).collect();
+    let dr: Vec<String> = r.direct_rules.iter().map(|s| json_str(s)).collect();
+    let tr: Vec<String> = r.transitive_rules.iter().map(|s| json_str(s)).collect();
+    let ar: Vec<String> = r.affected_relations.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"relation\":{},\"direct_vrs\":[{}],\"transitive_vrs\":[{}],\"direct_rules\":[{}],\"transitive_rules\":[{}],\"affected_relations\":[{}]}}",
+        json_str(&r.relation),
+        dv.join(","),
+        tv.join(","),
+        dr.join(","),
+        tr.join(","),
+        ar.join(",")
+    )
+}
+
+pub fn test_case_report_to_json(r: &TestCaseReport) -> String {
+    format!(
+        "{{\"name\":{},\"passed\":{},\"message\":{},\"steps\":{}}}",
+        json_str(&r.name),
+        r.passed,
+        json_str(&r.message),
+        r.steps
+    )
+}
+
+pub fn test_suite_report_to_json(r: &TestSuiteReport) -> String {
+    let res: Vec<String> = r.results.iter().map(test_case_report_to_json).collect();
+    format!(
+        "{{\"total\":{},\"passed\":{},\"failed\":{},\"results\":[{}]}}",
+        r.total,
+        r.passed,
+        r.failed,
+        res.join(",")
+    )
+}
+
+pub fn explain_step_to_json(s: &ExplainStep) -> String {
+    let est = match s.estimated_rows {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let bvars: Vec<String> = s.bound_vars.iter().map(|v| json_str(v)).collect();
+    format!(
+        "{{\"order\":{},\"atom\":{},\"kind\":{},\"strategy\":{},\"priority\":{},\"estimated_rows\":{},\"bound_vars\":[{}]}}",
+        s.order,
+        json_str(&s.atom),
+        json_str(&s.kind),
+        json_str(&s.strategy),
+        s.priority,
+        est,
+        bvars.join(",")
+    )
+}
+
+pub fn explain_clause_to_json(c: &ExplainClausePlan) -> String {
+    let steps: Vec<String> = c.steps.iter().map(explain_step_to_json).collect();
+    format!(
+        "{{\"clause_index\":{},\"head\":{},\"recursive\":{},\"steps\":[{}]}}",
+        c.clause_index,
+        json_str(&c.head),
+        c.recursive,
+        steps.join(",")
+    )
+}
+
+pub fn query_plan_to_json(p: &QueryPlan) -> String {
+    let clauses: Vec<String> = p.clauses.iter().map(explain_clause_to_json).collect();
+    let recs: Vec<String> = p.recommendations.iter().map(|s| json_str(s)).collect();
+    let arows = p
+        .actual_rows
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let asteps = p
+        .actual_steps
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let elapsed = p
+        .elapsed_us
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"expr\":{},\"relation\":{},\"relation_type\":{},\"strategy\":{},\"selected_slot\":{},\"estimated_rows\":{},\"uses_tabling\":{},\"clauses\":[{}],\"recommendations\":[{}],\"analyzed\":{},\"actual_rows\":{},\"actual_steps\":{},\"elapsed_us\":{}}}",
+        json_str(&p.expr),
+        json_str(&p.relation),
+        json_str(&p.relation_type),
+        json_str(&p.strategy),
+        json_opt_str(p.selected_slot.as_deref()),
+        p.estimated_rows,
+        p.uses_tabling,
+        clauses.join(","),
+        recs.join(","),
+        p.analyzed,
+        arows,
+        asteps,
+        elapsed
+    )
+}
+
+pub fn fact_provenance_to_json(p: &FactProvenance) -> String {
+    let steps: Vec<String> = p.steps_summary.iter().map(|s| json_str(s)).collect();
+    let rejected: Vec<String> = p
+        .rejected_alternatives
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    format!(
+        "{{\"fact_id\":{},\"root_trigger\":{},\"derived_by_rule\":{},\"steps_summary\":[{}],\"rejected_alternatives\":[{}],\"tx_hash\":{}}}",
+        p.fact_id.get(),
+        json_str(&p.root_trigger),
+        json_opt_str(p.derived_by_rule.as_deref()),
+        steps.join(","),
+        rejected.join(","),
+        json_str(&p.tx_hash)
+    )
+}
+
+pub fn why_not_suggestion_to_json(s: &WhyNotSuggestion) -> String {
+    format!(
+        "{{\"target\":{},\"description\":{},\"candidate_expr\":{},\"verified\":{}}}",
+        json_str(&s.target),
+        json_str(&s.description),
+        json_opt_str(s.candidate_expr.as_deref()),
+        s.verified
+    )
+}
+
+pub fn why_not_report_to_json(r: &WhyNotReport) -> String {
+    let trace: Vec<String> = r.trace.iter().map(|s| json_str(s)).collect();
+    let suggestions: Vec<String> = r
+        .suggestions
+        .iter()
+        .map(why_not_suggestion_to_json)
+        .collect();
+    format!(
+        "{{\"expr\":{},\"is_event\":{},\"succeeded\":{},\"rollback_reason\":{},\"failed_rule\":{},\"failed_contract\":{},\"trace\":[{}],\"suggestions\":[{}]}}",
+        json_str(&r.expr),
+        r.is_event,
+        r.succeeded,
+        json_opt_str(r.rollback_reason.as_deref()),
+        json_opt_str(r.failed_rule.as_deref()),
+        json_opt_str(r.failed_contract.as_deref()),
+        trace.join(","),
+        suggestions.join(",")
+    )
+}
+
+pub fn merge_conflict_to_json(c: &MergeConflict) -> String {
+    format!(
+        "{{\"kind\":{},\"entity\":{},\"detail\":{},\"ours_value\":{},\"theirs_value\":{},\"resolved_by\":{}}}",
+        json_str(c.kind.as_str()),
+        json_str(&c.entity),
+        json_str(&c.detail),
+        json_opt_str(c.ours_value.as_deref()),
+        json_opt_str(c.theirs_value.as_deref()),
+        json_opt_str(c.resolved_by.as_deref())
+    )
+}
+
+pub fn merge_report_to_json(r: &MergeReport) -> String {
+    let conflicts: Vec<String> = r.conflicts.iter().map(merge_conflict_to_json).collect();
+    format!(
+        "{{\"ok\":{},\"dry_run\":{},\"strategy\":{},\"conflicts\":[{}],\"stats\":{{\"classes_merged\":{},\"links_merged\":{},\"objects_merged\":{},\"facts_merged\":{},\"associations_merged\":{},\"rules_merged\":{},\"tests_merged\":{}}},\"merged_ddl\":{}}}",
+        r.ok,
+        r.dry_run,
+        json_str(r.strategy.as_str()),
+        conflicts.join(","),
+        r.stats.classes_merged,
+        r.stats.links_merged,
+        r.stats.objects_merged,
+        r.stats.facts_merged,
+        r.stats.associations_merged,
+        r.stats.rules_merged,
+        r.stats.tests_merged,
+        json_opt_str(r.merged_ddl.as_deref())
     )
 }

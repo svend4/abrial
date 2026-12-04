@@ -1,16 +1,37 @@
-use crate::ddl::ast::{CondAtomAst, Quantifier, TermAst};
+use crate::ddl::ast::{CondAtomAst, Quantifier, TermAst, TestActionAst, TestExpectAst};
+use crate::ddl::resolve_fact_args;
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, FactId, LinkType, ObjectId, Value};
 use crate::primitives::{
     apply_construct_or_convert, apply_mutating_op, coerce_for_let, eval_comparison, values_equal,
     PrimitiveOp,
 };
+use crate::provenance::FactProvenance;
+use crate::sha256::sha256_hex;
 use crate::storage::Network;
 use crate::tx::{TxTraceEvent, UndoEntry};
 use crate::vr::{QueryArg, QueryOptions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_UPDATES_PER_OBJECT: usize = 8;
+
+/// Outcome of one declarative `Name:TEST(...)` verification case (`Dir 22`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCaseReport {
+    pub name: String,
+    pub passed: bool,
+    pub message: String,
+    pub steps: usize,
+}
+
+/// Summary report returned by `Network::run_tests()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSuiteReport {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub results: Vec<TestCaseReport>,
+}
 
 /// Configuration for transactional production rule execution (`rules.htm:151-216`).
 #[derive(Debug, Clone, Copy)]
@@ -44,7 +65,16 @@ type RuleEnv = BTreeMap<String, ObjectId>;
 struct Activation {
     rule_id: ObjectId,
     rule_name: String,
+    priority: i32,
     env: RuleEnv,
+}
+
+#[derive(Debug, Clone)]
+struct EnsureSpec {
+    rule_name: String,
+    alt_index: usize,
+    alt_total: usize,
+    conditions: Vec<CondAtomAst>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,8 +92,10 @@ enum PendingWork {
         idx: usize,
         env: RuleEnv,
         depth: usize,
+        active_rule: Option<String>,
+        post_ensure: Option<Box<EnsureSpec>>,
     },
-    /// Satisfy a triggered rule activation (re-verify LHS, then try its `|` alternatives
+    /// Satisfy a triggered rule activation (re-verify LHS, check `REQUIRE`, then try `|` alternatives
     /// against the full remaining transaction continuation).
     Activation { act: Activation, depth: usize },
 }
@@ -87,6 +119,8 @@ struct TxGuards {
     value_history: HashMap<ObjectId, Vec<Value>>,
     /// Visited argument tuples per mutated `UNIQ` slot in this branch.
     slot_history: HashMap<(ObjectId, usize, ObjectId), Vec<Vec<ObjectId>>>,
+    /// Surviving `(FactId, deriving_rule_name)` records along this branch for commit provenance stamping.
+    touched_facts: Vec<(FactId, Option<String>)>,
 }
 
 impl TxGuards {
@@ -97,7 +131,12 @@ impl TxGuards {
             root_retracted: HashSet::new(),
             value_history: HashMap::new(),
             slot_history: HashMap::new(),
+            touched_facts: Vec::new(),
         }
+    }
+
+    fn record_touched_fact(&mut self, fid: FactId, rule: Option<String>) {
+        self.touched_facts.push((fid, rule));
     }
 
     fn can_mutate_value(&self, net: &Network, val_oid: ObjectId, new_val: &Value) -> bool {
@@ -236,6 +275,9 @@ impl RuleRunner {
             let Some(rdef) = net.rules.get(&rid).cloned() else {
                 continue;
             };
+            if !rdef.ast.enabled {
+                continue;
+            }
             let lhs_len = rdef.ast.lhs.len();
             for atom_idx in 0..lhs_len {
                 let atom = &rdef.ast.lhs[atom_idx];
@@ -268,12 +310,14 @@ impl RuleRunner {
                         activations.push(Activation {
                             rule_id: rid,
                             rule_name: rdef.name.clone(),
+                            priority: rdef.ast.priority,
                             env,
                         });
                     }
                 }
             }
         }
+        sort_activations(&mut activations);
         Ok(activations)
     }
 
@@ -300,6 +344,9 @@ impl RuleRunner {
             let Some(rdef) = net.rules.get(&rid).cloned() else {
                 continue;
             };
+            if !rdef.ast.enabled {
+                continue;
+            }
             let lhs_len = rdef.ast.lhs.len();
             for (atom_idx, atom) in rdef.ast.lhs.iter().enumerate() {
                 if atom.quantifier != Quantifier::Neg {
@@ -344,12 +391,14 @@ impl RuleRunner {
                         activations.push(Activation {
                             rule_id: rid,
                             rule_name: rdef.name.clone(),
+                            priority: rdef.ast.priority,
                             env,
                         });
                     }
                 }
             }
         }
+        sort_activations(&mut activations);
         Ok(activations)
     }
 
@@ -363,336 +412,501 @@ impl RuleRunner {
         guards: &TxGuards,
         depth: usize,
     ) -> AbrialResult<Option<TxGuards>> {
-        let mut queue = VecDeque::new();
+        let mut all_acts = Vec::new();
         for &fid in fids {
-            let acts = self.collect_fact_activations(net, fid)?;
-            for act in acts {
-                queue.push_back(PendingWork::Activation { act, depth });
-            }
+            all_acts.extend(self.collect_fact_activations(net, fid)?);
+        }
+        sort_activations(&mut all_acts);
+        let mut queue = VecDeque::new();
+        for act in all_acts {
+            queue.push_back(PendingWork::Activation { act, depth });
         }
         self.run_work(net, queue, guards)
     }
 
+    /// Evaluates a `REQUIRE(...)` or `ENSURE(...)` contract atom list without mutating DB state,
+    /// returning `None` if satisfied or `Some(detail)` describing the first failing condition.
+    fn check_contract(
+        &mut self,
+        net: &mut Network,
+        conditions: &[CondAtomAst],
+        env: &RuleEnv,
+    ) -> AbrialResult<Option<String>> {
+        if conditions.is_empty() {
+            return Ok(None);
+        }
+        let sp = net.savepoint();
+        let ok = !self
+            .match_lhs_pending(net, conditions, env.clone())?
+            .is_empty();
+        net.rollback_to(sp);
+        if ok {
+            return Ok(None);
+        }
+        // Identify the specific condition that failed for precise diagnostics & Why-Not.
+        let mut cur_envs = vec![env.clone()];
+        for cond in conditions {
+            let mut next_envs = Vec::new();
+            for e in &cur_envs {
+                let sp_step = net.savepoint();
+                let res = self.match_lhs_pending(net, std::slice::from_ref(cond), e.clone())?;
+                net.rollback_to(sp_step);
+                next_envs.extend(res);
+            }
+            if next_envs.is_empty() {
+                let sample_env = cur_envs.first().unwrap_or(env);
+                return Ok(Some(format_cond_atom(net, cond, sample_env)));
+            }
+            cur_envs = next_envs;
+        }
+        Ok(Some(
+            conditions
+                .iter()
+                .map(|c| format_cond_atom(net, c, env))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ))
+    }
+
     /// Continuation-based transactional work executor providing true deep backtracking across
     /// chained rule activations and RHS action sequences (`rules.htm:178-202`).
+    /// Uses an explicit loop for all deterministic steps so deep rule chains never overflow the stack.
     fn run_work(
         &mut self,
         net: &mut Network,
         mut queue: VecDeque<PendingWork>,
-        guards: &TxGuards,
+        initial_guards: &TxGuards,
     ) -> AbrialResult<Option<TxGuards>> {
-        self.tick()?;
-        let Some(work) = queue.pop_front() else {
-            return Ok(Some(guards.clone()));
-        };
+        let mut guards = initial_guards.clone();
+        loop {
+            self.tick()?;
+            let Some(work) = queue.pop_front() else {
+                return Ok(Some(guards));
+            };
 
-        match work {
-            PendingWork::Activation { act, depth } => {
-                if depth > self.options.max_depth {
-                    return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
-                }
-                let Some(rdef) = net.rules.get(&act.rule_id).cloned() else {
-                    return self.run_work(net, queue, guards);
-                };
+            match work {
+                PendingWork::Activation { act, depth } => {
+                    if depth > self.options.max_depth {
+                        return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
+                    }
+                    let Some(rdef) = net.rules.get(&act.rule_id).cloned() else {
+                        continue;
+                    };
+                    if !rdef.ast.enabled {
+                        continue;
+                    }
 
-                // Re-verify LHS still holds in the current state (an earlier activation may have
-                // resolved the violation, e.g. `Rule3` after `Rule1`/`Rule2` already fixed `End`!).
-                let sp_verify = net.savepoint();
-                let verified = self.match_lhs_pending(net, &rdef.ast.lhs, act.env.clone())?;
-                let Some(fresh_env) = verified.into_iter().next() else {
-                    net.rollback_to(sp_verify);
-                    return self.run_work(net, queue, guards);
-                };
+                    // Re-verify LHS still holds in the current state (an earlier activation may have
+                    // resolved the violation, e.g. `Rule3` after `Rule1`/`Rule2` already fixed `End`!).
+                    let sp_verify = net.savepoint();
+                    let verified = self.match_lhs_pending(net, &rdef.ast.lhs, act.env.clone())?;
+                    let Some(fresh_env) = verified.into_iter().next() else {
+                        net.rollback_to(sp_verify);
+                        continue;
+                    };
 
-                for (alt_idx, alt_actions) in rdef.ast.alternatives.iter().enumerate() {
-                    let sp = net.savepoint();
-                    let branch_guards = guards.clone();
                     let env_map: BTreeMap<String, String> = fresh_env
                         .iter()
                         .map(|(k, &oid)| (k.clone(), net.display_object(oid)))
                         .collect();
-                    let line = format!(
-                        "[d={depth}] try {} alt #{}/{} ({})",
-                        act.rule_name,
-                        alt_idx + 1,
-                        rdef.ast.alternatives.len(),
-                        format_env(net, &fresh_env)
-                    );
-                    self.push_event(
-                        depth,
-                        "try_rule",
-                        Some(act.rule_name.clone()),
-                        Some(alt_idx + 1),
-                        Some(rdef.ast.alternatives.len()),
-                        env_map.clone(),
-                        format!(
-                            "Try {} branch #{}/{}",
-                            act.rule_name,
-                            alt_idx + 1,
-                            rdef.ast.alternatives.len()
-                        ),
-                        Some(line),
-                    );
 
-                    // Push this branch's actions onto a clone of the FULL remaining continuation queue.
-                    // If ANY later action or sibling/child activation fails, we backtrack right here!
-                    let mut branch_queue = queue.clone();
-                    branch_queue.push_front(PendingWork::Actions {
-                        actions: alt_actions.clone(),
-                        idx: 0,
-                        env: fresh_env.clone(),
-                        depth: depth + 1,
-                    });
-
-                    if let Some(final_guards) = self.run_work(net, branch_queue, &branch_guards)? {
-                        return Ok(Some(final_guards));
+                    // Design by Contract: verify `REQUIRE(...)` precondition BEFORE trying `|` alternatives.
+                    if let Some(failed_cond) =
+                        self.check_contract(net, &rdef.ast.require, &fresh_env)?
+                    {
+                        let msg = format!(
+                            "REQUIRE contract failed in rule '{}': {}",
+                            act.rule_name, failed_cond
+                        );
+                        self.push_event(
+                            depth,
+                            "contract_require_fail",
+                            Some(act.rule_name.clone()),
+                            None,
+                            Some(rdef.ast.alternatives.len()),
+                            env_map,
+                            msg.clone(),
+                            Some(format!("[d={depth}] {msg}")),
+                        );
+                        net.rollback_to(sp_verify);
+                        self.last_failure = msg;
+                        return Ok(None);
                     }
 
-                    net.rollback_to(sp);
-                    let bt_line = format!(
-                        "[d={depth}] backtrack {} alt #{}",
-                        act.rule_name,
-                        alt_idx + 1
-                    );
-                    let detail = if self.last_failure.is_empty() {
-                        format!(
-                            "Backtrack {} branch #{}/{}",
-                            act.rule_name,
-                            alt_idx + 1,
-                            rdef.ast.alternatives.len()
-                        )
-                    } else {
-                        format!(
-                            "Backtrack {} branch #{}/{}: {}",
+                    for (alt_idx, alt_actions) in rdef.ast.alternatives.iter().enumerate() {
+                        let sp = net.savepoint();
+                        let line = format!(
+                            "[d={depth}] try {} alt #{}/{} ({})",
                             act.rule_name,
                             alt_idx + 1,
                             rdef.ast.alternatives.len(),
-                            self.last_failure
-                        )
-                    };
-                    self.push_event(
-                        depth,
-                        "backtrack",
-                        Some(act.rule_name.clone()),
-                        Some(alt_idx + 1),
-                        Some(rdef.ast.alternatives.len()),
-                        env_map,
-                        detail,
-                        Some(bt_line),
-                    );
-                }
-
-                net.rollback_to(sp_verify);
-                self.last_failure = format!(
-                    "rule '{}' failed all {} alternative(s) for ({})",
-                    act.rule_name,
-                    rdef.ast.alternatives.len(),
-                    format_env(net, &act.env)
-                );
-                Ok(None)
-            }
-            PendingWork::Actions {
-                actions,
-                idx,
-                mut env,
-                depth,
-            } => {
-                if depth > self.options.max_depth {
-                    return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
-                }
-                if idx >= actions.len() {
-                    return self.run_work(net, queue, guards);
-                }
-
-                let atom = actions[idx].clone();
-
-                // Quantifier `@` (`Rep`) in RHS: enumerate all matches of `atom` and execute the
-                // remaining RHS tail sequentially for every matching binding inside this transaction.
-                if atom.quantifier == Quantifier::Rep {
-                    let mut base_atom = atom.clone();
-                    base_atom.quantifier = Quantifier::None;
-                    let sp_probe = net.savepoint();
-                    let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
-                    if matched.is_empty() {
-                        net.rollback_to(sp_probe);
-                        return self.run_work(net, queue, guards);
-                    }
-                    self.push_event(
-                        depth,
-                        "rhs_rep",
-                        None,
-                        None,
-                        None,
-                        BTreeMap::new(),
-                        format!(
-                            "@{} matched {} binding(s)",
-                            format_cond_atom(net, &base_atom, &env),
-                            matched.len()
-                        ),
-                        Some(format!(
-                            "[d={depth}] @{} -> {} iteration(s)",
-                            format_cond_atom(net, &base_atom, &env),
-                            matched.len()
-                        )),
-                    );
-                    if idx + 1 < actions.len() {
-                        let tail = actions[idx + 1..].to_vec();
-                        for iter_env in matched.into_iter().rev() {
-                            queue.push_front(PendingWork::Actions {
-                                actions: tail.clone(),
-                                idx: 0,
-                                env: iter_env,
-                                depth,
-                            });
-                        }
-                    }
-                    return self.run_work(net, queue, guards);
-                }
-
-                // Quantifier `^` (`Once`) on a query atom with unbound variables in RHS:
-                // bind ONLY the first match (cut) with no backtracking to later matches.
-                let is_prim = PrimitiveOp::resolve_for_call_with_config(
-                    &atom.rel_name,
-                    atom.args.len(),
-                    net.config().strict_v16,
-                )
-                .is_some();
-                if atom.quantifier == Quantifier::Once
-                    && !is_prim
-                    && atom_has_unbound_var(&atom, &env)
-                {
-                    let mut base_atom = atom.clone();
-                    base_atom.quantifier = Quantifier::None;
-                    let sp_probe = net.savepoint();
-                    let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
-                    let Some(first_env) = matched.into_iter().next() else {
-                        net.rollback_to(sp_probe);
-                        self.last_failure = format!(
-                            "once-cut ^{} matched 0 rows at depth {depth}",
-                            format_cond_atom(net, &base_atom, &env)
+                            format_env(net, &fresh_env)
                         );
-                        return Ok(None);
-                    };
-                    self.push_event(
-                        depth,
-                        "rhs_once",
-                        None,
-                        None,
-                        None,
-                        BTreeMap::new(),
-                        format!(
-                            "^{} committed to first match",
-                            format_cond_atom(net, &base_atom, &first_env)
-                        ),
-                        Some(format!(
-                            "[d={depth}] ^{} (cut)",
-                            format_cond_atom(net, &base_atom, &first_env)
-                        )),
-                    );
-                    if idx + 1 < actions.len() {
-                        queue.push_front(PendingWork::Actions {
-                            actions,
-                            idx: idx + 1,
-                            env: first_env,
+                        self.push_event(
                             depth,
-                        });
-                    }
-                    return self.run_work(net, queue, guards);
-                }
-
-                // Unquantified REAL/VIRT query atom with unbound variables in RHS:
-                // enumerate matching bindings with full backtracking (unlike `^` which cuts on first match).
-                if atom.quantifier == Quantifier::None
-                    && !is_prim
-                    && atom_has_unbound_var(&atom, &env)
-                {
-                    let sp_probe = net.savepoint();
-                    let matched = self.match_lhs_single(net, &atom, env.clone())?;
-                    if matched.is_empty() {
-                        net.rollback_to(sp_probe);
-                        self.last_failure = format!(
-                            "RHS lookup {} matched 0 rows at depth {depth}",
-                            format_cond_atom(net, &atom, &env)
+                            "try_rule",
+                            Some(act.rule_name.clone()),
+                            Some(alt_idx + 1),
+                            Some(rdef.ast.alternatives.len()),
+                            env_map.clone(),
+                            format!(
+                                "Try {} branch #{}/{}",
+                                act.rule_name,
+                                alt_idx + 1,
+                                rdef.ast.alternatives.len()
+                            ),
+                            Some(line),
                         );
-                        return Ok(None);
-                    }
-                    for cand_env in matched {
-                        let sp_cand = net.savepoint();
-                        let mut cand_queue = queue.clone();
-                        if idx + 1 < actions.len() {
-                            cand_queue.push_front(PendingWork::Actions {
-                                actions: actions.clone(),
-                                idx: idx + 1,
-                                env: cand_env,
-                                depth,
-                            });
-                        }
-                        if let Some(final_guards) = self.run_work(net, cand_queue, guards)? {
+
+                        // Push this branch's actions onto a clone of the FULL remaining continuation queue.
+                        // If ANY later action, ENSURE postcondition, or sibling/child activation fails,
+                        // we backtrack right here!
+                        let post_ensure = if rdef.ast.ensure.is_empty() {
+                            None
+                        } else {
+                            Some(Box::new(EnsureSpec {
+                                rule_name: act.rule_name.clone(),
+                                alt_index: alt_idx + 1,
+                                alt_total: rdef.ast.alternatives.len(),
+                                conditions: rdef.ast.ensure.clone(),
+                            }))
+                        };
+                        let mut branch_queue = queue.clone();
+                        branch_queue.push_front(PendingWork::Actions {
+                            actions: alt_actions.clone(),
+                            idx: 0,
+                            env: fresh_env.clone(),
+                            depth: depth + 1,
+                            active_rule: Some(act.rule_name.clone()),
+                            post_ensure,
+                        });
+
+                        if let Some(final_guards) = self.run_work(net, branch_queue, &guards)? {
                             return Ok(Some(final_guards));
                         }
-                        net.rollback_to(sp_cand);
+
+                        net.rollback_to(sp);
+                        let bt_line = format!(
+                            "[d={depth}] backtrack {} alt #{}",
+                            act.rule_name,
+                            alt_idx + 1
+                        );
+                        let detail = if self.last_failure.is_empty() {
+                            format!(
+                                "Backtrack {} branch #{}/{}",
+                                act.rule_name,
+                                alt_idx + 1,
+                                rdef.ast.alternatives.len()
+                            )
+                        } else {
+                            format!(
+                                "Backtrack {} branch #{}/{}: {}",
+                                act.rule_name,
+                                alt_idx + 1,
+                                rdef.ast.alternatives.len(),
+                                self.last_failure
+                            )
+                        };
+                        self.push_event(
+                            depth,
+                            "backtrack",
+                            Some(act.rule_name.clone()),
+                            Some(alt_idx + 1),
+                            Some(rdef.ast.alternatives.len()),
+                            env_map.clone(),
+                            detail,
+                            Some(bt_line),
+                        );
                     }
-                    net.rollback_to(sp_probe);
+
+                    net.rollback_to(sp_verify);
+                    self.last_failure = format!(
+                        "rule '{}' failed all {} alternative(s) for ({})",
+                        act.rule_name,
+                        rdef.ast.alternatives.len(),
+                        format_env(net, &act.env)
+                    );
                     return Ok(None);
                 }
-
-                let Some(outcome) = self.exec_single_action(net, &atom, &mut env, guards, depth)?
-                else {
-                    return Ok(None);
-                };
-
-                let mut child_acts = Vec::new();
-                for tfid in outcome.asserted {
-                    child_acts.extend(self.collect_fact_activations(net, tfid)?);
-                }
-                for (r_lid, r_args) in outcome.retracted {
-                    child_acts.extend(self.collect_retract_activations(net, r_lid, &r_args)?);
-                }
-
-                // If `^` (Once cut) was placed on an event/fact assertion in RHS, commit to the
-                // first succeeding solution of its child activations before continuing the parent.
-                if atom.quantifier == Quantifier::Once && !child_acts.is_empty() {
-                    let mut cut_queue = VecDeque::new();
-                    for cact in child_acts {
-                        cut_queue.push_back(PendingWork::Activation {
-                            act: cact,
-                            depth: depth + 1,
-                        });
+                PendingWork::Actions {
+                    actions,
+                    idx,
+                    mut env,
+                    depth,
+                    active_rule,
+                    post_ensure,
+                } => {
+                    if depth > self.options.max_depth {
+                        return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
                     }
-                    let Some(cut_guards) = self.run_work(net, cut_queue, &outcome.guards)? else {
+                    if idx >= actions.len() {
+                        if let Some(ens) = post_ensure {
+                            if let Some(failed_cond) =
+                                self.check_contract(net, &ens.conditions, &env)?
+                            {
+                                let env_map: BTreeMap<String, String> = env
+                                    .iter()
+                                    .map(|(k, &oid)| (k.clone(), net.display_object(oid)))
+                                    .collect();
+                                let msg = format!(
+                                    "ENSURE contract failed in rule '{}' alt #{}/{}: {}",
+                                    ens.rule_name, ens.alt_index, ens.alt_total, failed_cond
+                                );
+                                self.push_event(
+                                    depth,
+                                    "contract_ensure_fail",
+                                    Some(ens.rule_name.clone()),
+                                    Some(ens.alt_index),
+                                    Some(ens.alt_total),
+                                    env_map,
+                                    msg.clone(),
+                                    Some(format!("[d={depth}] {msg}")),
+                                );
+                                self.last_failure = msg;
+                                return Ok(None);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let atom = actions[idx].clone();
+
+                    // Quantifier `@` (`Rep`) in RHS: enumerate all matches of `atom` and execute the
+                    // remaining RHS tail sequentially for every matching binding inside this transaction.
+                    if atom.quantifier == Quantifier::Rep {
+                        let mut base_atom = atom.clone();
+                        base_atom.quantifier = Quantifier::None;
+                        let sp_probe = net.savepoint();
+                        let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
+                        if matched.is_empty() {
+                            net.rollback_to(sp_probe);
+                            if post_ensure.is_some() {
+                                queue.push_front(PendingWork::Actions {
+                                    actions: Vec::new(),
+                                    idx: 0,
+                                    env,
+                                    depth,
+                                    active_rule,
+                                    post_ensure,
+                                });
+                            }
+                            continue;
+                        }
+                        self.push_event(
+                            depth,
+                            "rhs_rep",
+                            active_rule.clone(),
+                            None,
+                            None,
+                            BTreeMap::new(),
+                            format!(
+                                "@{} matched {} binding(s)",
+                                format_cond_atom(net, &base_atom, &env),
+                                matched.len()
+                            ),
+                            Some(format!(
+                                "[d={depth}] @{} -> {} iteration(s)",
+                                format_cond_atom(net, &base_atom, &env),
+                                matched.len()
+                            )),
+                        );
+                        if post_ensure.is_some() {
+                            queue.push_front(PendingWork::Actions {
+                                actions: Vec::new(),
+                                idx: 0,
+                                env,
+                                depth,
+                                active_rule: active_rule.clone(),
+                                post_ensure,
+                            });
+                        }
+                        if idx + 1 < actions.len() {
+                            let tail = actions[idx + 1..].to_vec();
+                            for iter_env in matched.into_iter().rev() {
+                                queue.push_front(PendingWork::Actions {
+                                    actions: tail.clone(),
+                                    idx: 0,
+                                    env: iter_env,
+                                    depth,
+                                    active_rule: active_rule.clone(),
+                                    post_ensure: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Quantifier `^` (`Once`) on a query atom with unbound variables in RHS:
+                    // bind ONLY the first match (cut) with no backtracking to later matches.
+                    let is_prim = PrimitiveOp::resolve_for_call_with_config(
+                        &atom.rel_name,
+                        atom.args.len(),
+                        net.config().strict_v16,
+                    )
+                    .is_some();
+                    if atom.quantifier == Quantifier::Once
+                        && !is_prim
+                        && atom_has_unbound_var(&atom, &env)
+                    {
+                        let mut base_atom = atom.clone();
+                        base_atom.quantifier = Quantifier::None;
+                        let sp_probe = net.savepoint();
+                        let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
+                        let Some(first_env) = matched.into_iter().next() else {
+                            net.rollback_to(sp_probe);
+                            self.last_failure = format!(
+                                "once-cut ^{} matched 0 rows at depth {depth}",
+                                format_cond_atom(net, &base_atom, &env)
+                            );
+                            return Ok(None);
+                        };
+                        self.push_event(
+                            depth,
+                            "rhs_once",
+                            active_rule.clone(),
+                            None,
+                            None,
+                            BTreeMap::new(),
+                            format!(
+                                "^{} committed to first match",
+                                format_cond_atom(net, &base_atom, &first_env)
+                            ),
+                            Some(format!(
+                                "[d={depth}] ^{} (cut)",
+                                format_cond_atom(net, &base_atom, &first_env)
+                            )),
+                        );
+                        if idx + 1 < actions.len() || post_ensure.is_some() {
+                            queue.push_front(PendingWork::Actions {
+                                actions,
+                                idx: idx + 1,
+                                env: first_env,
+                                depth,
+                                active_rule,
+                                post_ensure,
+                            });
+                        }
+                        continue;
+                    }
+
+                    // Unquantified REAL/VIRT query atom with unbound variables in RHS:
+                    // enumerate matching bindings with full backtracking (unlike `^` which cuts on first match).
+                    if atom.quantifier == Quantifier::None
+                        && !is_prim
+                        && atom_has_unbound_var(&atom, &env)
+                    {
+                        let sp_probe = net.savepoint();
+                        let matched = self.match_lhs_single(net, &atom, env.clone())?;
+                        if matched.is_empty() {
+                            net.rollback_to(sp_probe);
+                            self.last_failure = format!(
+                                "RHS lookup {} matched 0 rows at depth {depth}",
+                                format_cond_atom(net, &atom, &env)
+                            );
+                            return Ok(None);
+                        }
+                        for cand_env in matched {
+                            let sp_cand = net.savepoint();
+                            let mut cand_queue = queue.clone();
+                            if idx + 1 < actions.len() || post_ensure.is_some() {
+                                cand_queue.push_front(PendingWork::Actions {
+                                    actions: actions.clone(),
+                                    idx: idx + 1,
+                                    env: cand_env,
+                                    depth,
+                                    active_rule: active_rule.clone(),
+                                    post_ensure: post_ensure.clone(),
+                                });
+                            }
+                            if let Some(final_guards) = self.run_work(net, cand_queue, &guards)? {
+                                return Ok(Some(final_guards));
+                            }
+                            net.rollback_to(sp_cand);
+                        }
+                        net.rollback_to(sp_probe);
+                        return Ok(None);
+                    }
+
+                    let Some(mut outcome) = self.exec_single_action(
+                        net,
+                        &atom,
+                        &mut env,
+                        &guards,
+                        depth,
+                        active_rule.as_deref(),
+                    )?
+                    else {
                         return Ok(None);
                     };
-                    if idx + 1 < actions.len() {
+
+                    for &tfid in &outcome.asserted {
+                        if net.fact(tfid).is_some_and(|f| !f.is_event) {
+                            outcome
+                                .guards
+                                .record_touched_fact(tfid, active_rule.clone());
+                        }
+                    }
+
+                    let mut child_acts = Vec::new();
+                    for tfid in outcome.asserted {
+                        child_acts.extend(self.collect_fact_activations(net, tfid)?);
+                    }
+                    for (r_lid, r_args) in outcome.retracted {
+                        child_acts.extend(self.collect_retract_activations(net, r_lid, &r_args)?);
+                    }
+                    sort_activations(&mut child_acts);
+
+                    // If `^` (Once cut) was placed on an event/fact assertion in RHS, commit to the
+                    // first succeeding solution of its child activations before continuing the parent.
+                    if atom.quantifier == Quantifier::Once && !child_acts.is_empty() {
+                        let mut cut_queue = VecDeque::new();
+                        for cact in child_acts {
+                            cut_queue.push_back(PendingWork::Activation {
+                                act: cact,
+                                depth: depth + 1,
+                            });
+                        }
+                        let Some(cut_guards) = self.run_work(net, cut_queue, &outcome.guards)?
+                        else {
+                            return Ok(None);
+                        };
+                        if idx + 1 < actions.len() || post_ensure.is_some() {
+                            queue.push_front(PendingWork::Actions {
+                                actions,
+                                idx: idx + 1,
+                                env,
+                                depth,
+                                active_rule,
+                                post_ensure,
+                            });
+                        }
+                        guards = cut_guards;
+                        continue;
+                    }
+
+                    // Queue remaining actions (or post-ensure check) of this rule alternative first,
+                    // then prepend newly triggered child activations in front so child rules run before
+                    // `actions[idx+1]` / `ENSURE` while keeping all choice points live for deep backtracking!
+                    if idx + 1 < actions.len() || post_ensure.is_some() {
                         queue.push_front(PendingWork::Actions {
                             actions,
                             idx: idx + 1,
                             env,
                             depth,
+                            active_rule,
+                            post_ensure,
                         });
                     }
-                    return self.run_work(net, queue, &cut_guards);
-                }
 
-                // Queue remaining actions of this rule alternative first, then prepend newly
-                // triggered child activations in front so child rules run before `actions[idx+1]`
-                // while keeping all choice points live for deep backtracking!
-                if idx + 1 < actions.len() {
-                    queue.push_front(PendingWork::Actions {
-                        actions,
-                        idx: idx + 1,
-                        env,
-                        depth,
-                    });
-                }
+                    for cact in child_acts.into_iter().rev() {
+                        queue.push_front(PendingWork::Activation {
+                            act: cact,
+                            depth: depth + 1,
+                        });
+                    }
 
-                for cact in child_acts.into_iter().rev() {
-                    queue.push_front(PendingWork::Activation {
-                        act: cact,
-                        depth: depth + 1,
-                    });
+                    guards = outcome.guards;
                 }
-
-                self.run_work(net, queue, &outcome.guards)
             }
         }
     }
@@ -705,6 +919,7 @@ impl RuleRunner {
         env: &mut RuleEnv,
         guards: &TxGuards,
         depth: usize,
+        active_rule: Option<&str>,
     ) -> AbrialResult<Option<ActionOutcome>> {
         // 1. Built-in primitive action (`INT`, `ADD`, `SUB`, `MUL`, `DIV`, `CAT`, `GT`, `LE`, `LET`, `SET`, ...)
         if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
@@ -804,7 +1019,7 @@ impl RuleRunner {
                 self.push_event(
                     depth,
                     "retract_fact",
-                    None,
+                    active_rule.map(str::to_string),
                     None,
                     None,
                     BTreeMap::new(),
@@ -839,7 +1054,7 @@ impl RuleRunner {
             self.push_event(
                 depth,
                 "event",
-                None,
+                active_rule.map(str::to_string),
                 None,
                 None,
                 BTreeMap::new(),
@@ -928,7 +1143,7 @@ impl RuleRunner {
                 self.push_event(
                     depth,
                     "update_fact",
-                    None,
+                    active_rule.map(str::to_string),
                     None,
                     None,
                     BTreeMap::new(),
@@ -964,7 +1179,7 @@ impl RuleRunner {
                 self.push_event(
                     depth,
                     "replace_fact",
-                    None,
+                    active_rule.map(str::to_string),
                     None,
                     None,
                     BTreeMap::new(),
@@ -985,7 +1200,7 @@ impl RuleRunner {
             self.push_event(
                 depth,
                 "assert_fact",
-                None,
+                active_rule.map(str::to_string),
                 None,
                 None,
                 BTreeMap::new(),
@@ -1167,6 +1382,9 @@ impl RuleRunner {
             let triggers = if op == PrimitiveOp::Let {
                 affected
             } else {
+                for &fid in &affected {
+                    next_guards.record_touched_fact(fid, None);
+                }
                 Vec::new()
             };
             return Ok((true, next_guards, triggers));
@@ -2148,11 +2366,12 @@ impl Network {
         );
 
         match runner.trigger_facts(self, &[fid], &guards, 0) {
-            Ok(Some(_)) => {
+            Ok(Some(final_guards)) => {
                 self.commit_transaction()?;
                 if let Some(tid) = replaced_temp_arg {
                     self.cleanup_orphan_value(tid);
                 }
+                stamp_committed_provenance(self, &root_text, Some(fid), &final_guards, &runner);
                 runner.push_event(
                     0,
                     "commit",
@@ -2231,8 +2450,9 @@ impl Network {
         );
 
         match runner.trigger_facts(self, &[ev_fid], &guards, 0) {
-            Ok(Some(_)) => {
+            Ok(Some(final_guards)) => {
                 self.commit_transaction()?;
+                stamp_committed_provenance(self, &ev_text, None, &final_guards, &runner);
                 runner.push_event(
                     0,
                     "commit",
@@ -2298,9 +2518,11 @@ impl Network {
             }
         };
         guards.root_values.insert(obj_id);
+        let mut root_labels = Vec::new();
         for &fid in &affected {
             mark_fact_root_slots(self, fid, &mut guards);
             let upd_text = format_fact_str(self, fid);
+            root_labels.push(upd_text.clone());
             runner.push_event(
                 0,
                 "root_update",
@@ -2313,8 +2535,8 @@ impl Network {
             );
         }
 
-        match runner.trigger_facts(self, &affected, &guards, 0) {
-            Ok(Some(_)) => {}
+        let final_guards = match runner.trigger_facts(self, &affected, &guards, 0) {
+            Ok(Some(fg)) => fg,
             Ok(None) => {
                 self.abort_transaction(root_sp);
                 let reason = if runner.last_failure.is_empty() {
@@ -2342,9 +2564,21 @@ impl Network {
                 self.abort_transaction(root_sp);
                 return Err(e);
             }
-        }
+        };
 
         self.commit_transaction()?;
+        let root_label = if root_labels.is_empty() {
+            format!("update #{obj_id}")
+        } else {
+            root_labels.join(", ")
+        };
+        stamp_committed_provenance(
+            self,
+            &root_label,
+            affected.first().copied(),
+            &final_guards,
+            &runner,
+        );
         runner.push_event(
             0,
             "commit",
@@ -2416,7 +2650,7 @@ impl Network {
             Some(format!("[root retract] {fact_text}")),
         );
 
-        let mut queue = VecDeque::new();
+        let mut all_acts = Vec::new();
         for (r_lid, r_args) in &retracted {
             let acts = match runner.collect_retract_activations(self, *r_lid, r_args) {
                 Ok(a) => a,
@@ -2425,14 +2659,24 @@ impl Network {
                     return Err(e);
                 }
             };
-            for act in acts {
-                queue.push_back(PendingWork::Activation { act, depth: 0 });
-            }
+            all_acts.extend(acts);
+        }
+        sort_activations(&mut all_acts);
+        let mut queue = VecDeque::new();
+        for act in all_acts {
+            queue.push_back(PendingWork::Activation { act, depth: 0 });
         }
 
         match runner.run_work(self, queue, &guards) {
-            Ok(Some(_)) => {
+            Ok(Some(final_guards)) => {
                 self.commit_transaction()?;
+                stamp_committed_provenance(
+                    self,
+                    &format!("~{fact_text}"),
+                    None,
+                    &final_guards,
+                    &runner,
+                );
                 runner.push_event(
                     0,
                     "commit",
@@ -2480,4 +2724,281 @@ impl Network {
             }
         }
     }
+
+    /// Runs all embedded declarative `Name:TEST(...)` cases on isolated clones of `self`
+    /// without mutating the live network (`Dir 22`).
+    pub fn run_tests(&self) -> TestSuiteReport {
+        let mut results = Vec::with_capacity(self.tests.len());
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+
+        for tc in self.tests.values() {
+            let case_res = run_single_test_case(self, tc);
+            if case_res.passed {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+            results.push(case_res);
+        }
+
+        TestSuiteReport {
+            total: results.len(),
+            passed,
+            failed,
+            results,
+        }
+    }
+}
+
+fn sort_activations(activations: &mut [Activation]) {
+    activations.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.rule_name.cmp(&b.rule_name))
+    });
+}
+
+fn stamp_committed_provenance(
+    net: &mut Network,
+    root_trigger: &str,
+    root_fact: Option<FactId>,
+    final_guards: &TxGuards,
+    runner: &RuleRunner,
+) {
+    if final_guards.touched_facts.is_empty() && root_fact.is_none() {
+        return;
+    }
+    let rejected: Vec<String> = runner
+        .events
+        .iter()
+        .filter(|e| e.kind == "backtrack" || e.kind == "contract_ensure_fail")
+        .map(|e| e.detail.clone())
+        .collect();
+    let payload = format!(
+        "{root_trigger}|{}|{}",
+        runner.steps,
+        runner.trace.join("\n")
+    );
+    let tx_hash = sha256_hex(payload.as_bytes());
+
+    if let Some(rfid) = root_fact {
+        if net.fact(rfid).is_some_and(|f| !f.is_event) {
+            net.set_fact_provenance(
+                rfid,
+                FactProvenance {
+                    fact_id: rfid,
+                    root_trigger: root_trigger.to_string(),
+                    derived_by_rule: None,
+                    steps_summary: runner.trace.clone(),
+                    rejected_alternatives: rejected.clone(),
+                    tx_hash: tx_hash.clone(),
+                },
+            );
+        }
+    }
+
+    for (fid, rule_opt) in &final_guards.touched_facts {
+        if net.fact(*fid).is_some_and(|f| !f.is_event) {
+            net.set_fact_provenance(
+                *fid,
+                FactProvenance {
+                    fact_id: *fid,
+                    root_trigger: root_trigger.to_string(),
+                    derived_by_rule: rule_opt.clone(),
+                    steps_summary: runner.trace.clone(),
+                    rejected_alternatives: rejected.clone(),
+                    tx_hash: tx_hash.clone(),
+                },
+            );
+        }
+    }
+}
+
+fn run_single_test_case(net: &Network, tc: &crate::ddl::ast::TestCaseAst) -> TestCaseReport {
+    let mut clone = net.clone();
+    let mut smap = HashMap::new();
+    let mut total_steps = 0usize;
+    let expects_rollback = tc
+        .expects
+        .iter()
+        .any(|e| matches!(e, TestExpectAst::Rollback));
+    let mut saw_rollback: Option<String> = None;
+
+    for action in &tc.actions {
+        let step_res = match action {
+            TestActionAst::Assert(f) => resolve_fact_args(&mut clone, f, &mut smap)
+                .and_then(|(lid, args)| clone.assert_fact_tx(lid, args)),
+            TestActionAst::Event(f) => resolve_fact_args(&mut clone, f, &mut smap)
+                .and_then(|(lid, args)| clone.assert_event_tx(lid, args)),
+            TestActionAst::Retract(f) => match resolve_fact_args(&mut clone, f, &mut smap) {
+                Ok((lid, args)) => {
+                    if let Some(fid) = clone.find_matching_fact(lid, &args) {
+                        clone.retract_fact_tx(fid)
+                    } else {
+                        Err(AbrialError::Query(format!(
+                            "RETRACT target fact '{}' not found in test '{}'",
+                            f.rel_name, tc.name
+                        )))
+                    }
+                }
+                Err(e) => Err(e),
+            },
+        };
+
+        match step_res {
+            Ok(rep) => total_steps += rep.steps,
+            Err(AbrialError::TransactionRollback { reason, .. }) => {
+                saw_rollback = Some(reason);
+                break;
+            }
+            Err(e) => {
+                return TestCaseReport {
+                    name: tc.name.clone(),
+                    passed: false,
+                    message: format!("test action error: {e}"),
+                    steps: total_steps,
+                };
+            }
+        }
+    }
+
+    if expects_rollback {
+        if let Some(reason) = saw_rollback {
+            return TestCaseReport {
+                name: tc.name.clone(),
+                passed: true,
+                message: format!("rolled back as expected: {reason}"),
+                steps: total_steps,
+            };
+        }
+        return TestCaseReport {
+            name: tc.name.clone(),
+            passed: false,
+            message: "expected TransactionRollback, but all actions committed".to_string(),
+            steps: total_steps,
+        };
+    }
+
+    if let Some(reason) = saw_rollback {
+        return TestCaseReport {
+            name: tc.name.clone(),
+            passed: false,
+            message: format!("unexpected TransactionRollback: {reason}"),
+            steps: total_steps,
+        };
+    }
+
+    for expect in &tc.expects {
+        match expect {
+            TestExpectAst::Rollback => {}
+            TestExpectAst::QueryNonEmpty(atom) => {
+                let expr = format_test_expect_atom(atom);
+                match clone.query_str(
+                    &expr,
+                    QueryOptions {
+                        allow_open_scan: true,
+                        ..QueryOptions::default()
+                    },
+                ) {
+                    Ok(qr) if qr.is_true() => {}
+                    Ok(_) => {
+                        return TestCaseReport {
+                            name: tc.name.clone(),
+                            passed: false,
+                            message: format!("EXPECT({expr}) returned 0 rows"),
+                            steps: total_steps,
+                        };
+                    }
+                    Err(e) => {
+                        return TestCaseReport {
+                            name: tc.name.clone(),
+                            passed: false,
+                            message: format!("EXPECT({expr}) query error: {e}"),
+                            steps: total_steps,
+                        };
+                    }
+                }
+            }
+            TestExpectAst::QueryEmpty(atom) => {
+                let expr = format_test_expect_atom(atom);
+                match clone.query_str(
+                    &expr,
+                    QueryOptions {
+                        allow_open_scan: true,
+                        ..QueryOptions::default()
+                    },
+                ) {
+                    Ok(qr) if !qr.is_true() => {}
+                    Ok(qr) => {
+                        return TestCaseReport {
+                            name: tc.name.clone(),
+                            passed: false,
+                            message: format!(
+                                "EXPECT_EMPTY({expr}) unexpectedly returned {} row(s)",
+                                qr.rows.len()
+                            ),
+                            steps: total_steps,
+                        };
+                    }
+                    Err(e) => {
+                        return TestCaseReport {
+                            name: tc.name.clone(),
+                            passed: false,
+                            message: format!("EXPECT_EMPTY({expr}) query error: {e}"),
+                            steps: total_steps,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    TestCaseReport {
+        name: tc.name.clone(),
+        passed: true,
+        message: format!("all {} expectation(s) passed", tc.expects.len()),
+        steps: total_steps,
+    }
+}
+
+fn format_test_expect_atom(atom: &CondAtomAst) -> String {
+    let args: Vec<String> = atom
+        .args
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let ts = match t {
+                TermAst::Int(v) => v.to_string(),
+                TermAst::Num(n) => {
+                    let s = format!("{n}");
+                    if s.contains('.') {
+                        s
+                    } else {
+                        format!("{s}.0")
+                    }
+                }
+                TermAst::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+                TermAst::StructId {
+                    id,
+                    class_qualifier,
+                } => match class_qualifier {
+                    Some(c) => format!("#{id}:{c}"),
+                    None => format!("#{id}"),
+                },
+                TermAst::Ident {
+                    path,
+                    class_qualifier,
+                } => match class_qualifier {
+                    Some(c) => format!("{}:{c}", path.join("\\")),
+                    None => path.join("\\"),
+                },
+            };
+            match atom.arg_roles.get(i).and_then(|r| r.as_deref()) {
+                Some(role) => format!("{role}={ts}"),
+                None => ts,
+            }
+        })
+        .collect();
+    format!("{}({})", atom.rel_name, args.join(", "))
 }

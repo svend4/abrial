@@ -1,8 +1,12 @@
 use crate::persistence::{
-    now_unix_secs, DiskStore, JournalEntry, WorkspaceMeta, JOURNAL_COMPACT_THRESHOLD,
-    MAX_JOURNAL_ENTRIES, MAX_SAVED_REVISIONS,
+    now_unix_secs, validate_branch_name, DiskStore, JournalEntry, PersistedBranchMeta,
+    PersistedBranchesFile, WorkspaceMeta, JOURNAL_COMPACT_THRESHOLD, MAX_JOURNAL_ENTRIES,
+    MAX_SAVED_REVISIONS,
 };
-use abrial_core::{export_ddl, load_ddl, AbrialError, AbrialResult, Network, NucleoConfig};
+use abrial_core::{
+    export_ddl, load_ddl, three_way_merge, AbrialError, AbrialResult, MergeReport, MergeStrategy,
+    Network, NucleoConfig,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,6 +99,18 @@ pub struct HistorySnapshot {
     pub network: Network,
 }
 
+/// One named logical branch inside a workspace (`B4`).
+#[derive(Debug, Clone)]
+pub struct BranchRecord {
+    pub name: String,
+    pub parent_branch: Option<String>,
+    pub base_revision: u64,
+    pub head_revision: u64,
+    pub base_ddl: String,
+    pub head_ddl: String,
+    pub updated_at: u64,
+}
+
 /// One named semantic knowledge base hosted by `abrial-server`.
 #[derive(Debug)]
 pub struct Workspace {
@@ -109,6 +125,8 @@ pub struct Workspace {
     pub redo_stack: Vec<HistorySnapshot>,
     pub journal: Vec<JournalEntry>,
     pub revision_snapshots: BTreeMap<u64, String>,
+    pub active_branch: String,
+    pub branches: BTreeMap<String, BranchRecord>,
 }
 
 impl Workspace {
@@ -121,6 +139,23 @@ impl Workspace {
             strict_v16: self.network.config().strict_v16,
             revision: self.revision,
             updated_at: self.updated_at,
+        }
+    }
+
+    pub fn persisted_branches_file(&self) -> PersistedBranchesFile {
+        PersistedBranchesFile {
+            active_branch: self.active_branch.clone(),
+            branches: self
+                .branches
+                .values()
+                .map(|b| PersistedBranchMeta {
+                    name: b.name.clone(),
+                    parent_branch: b.parent_branch.clone(),
+                    base_revision: b.base_revision,
+                    head_revision: b.head_revision,
+                    updated_at: b.updated_at,
+                })
+                .collect(),
         }
     }
 
@@ -261,6 +296,56 @@ impl WorkspaceManager {
                     revision_snapshots
                         .entry(effective_rev)
                         .or_insert_with(|| ddl.clone());
+
+                    let mut active_branch = "main".to_string();
+                    let mut branches: BTreeMap<String, BranchRecord> = BTreeMap::new();
+                    if let Ok(Some(bf)) = disk.load_branches_meta(&meta.id) {
+                        if !bf.active_branch.is_empty() {
+                            active_branch = bf.active_branch;
+                        }
+                        for bmeta in bf.branches {
+                            let head_ddl = disk
+                                .load_branch_snapshot(&meta.id, &bmeta.name)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| ddl.clone());
+                            let base_ddl = disk
+                                .load_branch_base(&meta.id, &bmeta.name)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| head_ddl.clone());
+                            branches.insert(
+                                bmeta.name.clone(),
+                                BranchRecord {
+                                    name: bmeta.name,
+                                    parent_branch: bmeta.parent_branch,
+                                    base_revision: bmeta.base_revision,
+                                    head_revision: bmeta.head_revision,
+                                    base_ddl,
+                                    head_ddl,
+                                    updated_at: bmeta.updated_at,
+                                },
+                            );
+                        }
+                    }
+                    if !branches.contains_key("main") {
+                        branches.insert(
+                            "main".to_string(),
+                            BranchRecord {
+                                name: "main".to_string(),
+                                parent_branch: None,
+                                base_revision: effective_rev,
+                                head_revision: effective_rev,
+                                base_ddl: ddl.clone(),
+                                head_ddl: ddl.clone(),
+                                updated_at: meta.updated_at,
+                            },
+                        );
+                    }
+                    if !branches.contains_key(&active_branch) {
+                        active_branch = "main".to_string();
+                    }
+
                     mgr.workspaces.insert(
                         meta.id.clone(),
                         Workspace {
@@ -275,6 +360,8 @@ impl WorkspaceManager {
                             redo_stack: Vec::new(),
                             journal,
                             revision_snapshots,
+                            active_branch,
+                            branches,
                         },
                     );
                 }
@@ -365,16 +452,18 @@ impl WorkspaceManager {
             preset.to_string()
         };
         let now = now_unix_secs();
-        let entry = JournalEntry {
-            seq: 1,
-            revision: 1,
-            timestamp: now,
-            op: "create".to_string(),
-            summary: format!("Created workspace '{name}' (preset: {normalized_preset})"),
-            steps: 0,
-            events_count: 0,
-        };
         let initial_snap = export_ddl(&net);
+        let entry = JournalEntry::signed(
+            1,
+            1,
+            now,
+            "create",
+            format!("Created workspace '{name}' (preset: {normalized_preset})"),
+            0,
+            0,
+            &initial_snap,
+            "",
+        );
         let new_meta = WorkspaceMeta {
             id: id.to_string(),
             name: name.to_string(),
@@ -388,6 +477,37 @@ impl WorkspaceManager {
         metas.push(new_meta);
         metas.sort_by(|a, b| a.id.cmp(&b.id));
         self.persist_workspace_snapshot(id, 1, &initial_snap, Some(&entry), None, &metas)?;
+
+        let mut branches = BTreeMap::new();
+        branches.insert(
+            "main".to_string(),
+            BranchRecord {
+                name: "main".to_string(),
+                parent_branch: None,
+                base_revision: 1,
+                head_revision: 1,
+                base_ddl: initial_snap.clone(),
+                head_ddl: initial_snap.clone(),
+                updated_at: now,
+            },
+        );
+        if let Some(ref disk) = self.store {
+            let _ = disk.save_branch_snapshot(id, "main", &initial_snap);
+            let _ = disk.save_branch_base(id, "main", &initial_snap);
+            let _ = disk.save_branches_meta(
+                id,
+                &PersistedBranchesFile {
+                    active_branch: "main".to_string(),
+                    branches: vec![PersistedBranchMeta {
+                        name: "main".to_string(),
+                        parent_branch: None,
+                        base_revision: 1,
+                        head_revision: 1,
+                        updated_at: now,
+                    }],
+                },
+            );
+        }
 
         let mut revision_snapshots = BTreeMap::new();
         revision_snapshots.insert(1, initial_snap);
@@ -403,6 +523,8 @@ impl WorkspaceManager {
             redo_stack: Vec::new(),
             journal: vec![entry],
             revision_snapshots,
+            active_branch: "main".to_string(),
+            branches,
         };
         self.workspaces.insert(id.to_string(), ws);
         Ok(self.workspaces.get(id).unwrap())
@@ -421,23 +543,30 @@ impl WorkspaceManager {
     ) -> AbrialResult<u64> {
         let summary_str = summary.into();
         let now = now_unix_secs();
-        let (new_rev, entry, snap, compact_entries, metas) = {
+        let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
             let ws = self
                 .workspaces
                 .get(id)
                 .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             let new_rev = ws.revision + 1;
             let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
-            let entry = JournalEntry {
-                seq: next_seq,
-                revision: new_rev,
-                timestamp: now,
-                op: op.to_string(),
-                summary: summary_str.clone(),
+            let prev_hash = ws
+                .journal
+                .last()
+                .map(|e| e.entry_hash.as_str())
+                .unwrap_or("");
+            let snap = export_ddl(&staged_network);
+            let entry = JournalEntry::signed(
+                next_seq,
+                new_rev,
+                now,
+                op,
+                summary_str.clone(),
                 steps,
                 events_count,
-            };
-            let snap = export_ddl(&staged_network);
+                &snap,
+                prev_hash,
+            );
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -447,7 +576,14 @@ impl WorkspaceManager {
                 None
             };
             let metas = self.proposed_metas_with_update(id, new_rev, now);
-            (new_rev, entry, snap, compact_entries, metas)
+            (
+                new_rev,
+                entry,
+                snap,
+                compact_entries,
+                metas,
+                ws.active_branch.clone(),
+            )
         };
 
         // Persist to disk BEFORE mutating RAM so I/O failures never leave RAM ahead of disk.
@@ -463,6 +599,9 @@ impl WorkspaceManager {
             compact_entries.as_deref(),
             &metas,
         )?;
+        if let Some(ref disk) = self.store {
+            disk.save_branch_snapshot(id, &active_branch, &snap)?;
+        }
 
         let ws = self.workspaces.get_mut(id).unwrap();
         let before_network = std::mem::replace(&mut ws.network, staged_network);
@@ -476,12 +615,21 @@ impl WorkspaceManager {
         ws.redo_stack.clear();
         ws.revision = new_rev;
         ws.updated_at = now;
+        if let Some(b) = ws.branches.get_mut(&ws.active_branch) {
+            b.head_revision = new_rev;
+            b.head_ddl = snap.clone();
+            b.updated_at = now;
+        }
         if let Some(compacted) = compact_entries {
             ws.journal = compacted;
         } else {
             ws.journal.push(entry);
         }
         ws.record_revision_snapshot(new_rev, snap);
+        let bf = ws.persisted_branches_file();
+        if let Some(ref disk) = self.store {
+            let _ = disk.save_branches_meta(id, &bf);
+        }
         Ok(new_rev)
     }
 
@@ -509,7 +657,7 @@ impl WorkspaceManager {
     /// Undoes the most recent committed mutation on workspace `id`.
     pub fn undo(&mut self, id: &str) -> AbrialResult<&Workspace> {
         let now = now_unix_secs();
-        let (new_rev, entry, snap, compact_entries, metas) = {
+        let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
             let ws = self
                 .workspaces
                 .get(id)
@@ -519,16 +667,23 @@ impl WorkspaceManager {
             };
             let new_rev = ws.revision + 1;
             let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
-            let entry = JournalEntry {
-                seq: next_seq,
-                revision: new_rev,
-                timestamp: now,
-                op: "undo".to_string(),
-                summary: format!("Undo: {}", prev.label),
-                steps: 0,
-                events_count: 0,
-            };
+            let prev_hash = ws
+                .journal
+                .last()
+                .map(|e| e.entry_hash.as_str())
+                .unwrap_or("");
             let snap = export_ddl(&prev.network);
+            let entry = JournalEntry::signed(
+                next_seq,
+                new_rev,
+                now,
+                "undo",
+                format!("Undo: {}", prev.label),
+                0,
+                0,
+                &snap,
+                prev_hash,
+            );
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -538,7 +693,14 @@ impl WorkspaceManager {
                 None
             };
             let metas = self.proposed_metas_with_update(id, new_rev, now);
-            (new_rev, entry, snap, compact_entries, metas)
+            (
+                new_rev,
+                entry,
+                snap,
+                compact_entries,
+                metas,
+                ws.active_branch.clone(),
+            )
         };
 
         self.persist_workspace_snapshot(
@@ -553,6 +715,9 @@ impl WorkspaceManager {
             compact_entries.as_deref(),
             &metas,
         )?;
+        if let Some(ref disk) = self.store {
+            disk.save_branch_snapshot(id, &active_branch, &snap)?;
+        }
 
         let ws = self.workspaces.get_mut(id).unwrap();
         let prev = ws.undo_stack.pop().unwrap();
@@ -566,19 +731,28 @@ impl WorkspaceManager {
         }
         ws.revision = new_rev;
         ws.updated_at = now;
+        if let Some(b) = ws.branches.get_mut(&ws.active_branch) {
+            b.head_revision = new_rev;
+            b.head_ddl = snap.clone();
+            b.updated_at = now;
+        }
         if let Some(compacted) = compact_entries {
             ws.journal = compacted;
         } else {
             ws.journal.push(entry);
         }
         ws.record_revision_snapshot(new_rev, snap);
+        let bf = ws.persisted_branches_file();
+        if let Some(ref disk) = self.store {
+            let _ = disk.save_branches_meta(id, &bf);
+        }
         Ok(self.workspaces.get(id).unwrap())
     }
 
     /// Re-applies the most recently undone mutation on workspace `id`.
     pub fn redo(&mut self, id: &str) -> AbrialResult<&Workspace> {
         let now = now_unix_secs();
-        let (new_rev, entry, snap, compact_entries, metas) = {
+        let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
             let ws = self
                 .workspaces
                 .get(id)
@@ -588,16 +762,23 @@ impl WorkspaceManager {
             };
             let new_rev = ws.revision + 1;
             let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
-            let entry = JournalEntry {
-                seq: next_seq,
-                revision: new_rev,
-                timestamp: now,
-                op: "redo".to_string(),
-                summary: format!("Redo: {}", next.label),
-                steps: 0,
-                events_count: 0,
-            };
+            let prev_hash = ws
+                .journal
+                .last()
+                .map(|e| e.entry_hash.as_str())
+                .unwrap_or("");
             let snap = export_ddl(&next.network);
+            let entry = JournalEntry::signed(
+                next_seq,
+                new_rev,
+                now,
+                "redo",
+                format!("Redo: {}", next.label),
+                0,
+                0,
+                &snap,
+                prev_hash,
+            );
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -607,7 +788,14 @@ impl WorkspaceManager {
                 None
             };
             let metas = self.proposed_metas_with_update(id, new_rev, now);
-            (new_rev, entry, snap, compact_entries, metas)
+            (
+                new_rev,
+                entry,
+                snap,
+                compact_entries,
+                metas,
+                ws.active_branch.clone(),
+            )
         };
 
         self.persist_workspace_snapshot(
@@ -622,6 +810,9 @@ impl WorkspaceManager {
             compact_entries.as_deref(),
             &metas,
         )?;
+        if let Some(ref disk) = self.store {
+            disk.save_branch_snapshot(id, &active_branch, &snap)?;
+        }
 
         let ws = self.workspaces.get_mut(id).unwrap();
         let next = ws.redo_stack.pop().unwrap();
@@ -635,12 +826,21 @@ impl WorkspaceManager {
         }
         ws.revision = new_rev;
         ws.updated_at = now;
+        if let Some(b) = ws.branches.get_mut(&ws.active_branch) {
+            b.head_revision = new_rev;
+            b.head_ddl = snap.clone();
+            b.updated_at = now;
+        }
         if let Some(compacted) = compact_entries {
             ws.journal = compacted;
         } else {
             ws.journal.push(entry);
         }
         ws.record_revision_snapshot(new_rev, snap);
+        let bf = ws.persisted_branches_file();
+        if let Some(ref disk) = self.store {
+            let _ = disk.save_branches_meta(id, &bf);
+        }
         Ok(self.workspaces.get(id).unwrap())
     }
 
@@ -692,6 +892,274 @@ impl WorkspaceManager {
             0,
         )?;
         Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Creates a new logical branch forked from `from_branch` (defaults to current `active_branch`).
+    pub fn create_branch(
+        &mut self,
+        id: &str,
+        name: &str,
+        from_branch: Option<&str>,
+    ) -> AbrialResult<BranchRecord> {
+        validate_branch_name(name)?;
+        let now = now_unix_secs();
+        let (record, branches_file) = {
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+            if ws.branches.contains_key(name) {
+                return Err(AbrialError::Schema(format!(
+                    "branch '{name}' already exists in workspace '{id}'"
+                )));
+            }
+            let parent_name = from_branch.unwrap_or(&ws.active_branch);
+            let source_ddl = if parent_name == ws.active_branch {
+                export_ddl(&ws.network)
+            } else {
+                ws.branches
+                    .get(parent_name)
+                    .map(|b| b.head_ddl.clone())
+                    .ok_or_else(|| {
+                        AbrialError::Schema(format!(
+                            "source branch '{parent_name}' not found in workspace '{id}'"
+                        ))
+                    })?
+            };
+            let base_rev = ws
+                .branches
+                .get(parent_name)
+                .map(|b| b.head_revision)
+                .unwrap_or(ws.revision);
+            let rec = BranchRecord {
+                name: name.to_string(),
+                parent_branch: Some(parent_name.to_string()),
+                base_revision: base_rev,
+                head_revision: base_rev,
+                base_ddl: source_ddl.clone(),
+                head_ddl: source_ddl,
+                updated_at: now,
+            };
+            let mut bf = ws.persisted_branches_file();
+            bf.branches.push(PersistedBranchMeta {
+                name: rec.name.clone(),
+                parent_branch: rec.parent_branch.clone(),
+                base_revision: rec.base_revision,
+                head_revision: rec.head_revision,
+                updated_at: rec.updated_at,
+            });
+            (rec, bf)
+        };
+
+        if let Some(ref disk) = self.store {
+            disk.save_branch_base(id, name, &record.base_ddl)?;
+            disk.save_branch_snapshot(id, name, &record.head_ddl)?;
+            disk.save_branches_meta(id, &branches_file)?;
+        }
+
+        let ws = self.workspaces.get_mut(id).unwrap();
+        ws.branches.insert(name.to_string(), record.clone());
+        Ok(record)
+    }
+
+    /// Switches the workspace's active branch to `name`, loading its semantic network snapshot.
+    pub fn checkout_branch(&mut self, id: &str, name: &str) -> AbrialResult<&Workspace> {
+        validate_branch_name(name)?;
+        let now = now_unix_secs();
+        let (target_net, target_ddl, new_rev, entry, metas, old_active_name, old_active_ddl, bf) = {
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+            if ws.active_branch == name {
+                return Ok(self.workspaces.get(id).unwrap());
+            }
+            let target = ws.branches.get(name).ok_or_else(|| {
+                AbrialError::Schema(format!("branch '{name}' not found in workspace '{id}'"))
+            })?;
+            let mut net = Network::with_config(ws.network.config())?;
+            if !target.head_ddl.trim().is_empty() {
+                load_ddl(&mut net, &target.head_ddl, false)?;
+            }
+            let new_rev = ws.revision + 1;
+            let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
+            let prev_hash = ws
+                .journal
+                .last()
+                .map(|e| e.entry_hash.as_str())
+                .unwrap_or("");
+            let entry = JournalEntry::signed(
+                next_seq,
+                new_rev,
+                now,
+                "branch_checkout",
+                format!("Checkout branch '{name}' (from '{}')", ws.active_branch),
+                0,
+                0,
+                &target.head_ddl,
+                prev_hash,
+            );
+            let old_ddl = export_ddl(&ws.network);
+            let mut bf = ws.persisted_branches_file();
+            bf.active_branch = name.to_string();
+            let metas = self.proposed_metas_with_update(id, new_rev, now);
+            (
+                net,
+                target.head_ddl.clone(),
+                new_rev,
+                entry,
+                metas,
+                ws.active_branch.clone(),
+                old_ddl,
+                bf,
+            )
+        };
+
+        self.persist_workspace_snapshot(id, new_rev, &target_ddl, Some(&entry), None, &metas)?;
+        if let Some(ref disk) = self.store {
+            disk.save_branch_snapshot(id, &old_active_name, &old_active_ddl)?;
+            disk.save_branches_meta(id, &bf)?;
+        }
+
+        let ws = self.workspaces.get_mut(id).unwrap();
+        if let Some(old_b) = ws.branches.get_mut(&old_active_name) {
+            old_b.head_ddl = old_active_ddl;
+            old_b.updated_at = now;
+        }
+        ws.active_branch = name.to_string();
+        ws.network = target_net;
+        ws.undo_stack.clear();
+        ws.redo_stack.clear();
+        ws.revision = new_rev;
+        ws.updated_at = now;
+        ws.journal.push(entry);
+        ws.record_revision_snapshot(new_rev, target_ddl);
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Semantically 3-way merges `source_branch` into the workspace's active branch (`B4`).
+    pub fn merge_branch(
+        &mut self,
+        id: &str,
+        source_branch: &str,
+        strategy: MergeStrategy,
+        dry_run: bool,
+    ) -> AbrialResult<MergeReport> {
+        validate_branch_name(source_branch)?;
+        let (base_ddl, theirs_ddl, active_name, config) = {
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+            if ws.active_branch == source_branch {
+                return Err(AbrialError::Schema(format!(
+                    "cannot merge branch '{source_branch}' into itself"
+                )));
+            }
+            let src = ws.branches.get(source_branch).ok_or_else(|| {
+                AbrialError::Schema(format!(
+                    "source branch '{source_branch}' not found in workspace '{id}'"
+                ))
+            })?;
+            let active_rec = ws.branches.get(&ws.active_branch);
+            let base_ddl = if src.parent_branch.as_deref() == Some(ws.active_branch.as_str()) {
+                src.base_ddl.clone()
+            } else if active_rec.and_then(|a| a.parent_branch.as_deref()) == Some(source_branch) {
+                active_rec.unwrap().base_ddl.clone()
+            } else {
+                src.base_ddl.clone()
+            };
+            (
+                base_ddl,
+                src.head_ddl.clone(),
+                ws.active_branch.clone(),
+                ws.network.config(),
+            )
+        };
+
+        let mut base_net = Network::with_config(config)?;
+        if !base_ddl.trim().is_empty() {
+            load_ddl(&mut base_net, &base_ddl, false)?;
+        }
+        let mut theirs_net = Network::with_config(config)?;
+        if !theirs_ddl.trim().is_empty() {
+            load_ddl(&mut theirs_net, &theirs_ddl, false)?;
+        }
+
+        let mut report = {
+            let ws = self.workspaces.get(id).unwrap();
+            three_way_merge(&base_net, &ws.network, &theirs_net, strategy, dry_run)?
+        };
+
+        if report.ok && !dry_run {
+            if let Some(merged_net) = report.merged_network.take() {
+                let merged_snap = report
+                    .merged_ddl
+                    .clone()
+                    .unwrap_or_else(|| export_ddl(&merged_net));
+                self.commit_staged_mutation(
+                    id,
+                    merged_net,
+                    "branch_merge",
+                    format!(
+                        "Merge branch '{source_branch}' into '{active_name}' (strategy={})",
+                        strategy.as_str()
+                    ),
+                    0,
+                    0,
+                )?;
+                // Advance common base snapshot on the merged source branch so repeated merges stay clean.
+                if let Some(ws) = self.workspaces.get_mut(id) {
+                    if let Some(sb) = ws.branches.get_mut(source_branch) {
+                        sb.base_ddl = merged_snap.clone();
+                        sb.base_revision = ws.revision;
+                    }
+                    let bf = ws.persisted_branches_file();
+                    if let Some(ref disk) = self.store {
+                        let _ = disk.save_branch_base(id, source_branch, &merged_snap);
+                        let _ = disk.save_branches_meta(id, &bf);
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Deletes a non-active, non-`main` branch from workspace `id`.
+    pub fn delete_branch(&mut self, id: &str, name: &str) -> AbrialResult<bool> {
+        validate_branch_name(name)?;
+        if name == "main" {
+            return Err(AbrialError::Schema(
+                "cannot delete default branch 'main'".to_string(),
+            ));
+        }
+        let bf = {
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+            if ws.active_branch == name {
+                return Err(AbrialError::Schema(format!(
+                    "cannot delete active branch '{name}' (checkout another branch first)"
+                )));
+            }
+            if !ws.branches.contains_key(name) {
+                return Ok(false);
+            }
+            let mut bf = ws.persisted_branches_file();
+            bf.branches.retain(|b| b.name != name);
+            bf
+        };
+
+        if let Some(ref disk) = self.store {
+            disk.save_branches_meta(id, &bf)?;
+            disk.delete_branch_files(id, name)?;
+        }
+        if let Some(ws) = self.workspaces.get_mut(id) {
+            ws.branches.remove(name);
+        }
+        Ok(true)
     }
 
     pub fn delete(&mut self, id: &str) -> AbrialResult<bool> {

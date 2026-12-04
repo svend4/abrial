@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   abrialApi,
+  AnalysisReport,
   ApiError,
+  BranchRecord,
+  ChainVerification,
   DiffResponse,
   ExportScope,
   HistoryResponse,
   LoadReport,
+  MergeReport,
+  MergeStrategy,
   SchemaKind,
+  TestSuiteReport,
   TxTraceEvent,
   WorkspaceDetail,
 } from '../api/client';
@@ -109,6 +115,26 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const [schemaActionBusy, setSchemaActionBusy] = useState(false);
   const [schemaActionMsg, setSchemaActionMsg] = useState<string | null>(null);
 
+  // Stage 9B v3.5 Engine Tools state (Branches/Merge, Static Analysis, Tests, SHA-256 Chain)
+  const [branches, setBranches] = useState<BranchRecord[]>([]);
+  const [activeBranch, setActiveBranch] = useState<string>('main');
+  const [newBranchName, setNewBranchName] = useState('');
+  const [mergeSource, setMergeSource] = useState('');
+  const [mergeStrategy, setMergeStrategy] = useState<MergeStrategy>('strict');
+  const [mergeReport, setMergeReport] = useState<MergeReport | null>(null);
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [branchMsg, setBranchMsg] = useState<string | null>(null);
+
+  const [analysis, setAnalysis] = useState<AnalysisReport | null>(null);
+  const [impactRel, setImpactRel] = useState('');
+  const [analysisLoading, setAnalysisLoading] = useState(false);
+
+  const [testReport, setTestReport] = useState<TestSuiteReport | null>(null);
+  const [testsLoading, setTestsLoading] = useState(false);
+
+  const [chainCheck, setChainCheck] = useState<ChainVerification | null>(null);
+  const [chainLoading, setChainLoading] = useState(false);
+
   const loadWorkspace = useCallback(async () => {
     if (!kbId) return;
     setIsLoading(true);
@@ -116,6 +142,9 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     try {
       const data = await abrialApi.getWorkspace(kbId, includeNucleo);
       setDetail(data);
+      if (data.active_branch) {
+        setActiveBranch(data.active_branch);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to inspect workspace');
     } finally {
@@ -126,9 +155,10 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const loadHistoryAndRevisions = useCallback(async () => {
     if (!kbId) return;
     try {
-      const [h, revResp] = await Promise.all([
+      const [h, revResp, brResp] = await Promise.all([
         abrialApi.getHistory(kbId, 100),
         abrialApi.listRevisions(kbId).catch(() => null),
+        abrialApi.listBranches(kbId).catch(() => null),
       ]);
       setHistory(h);
       const revs = revResp?.revisions ?? (h ? [h.revision] : []);
@@ -138,6 +168,17 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
         const prev = revs.length >= 2 ? revs[revs.length - 2] : latest;
         setDiffTo(latest);
         setDiffFrom(prev);
+      }
+      if (brResp && Array.isArray(brResp.branches)) {
+        const active = brResp.active_branch || 'main';
+        setBranches(brResp.branches);
+        setActiveBranch(active);
+        const other = brResp.branches.find((b) => b.name !== active);
+        setMergeSource((prev) =>
+          prev && brResp.branches.some((b) => b.name === prev && prev !== active)
+            ? prev
+            : (other?.name ?? ''),
+        );
       }
     } catch {
       setHistory(null);
@@ -153,9 +194,163 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     setDiffResult(null);
     setHistoryMsg(null);
     setSchemaActionMsg(null);
+    setMergeReport(null);
+    setBranchMsg(null);
+    setAnalysis(null);
+    setTestReport(null);
+    setChainCheck(null);
     void loadWorkspace();
     void loadHistoryAndRevisions();
   }, [loadWorkspace, loadHistoryAndRevisions, refreshKey]);
+
+  const handleToggleRuleEnabled = async (ruleName: string, currentEnabled: boolean) => {
+    if (!kbId) return;
+    setSchemaActionBusy(true);
+    setError(null);
+    try {
+      const res = await abrialApi.patchRule(
+        kbId,
+        ruleName,
+        { enabled: !currentEnabled },
+        detail?.revision,
+      );
+      setSchemaActionMsg(
+        `Rule '${ruleName}' ${!currentEnabled ? 'enabled' : 'disabled'} (rev #${res.revision}).`,
+      );
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to update rule '${ruleName}'`);
+    } finally {
+      setSchemaActionBusy(false);
+    }
+  };
+
+  const handleCreateBranch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newBranchName.trim();
+    if (!kbId || !trimmed) return;
+    setBranchBusy(true);
+    setError(null);
+    setBranchMsg(null);
+    try {
+      await abrialApi.createBranch(kbId, trimmed, activeBranch, detail?.revision);
+      setNewBranchName('');
+      setBranchMsg(`Created branch '${trimmed}' from '${activeBranch}'.`);
+      await loadHistoryAndRevisions();
+      onWorkspaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create branch');
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const handleCheckoutBranch = async (targetBranch: string) => {
+    if (!kbId || !targetBranch || targetBranch === activeBranch) return;
+    setBranchBusy(true);
+    setError(null);
+    setBranchMsg(null);
+    setMergeReport(null);
+    try {
+      await abrialApi.checkoutBranch(kbId, targetBranch, detail?.revision);
+      setActiveBranch(targetBranch);
+      setBranchMsg(`Checked out branch '${targetBranch}'.`);
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to checkout branch');
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const handleMergeBranch = async (dryRun: boolean) => {
+    if (!kbId || !mergeSource) return;
+    setBranchBusy(true);
+    setError(null);
+    setBranchMsg(null);
+    try {
+      const rep = await abrialApi.mergeBranch(
+        kbId,
+        mergeSource,
+        mergeStrategy,
+        dryRun,
+        detail?.revision,
+      );
+      setMergeReport(rep);
+      if (rep.ok && !dryRun) {
+        setBranchMsg(
+          `Merged '${mergeSource}' into '${activeBranch}' (${rep.stats.facts_merged} facts).`,
+        );
+        onWorkspaceMutated();
+        await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to merge branch');
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const handleDeleteBranch = async (name: string) => {
+    if (!kbId || !name || name === 'main' || name === activeBranch) return;
+    setBranchBusy(true);
+    setError(null);
+    setBranchMsg(null);
+    try {
+      await abrialApi.deleteBranch(kbId, name, detail?.revision);
+      setBranchMsg(`Deleted branch '${name}'.`);
+      await loadHistoryAndRevisions();
+      onWorkspaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete branch');
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const handleRunAnalysis = async () => {
+    if (!kbId) return;
+    setAnalysisLoading(true);
+    setError(null);
+    try {
+      const rep = await abrialApi.getAnalysis(kbId, impactRel || undefined);
+      setAnalysis(rep);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Static analysis failed');
+    } finally {
+      setAnalysisLoading(false);
+    }
+  };
+
+  const handleRunTests = async () => {
+    if (!kbId) return;
+    setTestsLoading(true);
+    setError(null);
+    try {
+      const rep = await abrialApi.runTests(kbId);
+      setTestReport(rep);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Running embedded tests failed');
+    } finally {
+      setTestsLoading(false);
+    }
+  };
+
+  const handleVerifyChain = async () => {
+    if (!kbId) return;
+    setChainLoading(true);
+    setError(null);
+    try {
+      const rep = await abrialApi.verifyProvenance(kbId);
+      setChainCheck(rep);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Chain verification failed');
+    } finally {
+      setChainLoading(false);
+    }
+  };
 
   const handleCompareRevisions = async (fromRev: number, toRev: number) => {
     if (!kbId) return;
@@ -341,9 +536,10 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
         </div>
         <div className="badge-row">
           <span className="pill">ID: {detail.id}</span>
+          <span className="pill">Branch: {activeBranch}</span>
           <span className="pill">Preset: {detail.preset}</span>
           <span className="pill">rev #{detail.revision ?? 1}</span>
-          <span className="pill">{detail.strict_v16 ? 'Strict v1.6' : 'v3.0 compatible'}</span>
+          <span className="pill">{detail.strict_v16 ? 'Strict v1.6' : 'v3.5 engine'}</span>
         </div>
       </div>
 
@@ -627,25 +823,44 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                 <p className="muted">No active production rules declared.</p>
               ) : (
                 <ul className="compact-list">
-                  {detail.rules.map((rule) => (
-                    <li key={rule.id} className="schema-list-row">
-                      <span>
-                        <code>{rule.name}</code> — {rule.lhs_count} LHS atom(s),{' '}
-                        {rule.alternatives_count} RHS branch(es)
-                      </span>
-                      {!rule.is_nucleo && (
-                        <button
-                          type="button"
-                          className="mini-icon-btn danger"
-                          aria-label={`Delete rule ${rule.name}`}
-                          disabled={schemaActionBusy}
-                          onClick={() => void handleDeleteSchema('rule', rule.name)}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </li>
-                  ))}
+                  {detail.rules.map((rule) => {
+                    const isEnabled = rule.enabled !== false;
+                    return (
+                      <li key={rule.id} className="schema-list-row">
+                        <span>
+                          <code>{rule.name}</code>{' '}
+                          {rule.priority !== undefined && rule.priority !== 0 && (
+                            <span className="tag">P={rule.priority}</span>
+                          )}{' '}
+                          {!isEnabled && <span className="tag">disabled</span>} — {rule.lhs_count}{' '}
+                          LHS atom(s), {rule.alternatives_count} RHS branch(es)
+                          {(rule.require_count ?? 0) > 0 && ` · ${rule.require_count} REQ`}
+                          {(rule.ensure_count ?? 0) > 0 && ` · ${rule.ensure_count} ENS`}
+                        </span>
+                        {!rule.is_nucleo && (
+                          <div className="pill-actions">
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              disabled={schemaActionBusy}
+                              onClick={() => void handleToggleRuleEnabled(rule.name, isEnabled)}
+                            >
+                              {isEnabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-icon-btn danger"
+                              aria-label={`Delete rule ${rule.name}`}
+                              disabled={schemaActionBusy}
+                              onClick={() => void handleDeleteSchema('rule', rule.name)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -810,6 +1025,277 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             </div>
           </div>
         )}
+      </section>
+
+      <section className="card" aria-label="v3.5 Engine Tools">
+        <div className="section-toolbar">
+          <div>
+            <h3>v3.5 Engine Tools</h3>
+            <p className="hint-inline">
+              Logical branches &amp; 3-way semantic merge, static stratification/conflict analysis,
+              embedded rule tests, and SHA-256 audit chain verification.
+            </p>
+          </div>
+          <div className="pill-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={analysisLoading}
+              onClick={() => void handleRunAnalysis()}
+            >
+              {analysisLoading ? 'Analyzing...' : 'Analyze Rules'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={testsLoading}
+              onClick={() => void handleRunTests()}
+            >
+              {testsLoading ? 'Running...' : 'Run Tests'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={chainLoading}
+              onClick={() => void handleVerifyChain()}
+            >
+              {chainLoading ? 'Verifying...' : 'Verify SHA-256 Chain'}
+            </button>
+          </div>
+        </div>
+
+        <div className="logic-grid" style={{ marginTop: 12 }}>
+          <div>
+            <h4>Branches &amp; 3-Way Semantic Merge</h4>
+            {branchMsg && (
+              <div className="success-box inline-alert" role="status">
+                {branchMsg}
+              </div>
+            )}
+            <div className="filter-bar" style={{ marginBottom: 8 }}>
+              <label className="select-label">
+                Active Branch:
+                <select
+                  aria-label="Active branch"
+                  value={activeBranch}
+                  disabled={branchBusy || branches.length === 0}
+                  onChange={(e) => void handleCheckoutBranch(e.target.value)}
+                >
+                  {(branches.length > 0
+                    ? branches
+                    : [{ name: activeBranch, active: true } as BranchRecord]
+                  ).map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <form onSubmit={(e) => void handleCreateBranch(e)} className="pill-actions">
+                <input
+                  type="text"
+                  aria-label="New branch name"
+                  value={newBranchName}
+                  onChange={(e) => setNewBranchName(e.target.value)}
+                  placeholder="feature-branch"
+                  className="search-input"
+                  style={{ maxWidth: 160 }}
+                />
+                <button type="submit" disabled={branchBusy || !newBranchName.trim()}>
+                  Create Branch
+                </button>
+              </form>
+            </div>
+
+            {branches.length > 1 && (
+              <div className="filter-bar">
+                <label className="select-label">
+                  Merge from:
+                  <select
+                    aria-label="Merge source branch"
+                    value={mergeSource}
+                    disabled={branchBusy}
+                    onChange={(e) => setMergeSource(e.target.value)}
+                  >
+                    {branches
+                      .filter((b) => b.name !== activeBranch)
+                      .map((b) => (
+                        <option key={b.name} value={b.name}>
+                          {b.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="select-label">
+                  Strategy:
+                  <select
+                    aria-label="Merge strategy"
+                    value={mergeStrategy}
+                    disabled={branchBusy}
+                    onChange={(e) => setMergeStrategy(e.target.value as MergeStrategy)}
+                  >
+                    <option value="strict">Strict</option>
+                    <option value="ours">Ours</option>
+                    <option value="theirs">Theirs</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={branchBusy || !mergeSource}
+                  onClick={() => void handleMergeBranch(true)}
+                >
+                  Dry Run
+                </button>
+                <button
+                  type="button"
+                  disabled={branchBusy || !mergeSource}
+                  onClick={() => void handleMergeBranch(false)}
+                >
+                  Merge
+                </button>
+                {mergeSource && mergeSource !== 'main' && (
+                  <button
+                    type="button"
+                    className="btn-danger-sm"
+                    disabled={branchBusy}
+                    onClick={() => void handleDeleteBranch(mergeSource)}
+                  >
+                    Delete {mergeSource}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {mergeReport && (
+              <div className="provenance-panel" style={{ marginTop: 8 }}>
+                <strong>
+                  Merge {mergeReport.dry_run ? '(Dry Run) ' : ''}
+                  {mergeReport.ok ? 'CLEAN' : 'CONFLICT'} ({mergeReport.strategy})
+                </strong>
+                <p className="hint-inline">
+                  Facts: {mergeReport.stats.facts_merged} · Rules: {mergeReport.stats.rules_merged}{' '}
+                  · Conflicts: {mergeReport.conflicts.length}
+                </p>
+                {mergeReport.conflicts.length > 0 && (
+                  <ul className="compact-list">
+                    {mergeReport.conflicts.map((c, idx) => (
+                      <li key={idx}>
+                        <span className="tag">{c.kind}</span> <code>{c.entity}</code>: {c.detail}
+                        {c.resolved_by ? ` (resolved: ${c.resolved_by})` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <h4>Impact, Diagnostics &amp; Integrity</h4>
+            <div className="filter-bar" style={{ marginBottom: 8 }}>
+              <label className="select-label">
+                Impact relation:
+                <select
+                  aria-label="Impact analysis relation"
+                  value={impactRel}
+                  onChange={(e) => setImpactRel(e.target.value)}
+                >
+                  <option value="">All (global)</option>
+                  {detail.links
+                    .filter((l) => !l.is_nucleo)
+                    .map((l) => (
+                      <option key={l.id} value={l.name}>
+                        {l.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </div>
+
+            {chainCheck && (
+              <div
+                className={chainCheck.valid ? 'success-box inline-alert' : 'error-box inline-alert'}
+                role="status"
+              >
+                <strong>
+                  SHA-256 Chain: {chainCheck.valid ? 'VALID' : 'BROKEN'}
+                </strong>{' '}
+                ({chainCheck.checked_entries} signed
+                {chainCheck.legacy_entries > 0 ? `, ${chainCheck.legacy_entries} legacy` : ''})
+                {chainCheck.head_hash && (
+                  <span>
+                    {' '}
+                    · head <code>{chainCheck.head_hash.slice(0, 14)}…</code>
+                  </span>
+                )}
+                {chainCheck.reason && <span> · {chainCheck.reason}</span>}
+              </div>
+            )}
+
+            {testReport && (
+              <div className="provenance-panel" style={{ marginTop: 8 }}>
+                <strong>
+                  Embedded Tests: {testReport.passed}/{testReport.total} passed
+                  {testReport.failed > 0 ? ` (${testReport.failed} failed)` : ''}
+                </strong>
+                {testReport.results.length === 0 ? (
+                  <p className="hint-inline">No Name:TEST(...) definitions in this workspace.</p>
+                ) : (
+                  <ul className="compact-list">
+                    {testReport.results.map((r) => (
+                      <li key={r.name}>
+                        <span className={r.passed ? 'tag user-tag' : 'tag'}>
+                          {r.passed ? 'PASS' : 'FAIL'}
+                        </span>{' '}
+                        <code>{r.name}</code>: {r.message}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {analysis && (
+              <div className="provenance-panel" style={{ marginTop: 8 }}>
+                <div className="badge-row">
+                  <span className="pill">
+                    Stratified: {analysis.stratified ? 'Yes' : 'No (negative cycle!)'}
+                  </span>
+                  <span className="pill">Edges: {analysis.edges.length}</span>
+                  <span className="pill">Conflicts: {analysis.conflicts.length}</span>
+                  <span className="pill">Rule cycles: {analysis.rule_cycles.length}</span>
+                </div>
+                {analysis.conflicts.length > 0 && (
+                  <ul className="compact-list">
+                    {analysis.conflicts.map((c, idx) => (
+                      <li key={idx}>
+                        <code>{c.rule_a}</code> vs <code>{c.rule_b}</code> on{' '}
+                        <code>{c.target_relation}</code>: {c.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {analysis.warnings.length > 0 && (
+                  <ul className="compact-list">
+                    {analysis.warnings.map((w, idx) => (
+                      <li key={idx} className="muted">
+                        Warning: {w}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {analysis.impact && (
+                  <p className="hint-inline">
+                    Impact of <code>{analysis.impact.relation}</code>: VRs [
+                    {analysis.impact.transitive_vrs.join(', ') || 'none'}], Rules [
+                    {analysis.impact.transitive_rules.join(', ') || 'none'}]
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </section>
 
       <div className="two-col-grid">

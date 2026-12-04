@@ -30,6 +30,9 @@ export interface WorkspaceSummary {
   strict_v16: boolean;
   revision?: number;
   updated_at?: number;
+  active_branch?: string;
+  branches_count?: number;
+  tests_count?: number;
   can_undo?: boolean;
   can_redo?: boolean;
   undo_label?: string | null;
@@ -84,6 +87,10 @@ export interface AssociationDef {
 export interface RuleDef {
   id: number;
   name: string;
+  priority?: number;
+  enabled?: boolean;
+  require_count?: number;
+  ensure_count?: number;
   lhs_count: number;
   alternatives_count: number;
   is_nucleo: boolean;
@@ -258,6 +265,184 @@ export interface DeleteMacroResponse {
   deleted: string;
   revision: number;
   stats: NetworkStats;
+}
+
+export interface ExplainStep {
+  order: number;
+  atom: string;
+  kind: string;
+  strategy: string;
+  priority: number;
+  estimated_rows: number | null;
+  bound_vars: string[];
+}
+
+export interface ExplainClausePlan {
+  clause_index: number;
+  head: string;
+  recursive: boolean;
+  steps: ExplainStep[];
+}
+
+export interface QueryPlan {
+  expr: string;
+  relation: string;
+  relation_type: string;
+  strategy: string;
+  selected_slot: string | null;
+  estimated_rows: number;
+  uses_tabling: boolean;
+  clauses: ExplainClausePlan[];
+  recommendations: string[];
+  analyzed: boolean;
+  actual_rows: number | null;
+  actual_steps: number | null;
+  elapsed_us: number | null;
+}
+
+export interface FactProvenance {
+  fact_id: number;
+  root_trigger: string;
+  derived_by_rule: string | null;
+  steps_summary: string[];
+  rejected_alternatives: string[];
+  tx_hash: string;
+}
+
+export interface WhyFactResponse {
+  fact_id: number;
+  origin: 'rule_tx' | 'direct';
+  fact: FactRecord;
+  provenance: FactProvenance | null;
+}
+
+export interface WhyNotSuggestion {
+  target: string;
+  description: string;
+  candidate_expr: string | null;
+  verified: boolean;
+}
+
+export interface WhyNotReport {
+  expr: string;
+  is_event: boolean;
+  succeeded: boolean;
+  rollback_reason: string | null;
+  failed_rule: string | null;
+  failed_contract: string | null;
+  trace: string[];
+  suggestions: WhyNotSuggestion[];
+}
+
+export interface ChainVerification {
+  valid: boolean;
+  checked_entries: number;
+  legacy_entries: number;
+  head_hash: string | null;
+  broken_at_seq: number | null;
+  reason: string | null;
+}
+
+export interface DependencyEdge {
+  from: string;
+  from_kind: string;
+  to: string;
+  edge_kind: string;
+  negative: boolean;
+}
+
+export interface RuleConflict {
+  rule_a: string;
+  rule_b: string;
+  trigger_relation: string;
+  target_relation: string;
+  reason: string;
+}
+
+export interface ImpactReport {
+  relation: string;
+  direct_vrs: string[];
+  transitive_vrs: string[];
+  direct_rules: string[];
+  transitive_rules: string[];
+  affected_relations: string[];
+}
+
+export interface AnalysisReport {
+  stratified: boolean;
+  strata: Record<string, number>;
+  negative_cycles: string[][];
+  rule_cycles: string[][];
+  conflicts: RuleConflict[];
+  edges: DependencyEdge[];
+  warnings: string[];
+  impact?: ImpactReport;
+}
+
+export interface TestCaseReport {
+  name: string;
+  passed: boolean;
+  message: string;
+  steps: number;
+}
+
+export interface TestSuiteReport {
+  total: number;
+  passed: number;
+  failed: number;
+  results: TestCaseReport[];
+}
+
+export interface BranchRecord {
+  name: string;
+  parent_branch: string | null;
+  base_revision: number;
+  head_revision: number;
+  updated_at: number;
+  active: boolean;
+}
+
+export interface BranchListResponse {
+  active_branch: string;
+  count: number;
+  branches: BranchRecord[];
+}
+
+export type MergeStrategy = 'strict' | 'ours' | 'theirs';
+
+export interface MergeConflict {
+  kind: string;
+  entity: string;
+  detail: string;
+  ours_value: string | null;
+  theirs_value: string | null;
+  resolved_by: string | null;
+}
+
+export interface MergeReport {
+  ok: boolean;
+  dry_run: boolean;
+  strategy: MergeStrategy;
+  conflicts: MergeConflict[];
+  stats: {
+    classes_merged: number;
+    links_merged: number;
+    objects_merged: number;
+    facts_merged: number;
+    associations_merged: number;
+    rules_merged: number;
+    tests_merged: number;
+  };
+  merged_ddl: string | null;
+  active_branch?: string;
+  source?: string;
+  revision?: number;
+}
+
+export interface PatchRuleResponse {
+  ok: boolean;
+  revision: number;
+  rule: RuleDef | null;
 }
 
 export type GraphMode = 'data' | 'schema' | 'both';
@@ -906,5 +1091,134 @@ export const abrialApi = {
         headers: revisionHeaders(expectedRevision),
       },
     );
+  },
+
+  patchRule(
+    kbId: string,
+    ruleName: string,
+    patch: { priority?: number; enabled?: boolean },
+    expectedRevision?: number,
+  ): Promise<PatchRuleResponse> {
+    return requestJson<PatchRuleResponse>(`/kb/${encodeId(kbId)}/rules/${encodeId(ruleName)}`, {
+      method: 'PATCH',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(patch),
+    });
+  },
+
+  getAnalysis(kbId: string, impactRelation?: string): Promise<AnalysisReport> {
+    const query = impactRelation?.trim()
+      ? `?impact=${encodeId(impactRelation.trim())}`
+      : '';
+    return requestJson<AnalysisReport>(`/kb/${encodeId(kbId)}/analysis${query}`);
+  },
+
+  runTests(kbId: string): Promise<TestSuiteReport> {
+    return requestJson<TestSuiteReport>(`/kb/${encodeId(kbId)}/tests/run`, {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+
+  explainQuery(
+    kbId: string,
+    expr: string,
+    options: { allowOpenScan?: boolean; analyze?: boolean } = {},
+  ): Promise<QueryPlan> {
+    return requestJson<QueryPlan>(`/kb/${encodeId(kbId)}/explain`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expr,
+        allow_open_scan: options.allowOpenScan ?? false,
+        analyze: options.analyze ?? false,
+      }),
+    });
+  },
+
+  whyFact(kbId: string, factId: number): Promise<WhyFactResponse> {
+    return requestJson<WhyFactResponse>(`/kb/${encodeId(kbId)}/facts/${factId}/why`);
+  },
+
+  explainWhyNot(kbId: string, expr: string, isEvent = false): Promise<WhyNotReport> {
+    return requestJson<WhyNotReport>(`/kb/${encodeId(kbId)}/why-not`, {
+      method: 'POST',
+      body: JSON.stringify({ expr, is_event: isEvent }),
+    });
+  },
+
+  verifyProvenance(kbId: string): Promise<ChainVerification> {
+    return requestJson<ChainVerification>(`/kb/${encodeId(kbId)}/provenance/verify`);
+  },
+
+  listBranches(kbId: string): Promise<BranchListResponse> {
+    return requestJson<BranchListResponse>(`/kb/${encodeId(kbId)}/branches`);
+  },
+
+  createBranch(
+    kbId: string,
+    name: string,
+    from?: string,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; active_branch: string; branch: BranchRecord }> {
+    return requestJson<{ ok: boolean; active_branch: string; branch: BranchRecord }>(
+      `/kb/${encodeId(kbId)}/branches`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: JSON.stringify(from ? { name, from } : { name }),
+      },
+    );
+  },
+
+  checkoutBranch(
+    kbId: string,
+    name: string,
+    expectedRevision?: number,
+  ): Promise<WorkspaceSummary> {
+    return requestJson<WorkspaceSummary>(
+      `/kb/${encodeId(kbId)}/branches/${encodeId(name)}/checkout`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: '{}',
+      },
+    );
+  },
+
+  async mergeBranch(
+    kbId: string,
+    source: string,
+    strategy: MergeStrategy = 'strict',
+    dryRun = false,
+    expectedRevision?: number,
+  ): Promise<MergeReport> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      ...(revisionHeaders(expectedRevision) ?? {}),
+    };
+    const response = await fetch(`${API_BASE}/kb/${encodeId(kbId)}/branches/merge`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ source, strategy, dry_run: dryRun }),
+    });
+    const text = await response.text();
+    const parsed = text.length > 0 ? (JSON.parse(text) as unknown) : {};
+    if (response.ok || (response.status === 409 && typeof parsed === 'object' && parsed !== null && 'conflicts' in parsed)) {
+      return parsed as MergeReport;
+    }
+    const env = (parsed ?? {}) as ErrorEnvelope;
+    throw new ApiError(
+      response.status,
+      env.error?.code ?? `HTTP_${response.status}`,
+      env.error?.message ?? (text || 'Merge failed'),
+    );
+  },
+
+  deleteBranch(kbId: string, name: string, expectedRevision?: number): Promise<void> {
+    return requestJson<void>(`/kb/${encodeId(kbId)}/branches/${encodeId(name)}`, {
+      method: 'DELETE',
+      headers: revisionHeaders(expectedRevision),
+    });
   },
 };

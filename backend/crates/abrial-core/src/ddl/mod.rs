@@ -3,10 +3,10 @@ pub mod lexer;
 pub mod parser;
 pub mod serializer;
 
-use crate::ddl::ast::{FactAst, Statement, TermAst};
+use crate::ddl::ast::{FactAst, Statement, TermAst, TestActionAst, TestCaseAst, TestExpectAst};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{Categ, LinkType, ObjectId, Value};
-use crate::schema::ClassColumnSpec;
+use crate::schema::{ClassColumnSpec, LinkDef};
 use crate::storage::{AspectInput, Network};
 use std::collections::HashMap;
 
@@ -22,6 +22,7 @@ pub struct LoadReport {
     pub facts_loaded: usize,
     pub associations_loaded: usize,
     pub rules_loaded: usize,
+    pub tests_loaded: usize,
 }
 
 /// Loads a `.AB` DDL source into `net` using Abrial's two-pass resolution:
@@ -134,7 +135,7 @@ pub fn load_statements(
     }
 
     // -----------------------------------------------------------------
-    // Pass 2B: Virtual Associations (`VR`) and Production Rules (`RULE`)
+    // Pass 2B: Virtual Associations (`VR`), Production Rules (`RULE`), and `TEST` cases
     // Remap `#id` StructId references using `struct_id_map` so round-trips stay valid!
     // -----------------------------------------------------------------
     for stmt in stmts {
@@ -148,6 +149,17 @@ pub fn load_statements(
                 let remapped = remap_rule_struct_ids(rule, &struct_id_map);
                 net.add_rule(remapped)?;
                 report.rules_loaded += 1;
+            }
+            Statement::Test(tc) => {
+                if net.config().strict_v16 {
+                    return Err(AbrialError::Schema(format!(
+                        "TEST '{}' is a v3.5 extension and is disabled in strict_v16 mode",
+                        tc.name
+                    )));
+                }
+                let remapped = remap_test_struct_ids(tc, &struct_id_map);
+                net.add_test(remapped)?;
+                report.tests_loaded += 1;
             }
             _ => {}
         }
@@ -241,6 +253,120 @@ fn apply_genlk_fact(net: &mut Network, f: &FactAst) -> AbrialResult<()> {
     net.set_class_genlk(cid, link_name)
 }
 
+/// Reorders named-role arguments (`Role=Term`) into positional aspect order for `ldef`.
+///
+/// - Classic positional calls (`roles.is_empty()` or all `None`) pass through unchanged.
+/// - Mixing positional and named arguments in one atom is rejected.
+/// - Matches role names against both `aspect.name` and `aspect.param_names`.
+/// - When `fill_missing_with_wildcard` is `true` (queries and `~Rel(...)`), omitted roles become `_`.
+/// - Rejected in `strict_v16` mode.
+pub(crate) fn reorder_named_args(
+    ldef: &LinkDef,
+    roles: &[Option<String>],
+    args: &[TermAst],
+    fill_missing_with_wildcard: bool,
+    strict_v16: bool,
+) -> AbrialResult<Vec<TermAst>> {
+    if roles.is_empty() || roles.iter().all(Option::is_none) {
+        return Ok(args.to_vec());
+    }
+    if strict_v16 {
+        return Err(AbrialError::Schema(format!(
+            "named role arguments in '{}' are a v3.5 extension and are disabled in strict_v16 mode",
+            ldef.name
+        )));
+    }
+    if roles.len() != args.len() || roles.iter().any(Option::is_none) {
+        return Err(AbrialError::Schema(format!(
+            "cannot mix positional and named arguments in '{}'",
+            ldef.name
+        )));
+    }
+
+    let mut ordered: Vec<Option<TermAst>> = vec![None; ldef.arity()];
+    for (role_opt, term) in roles.iter().zip(args.iter()) {
+        let role = role_opt.as_deref().unwrap_or("");
+        let idx = ldef
+            .aspects
+            .iter()
+            .position(|a| a.name == role || a.param_names.iter().any(|p| p == role))
+            .ok_or_else(|| {
+                let valid: Vec<&str> = ldef.aspects.iter().map(|a| a.name.as_str()).collect();
+                AbrialError::Schema(format!(
+                    "unknown role '{}' for relation '{}' (expected one of: {})",
+                    role,
+                    ldef.name,
+                    valid.join(", ")
+                ))
+            })?;
+        if ordered[idx].is_some() {
+            return Err(AbrialError::Schema(format!(
+                "duplicate role '{}' in relation '{}'",
+                role, ldef.name
+            )));
+        }
+        ordered[idx] = Some(term.clone());
+    }
+
+    let mut result = Vec::with_capacity(ldef.arity());
+    for (idx, slot) in ordered.into_iter().enumerate() {
+        match slot {
+            Some(term) => result.push(term),
+            None if fill_missing_with_wildcard => result.push(TermAst::Ident {
+                path: vec!["_".to_string()],
+                class_qualifier: None,
+            }),
+            None => {
+                return Err(AbrialError::Schema(format!(
+                    "missing required role '{}' in relation '{}'",
+                    ldef.aspects[idx].name, ldef.name
+                )));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Normalizes named-role arguments on a `CondAtomAst` into positional order (clearing `arg_roles`).
+pub(crate) fn normalize_cond_atom(
+    net: &Network,
+    atom: &ast::CondAtomAst,
+    fill_missing_with_wildcard: bool,
+) -> AbrialResult<ast::CondAtomAst> {
+    if atom.arg_roles.is_empty() || atom.arg_roles.iter().all(Option::is_none) {
+        return Ok(atom.clone());
+    }
+    if net.config().strict_v16 {
+        return Err(AbrialError::Schema(format!(
+            "named role arguments in '{}' are a v3.5 extension and are disabled in strict_v16 mode",
+            atom.rel_name
+        )));
+    }
+    let Some(lid) = net.link_id(&atom.rel_name) else {
+        return Err(AbrialError::Schema(format!(
+            "named role arguments require a declared relation, not '{}'",
+            atom.rel_name
+        )));
+    };
+    let ldef = &net.links[&lid];
+    let allow_missing =
+        fill_missing_with_wildcard || matches!(atom.quantifier, ast::Quantifier::Neg);
+    let ordered = reorder_named_args(
+        ldef,
+        &atom.arg_roles,
+        &atom.args,
+        allow_missing,
+        net.config().strict_v16,
+    )?;
+    Ok(ast::CondAtomAst {
+        quantifier: atom.quantifier,
+        rel_name: atom.rel_name.clone(),
+        args: ordered,
+        arg_roles: Vec::new(),
+        span: atom.span,
+    })
+}
+
 /// Resolves a parsed `FactAst` into `(link_id, Vec<ObjectId>)` according to aspect domains.
 pub fn resolve_fact_args(
     net: &mut Network,
@@ -254,16 +380,18 @@ pub fn resolve_fact_args(
         ))
     })?;
     let ldef = net.links[&link_id].clone();
-    if f.args.len() != ldef.arity() {
+    let ordered_args =
+        reorder_named_args(&ldef, &f.arg_roles, &f.args, false, net.config().strict_v16)?;
+    if ordered_args.len() != ldef.arity() {
         return Err(AbrialError::ArityMismatch {
             relation: f.rel_name.clone(),
             expected: ldef.arity(),
-            actual: f.args.len(),
+            actual: ordered_args.len(),
         });
     }
 
-    let mut resolved = Vec::with_capacity(f.args.len());
-    for (term, asp) in f.args.iter().zip(ldef.aspects.iter()) {
+    let mut resolved = Vec::with_capacity(ordered_args.len());
+    for (term, asp) in ordered_args.iter().zip(ldef.aspects.iter()) {
         let oid = resolve_ground_term(net, term, asp.form.domain_class, struct_id_map)?;
         resolved.push(oid);
     }
@@ -360,6 +488,19 @@ fn remap_term_struct_id(term: &TermAst, map: &HashMap<u64, ObjectId>) -> TermAst
     }
 }
 
+fn remap_fact_struct_ids(fact: &FactAst, map: &HashMap<u64, ObjectId>) -> FactAst {
+    FactAst {
+        rel_name: fact.rel_name.clone(),
+        args: fact
+            .args
+            .iter()
+            .map(|t| remap_term_struct_id(t, map))
+            .collect(),
+        arg_roles: fact.arg_roles.clone(),
+        span: fact.span,
+    }
+}
+
 fn remap_atom_struct_ids(
     atom: &ast::CondAtomAst,
     map: &HashMap<u64, ObjectId>,
@@ -372,6 +513,7 @@ fn remap_atom_struct_ids(
             .iter()
             .map(|t| remap_term_struct_id(t, map))
             .collect(),
+        arg_roles: atom.arg_roles.clone(),
         span: atom.span,
     }
 }
@@ -387,6 +529,7 @@ fn remap_association_struct_ids(
             .iter()
             .map(|t| remap_term_struct_id(t, map))
             .collect(),
+        head_roles: clause.head_roles.clone(),
         body: clause
             .body
             .iter()
@@ -399,6 +542,18 @@ fn remap_association_struct_ids(
 fn remap_rule_struct_ids(rule: &ast::RuleAst, map: &HashMap<u64, ObjectId>) -> ast::RuleAst {
     ast::RuleAst {
         name: rule.name.clone(),
+        priority: rule.priority,
+        enabled: rule.enabled,
+        require: rule
+            .require
+            .iter()
+            .map(|a| remap_atom_struct_ids(a, map))
+            .collect(),
+        ensure: rule
+            .ensure
+            .iter()
+            .map(|a| remap_atom_struct_ids(a, map))
+            .collect(),
         lhs: rule
             .lhs
             .iter()
@@ -410,5 +565,34 @@ fn remap_rule_struct_ids(rule: &ast::RuleAst, map: &HashMap<u64, ObjectId>) -> a
             .map(|alt| alt.iter().map(|a| remap_atom_struct_ids(a, map)).collect())
             .collect(),
         span: rule.span,
+    }
+}
+
+fn remap_test_struct_ids(tc: &TestCaseAst, map: &HashMap<u64, ObjectId>) -> TestCaseAst {
+    TestCaseAst {
+        name: tc.name.clone(),
+        actions: tc
+            .actions
+            .iter()
+            .map(|act| match act {
+                TestActionAst::Assert(f) => TestActionAst::Assert(remap_fact_struct_ids(f, map)),
+                TestActionAst::Event(f) => TestActionAst::Event(remap_fact_struct_ids(f, map)),
+                TestActionAst::Retract(f) => TestActionAst::Retract(remap_fact_struct_ids(f, map)),
+            })
+            .collect(),
+        expects: tc
+            .expects
+            .iter()
+            .map(|exp| match exp {
+                TestExpectAst::QueryNonEmpty(a) => {
+                    TestExpectAst::QueryNonEmpty(remap_atom_struct_ids(a, map))
+                }
+                TestExpectAst::QueryEmpty(a) => {
+                    TestExpectAst::QueryEmpty(remap_atom_struct_ids(a, map))
+                }
+                TestExpectAst::Rollback => TestExpectAst::Rollback,
+            })
+            .collect(),
+        span: tc.span,
     }
 }

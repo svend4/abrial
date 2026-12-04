@@ -17,6 +17,7 @@ pub enum Statement {
     Fact(FactAst),
     Association(AssociationClause),
     Rule(RuleAst),
+    Test(TestCaseAst),
 }
 
 /// Anonymous DATA/STRUCT declaration: `#42:ClassName`
@@ -65,11 +66,13 @@ pub struct ObjectDeclAst {
     pub span: Span,
 }
 
-/// Ground fact `Rel(arg1, arg2, ...)`
+/// Ground fact `Rel(arg1, arg2, ...)` or named-role `Rel(Role1=arg1, Role2=arg2)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactAst {
     pub rel_name: String,
     pub args: Vec<TermAst>,
+    /// Optional per-argument aspect role names (`B1` v3.5 extension); empty for classic positional facts.
+    pub arg_roles: Vec<Option<String>>,
     pub span: Span,
 }
 
@@ -92,6 +95,8 @@ pub struct CondAtomAst {
     pub quantifier: Quantifier,
     pub rel_name: String,
     pub args: Vec<TermAst>,
+    /// Optional per-argument aspect role names (`B1` v3.5 extension); empty for classic positional calls.
+    pub arg_roles: Vec<Option<String>>,
     pub span: Span,
 }
 
@@ -100,16 +105,47 @@ pub struct CondAtomAst {
 pub struct AssociationClause {
     pub rel_name: String,
     pub head_args: Vec<TermAst>,
+    /// Optional per-argument aspect role names on the head (`B1` v3.5 extension).
+    pub head_roles: Vec<Option<String>>,
     pub body: Vec<CondAtomAst>,
     pub span: Span,
 }
 
-/// Production rule: `Name:RULE(Lhs1, Lhs2 => Alt1Act1, Alt1Act2 | Alt2Act1)`
+/// Production rule: `Name:RULE([PRIORITY=N, ENABLED=bool, REQUIRE(...), ENSURE(...);] Lhs => Alt1 | Alt2)`
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleAst {
     pub name: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub require: Vec<CondAtomAst>,
+    pub ensure: Vec<CondAtomAst>,
     pub lhs: Vec<CondAtomAst>,
     pub alternatives: Vec<Vec<CondAtomAst>>,
+    pub span: Span,
+}
+
+/// Action inside a declarative `Name:TEST(...)` verification case (`Dir 22`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestActionAst {
+    Assert(FactAst),
+    Event(FactAst),
+    Retract(FactAst),
+}
+
+/// Assertion inside a declarative `Name:TEST(...)` verification case (`Dir 22`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestExpectAst {
+    QueryNonEmpty(CondAtomAst),
+    QueryEmpty(CondAtomAst),
+    Rollback,
+}
+
+/// Declarative rule/schema verification test case stored inside `.AB` DDL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestCaseAst {
+    pub name: String,
+    pub actions: Vec<TestActionAst>,
+    pub expects: Vec<TestExpectAst>,
     pub span: Span,
 }
 

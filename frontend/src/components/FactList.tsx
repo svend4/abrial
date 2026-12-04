@@ -6,6 +6,8 @@ import {
   LinkDef,
   TxReport,
   TxTraceEvent,
+  WhyFactResponse,
+  WhyNotReport,
 } from '../api/client';
 import RuleDebugger from './RuleDebugger';
 
@@ -75,6 +77,10 @@ const FactList: React.FC<FactListProps> = ({
   const [isEventMode, setIsEventMode] = useState(preset === 'banking');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [txOutcome, setTxOutcome] = useState<TxOutcome | null>(null);
+  const [whyNot, setWhyNot] = useState<WhyNotReport | null>(null);
+  const [whyNotLoading, setWhyNotLoading] = useState(false);
+  const [factWhyMap, setFactWhyMap] = useState<Record<number, WhyFactResponse>>({});
+  const [factWhyLoadingId, setFactWhyLoadingId] = useState<number | null>(null);
 
   const quickActions = PRESET_QUICK_ACTIONS[preset] ?? [];
 
@@ -82,6 +88,8 @@ const FactList: React.FC<FactListProps> = ({
     setOffset(0);
     setRelationFilter('');
     setTxOutcome(null);
+    setWhyNot(null);
+    setFactWhyMap({});
     setIsEventMode(preset === 'banking');
     setExprInput(PRESET_QUICK_ACTIONS[preset]?.[0]?.expr ?? '');
   }, [kbId, preset]);
@@ -119,6 +127,7 @@ const FactList: React.FC<FactListProps> = ({
     if (!trimmed || !kbId) return;
     setIsSubmitting(true);
     setTxOutcome(null);
+    setWhyNot(null);
     try {
       const res = asEvent
         ? await abrialApi.assertEvent(kbId, trimmed, currentRevision)
@@ -167,6 +176,40 @@ const FactList: React.FC<FactListProps> = ({
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleAnalyzeWhyNot = async (expr: string, isEvent: boolean) => {
+    if (!kbId) return;
+    setWhyNotLoading(true);
+    try {
+      const rep = await abrialApi.explainWhyNot(kbId, expr, isEvent);
+      setWhyNot(rep);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : 'Why-Not analysis failed');
+    } finally {
+      setWhyNotLoading(false);
+    }
+  };
+
+  const handleWhyFact = async (factId: number) => {
+    if (!kbId) return;
+    if (factWhyMap[factId]) {
+      setFactWhyMap((prev) => {
+        const next = { ...prev };
+        delete next[factId];
+        return next;
+      });
+      return;
+    }
+    setFactWhyLoadingId(factId);
+    try {
+      const res = await abrialApi.whyFact(kbId, factId);
+      setFactWhyMap((prev) => ({ ...prev, [factId]: res }));
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : 'Failed to load fact provenance');
+    } finally {
+      setFactWhyLoadingId(null);
     }
   };
 
@@ -287,6 +330,59 @@ const FactList: React.FC<FactListProps> = ({
               <code>{txOutcome.expr}</code>
             </div>
             <p>{txOutcome.message}</p>
+            {txOutcome.kind === 'rollback' && (
+              <div className="pill-actions" style={{ marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={whyNotLoading}
+                  onClick={() => void handleAnalyzeWhyNot(txOutcome.expr, txOutcome.isEvent)}
+                >
+                  {whyNotLoading ? 'Analyzing Why-Not...' : 'Analyze Why-Not (What-If)'}
+                </button>
+              </div>
+            )}
+            {whyNot && txOutcome.kind === 'rollback' && (
+              <div className="provenance-panel" aria-label="Counterfactual Why-Not analysis">
+                <strong>Counterfactual What-If Suggestions</strong>
+                {whyNot.failed_rule && (
+                  <p className="hint-inline">
+                    Failed rule: <code>{whyNot.failed_rule}</code>
+                    {whyNot.failed_contract ? ` · ${whyNot.failed_contract}` : ''}
+                  </p>
+                )}
+                <ul className="compact-list">
+                  {whyNot.suggestions.map((sug, i) => (
+                    <li key={i} className="schema-list-row">
+                      <span>
+                        <span className={sug.verified ? 'tag user-tag' : 'tag'}>
+                          {sug.verified ? 'Verified Fix' : 'Hint'}
+                        </span>{' '}
+                        <strong>{sug.target}:</strong> {sug.description}
+                      </span>
+                      {sug.candidate_expr && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => {
+                            setExprInput(sug.candidate_expr ?? '');
+                            setIsEventMode(
+                              sug.candidate_expr?.startsWith(
+                                `${txOutcome.expr.split('(')[0]}(`,
+                              )
+                                ? txOutcome.isEvent
+                                : false,
+                            );
+                          }}
+                        >
+                          Use <code>{sug.candidate_expr}</code>
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <RuleDebugger events={txOutcome.events} rawTrace={txOutcome.trace} />
           </div>
         )}
@@ -353,40 +449,103 @@ const FactList: React.FC<FactListProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {facts.map((fact) => (
-                    <tr key={fact.id}>
-                      <td>#{fact.id}</td>
-                      <td>
-                        <code>{fact.relation}</code>
-                      </td>
-                      <td>{fact.arity}-ary</td>
-                      <td>
-                        <div className="aspect-pill-list">
-                          {fact.args.map((arg, idx) => (
-                            <span key={`${fact.id}-${idx}`} className="aspect-pill">
-                              <strong>{arg.aspect}:</strong> <code>{arg.display}</code>{' '}
-                              <span className="muted">({arg.class_name})</span>
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn-danger-sm"
-                          disabled={fact.is_nucleo}
-                          title={
-                            fact.is_nucleo
-                              ? 'Nucleo facts are immutable'
-                              : `Retract fact #${fact.id}`
-                          }
-                          onClick={() => void handleDeleteFact(fact.id)}
-                        >
-                          Retract
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {facts.map((fact) => {
+                    const whyInfo = factWhyMap[fact.id];
+                    return (
+                      <React.Fragment key={fact.id}>
+                        <tr>
+                          <td>#{fact.id}</td>
+                          <td>
+                            <code>{fact.relation}</code>
+                          </td>
+                          <td>{fact.arity}-ary</td>
+                          <td>
+                            <div className="aspect-pill-list">
+                              {fact.args.map((arg, idx) => (
+                                <span key={`${fact.id}-${idx}`} className="aspect-pill">
+                                  <strong>{arg.aspect}:</strong> <code>{arg.display}</code>{' '}
+                                  <span className="muted">({arg.class_name})</span>
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="pill-actions">
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                disabled={factWhyLoadingId === fact.id}
+                                onClick={() => void handleWhyFact(fact.id)}
+                              >
+                                {factWhyLoadingId === fact.id
+                                  ? '...'
+                                  : whyInfo
+                                    ? 'Hide Why'
+                                    : 'Why?'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-danger-sm"
+                                disabled={fact.is_nucleo}
+                                title={
+                                  fact.is_nucleo
+                                    ? 'Nucleo facts are immutable'
+                                    : `Retract fact #${fact.id}`
+                                }
+                                onClick={() => void handleDeleteFact(fact.id)}
+                              >
+                                Retract
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {whyInfo && (
+                          <tr className="trace-row">
+                            <td colSpan={5}>
+                              <div className="provenance-panel">
+                                <strong>
+                                  Fact #{fact.id} Provenance:{' '}
+                                  <span className="tag">
+                                    {whyInfo.origin === 'rule_tx' ? 'Rule Transaction' : 'Direct Fact'}
+                                  </span>
+                                </strong>
+                                {whyInfo.provenance ? (
+                                  <div style={{ marginTop: 6 }}>
+                                    <div className="badge-row">
+                                      <span className="pill">
+                                        Trigger: <code>{whyInfo.provenance.root_trigger}</code>
+                                      </span>
+                                      {whyInfo.provenance.derived_by_rule && (
+                                        <span className="pill">
+                                          Derived by:{' '}
+                                          <code>{whyInfo.provenance.derived_by_rule}</code>
+                                        </span>
+                                      )}
+                                      <span className="pill">
+                                        SHA-256:{' '}
+                                        <code>{whyInfo.provenance.tx_hash.slice(0, 12)}…</code>
+                                      </span>
+                                    </div>
+                                    {whyInfo.provenance.rejected_alternatives.length > 0 && (
+                                      <p className="hint-inline">
+                                        Rejected branches:{' '}
+                                        {whyInfo.provenance.rejected_alternatives.join(' | ')}
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <p className="hint-inline">
+                                    Loaded directly via DDL or manual assertion (no rule derivation
+                                    provenance recorded).
+                                  </p>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

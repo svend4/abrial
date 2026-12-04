@@ -473,6 +473,10 @@ fn k8_k10_k11_ddl_escaping_struct_id_remap_nonfinite_and_meta_protection() {
     let r_id = snet.create_data_object(rec_cls).unwrap();
     snet.add_rule(RuleAst {
         name: "RuleStructRef".to_string(),
+        priority: 0,
+        enabled: true,
+        require: Vec::new(),
+        ensure: Vec::new(),
         lhs: vec![CondAtomAst {
             quantifier: Quantifier::None,
             rel_name: "Ping".to_string(),
@@ -480,6 +484,7 @@ fn k8_k10_k11_ddl_escaping_struct_id_remap_nonfinite_and_meta_protection() {
                 id: r_id.get(),
                 class_qualifier: Some("Rec".to_string()),
             }],
+            arg_roles: Vec::new(),
             span: Default::default(),
         }],
         alternatives: vec![vec![CondAtomAst {
@@ -489,6 +494,7 @@ fn k8_k10_k11_ddl_escaping_struct_id_remap_nonfinite_and_meta_protection() {
                 id: r_id.get(),
                 class_qualifier: Some("Rec".to_string()),
             }],
+            arg_roles: Vec::new(),
             span: Default::default(),
         }]],
         span: Default::default(),

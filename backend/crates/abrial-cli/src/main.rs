@@ -1,6 +1,9 @@
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
-use abrial_core::json::{json_str, load_report_to_json, query_result_to_json, stats_to_json};
+use abrial_core::json::{
+    analysis_report_to_json, impact_report_to_json, json_str, load_report_to_json,
+    query_plan_to_json, query_result_to_json, stats_to_json, test_suite_report_to_json,
+};
 use abrial_core::{
     export_ddl, load_ddl, load_statements, parse_ddl, DerivationNode, Network, NucleoConfig,
     QueryOptions,
@@ -14,7 +17,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "\
 Abrial Semantic Active Database Engine CLI v0.1.0
-(n-ary LINKs, reflexive Nucleo, VR associations, backtracking RULEs)
+(n-ary LINKs, reflexive Nucleo, VR associations, backtracking RULEs, v3.5 Engine)
 
 USAGE:
   abrial [--strict-v16] <COMMAND> [OPTIONS]
@@ -26,6 +29,12 @@ COMMANDS:
       Inspect classes, n-ary links, associations, rules, and statistics.
   query <file> <expr> [--trace] [--open-scan] [--run-rules] [--json]
       Evaluate a query against REAL, VIRT (association), or PRIM relations.
+  explain <file> <expr> [--analyze] [--open-scan] [--run-rules] [--json]
+      Inspect query execution plan, index strategy, VR schedule, and recommendations.
+  analyze <file> [--impact=<rel>] [--json]
+      Run static rule/VR stratification, conflict detection, cycle detection, and impact analysis.
+  test <file> [--run-rules] [--json]
+      Run all embedded declarative Name:TEST(...) verification cases on isolated clones.
   run <file> [--export] [--json]
       Load a .AB file executing all facts through the transactional rule engine.
   export <file>
@@ -36,7 +45,7 @@ COMMANDS:
       Start an interactive Abrial REPL session.
 
 GLOBAL OPTIONS:
-  --strict-v16    Enforce strict Abrial 1.6 Nucleo (disables v3.0 NICKNAME/COMMENT)
+  --strict-v16    Enforce strict Abrial 1.6 Nucleo (disables v3.0/v3.5 extensions)
   -h, --help      Print help information
   -V, --version   Print version information";
 
@@ -120,6 +129,52 @@ fn main() -> ExitCode {
                     &rest[1],
                     has_flag("--trace"),
                     has_flag("--open-scan"),
+                    has_flag("--run-rules"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "explain" => {
+            if rest.len() != 2 {
+                Err(
+                    "usage: abrial explain <file> <expr> [--analyze] [--open-scan] [--run-rules] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_explain(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    &rest[1],
+                    has_flag("--analyze"),
+                    has_flag("--open-scan"),
+                    has_flag("--run-rules"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "analyze" => {
+            let impact_flag = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--impact="))
+                .map(str::to_string);
+            if rest.len() != 1 {
+                Err("usage: abrial analyze <file> [--impact=<rel>] [--json]".to_string())
+            } else {
+                cmd_analyze(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    impact_flag,
+                    has_flag("--json"),
+                )
+            }
+        }
+        "test" => {
+            if rest.len() != 1 {
+                Err("usage: abrial test <file> [--run-rules] [--json]".to_string())
+            } else {
+                cmd_test(
+                    config,
+                    PathBuf::from(&rest[0]),
                     has_flag("--run-rules"),
                     has_flag("--json"),
                 )
@@ -703,4 +758,150 @@ fn cmd_macro(
         }
     }
     Ok(())
+}
+
+fn cmd_explain(
+    config: NucleoConfig,
+    file: PathBuf,
+    expr: &str,
+    analyze: bool,
+    open_scan: bool,
+    run_rules: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, run_rules)?;
+    let opts = QueryOptions {
+        allow_open_scan: open_scan,
+        ..Default::default()
+    };
+    let plan = net
+        .explain_query(expr, opts, analyze)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", query_plan_to_json(&plan));
+        return Ok(());
+    }
+    println!(
+        "EXPLAIN{} {} [{}]",
+        if analyze { " ANALYZE" } else { "" },
+        plan.expr,
+        plan.relation_type
+    );
+    println!("  Strategy:       {}", plan.strategy);
+    if let Some(ref slot) = plan.selected_slot {
+        println!("  Selected Slot:  {slot}");
+    }
+    println!("  Estimated Rows: {}", plan.estimated_rows);
+    if plan.uses_tabling {
+        println!("  Tabling:        enabled (recursive fixpoint)");
+    }
+    for clause in &plan.clauses {
+        println!(
+            "  Clause #{}: {} {}",
+            clause.clause_index + 1,
+            clause.head,
+            if clause.recursive { "[recursive]" } else { "" }
+        );
+        for st in &clause.steps {
+            println!(
+                "    {}. [{} prio={}] {} -> {}",
+                st.order, st.kind, st.priority, st.atom, st.strategy
+            );
+        }
+    }
+    if analyze {
+        println!(
+            "  Actual:         {} row(s), {} step(s), {} us",
+            plan.actual_rows.unwrap_or(0),
+            plan.actual_steps.unwrap_or(0),
+            plan.elapsed_us.unwrap_or(0)
+        );
+    }
+    for rec in &plan.recommendations {
+        println!("  Hint: {rec}");
+    }
+    Ok(())
+}
+
+fn cmd_analyze(
+    config: NucleoConfig,
+    file: PathBuf,
+    impact_rel: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let report = net.analyze_rules();
+    let impact = match impact_rel {
+        Some(ref rel) => Some(net.impact_analysis(rel).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if json {
+        let base = analysis_report_to_json(&report);
+        if let Some(ref imp) = impact {
+            let trimmed = base.trim_end_matches('}');
+            println!("{trimmed},\"impact\":{}}}", impact_report_to_json(imp));
+        } else {
+            println!("{base}");
+        }
+        return Ok(());
+    }
+    println!("=== Static Analysis ({}) ===", file.display());
+    println!("  Stratified:      {}", report.stratified);
+    println!("  Dependency Edges: {}", report.edges.len());
+    println!("  Conflicts:       {}", report.conflicts.len());
+    println!("  Rule Cycles:     {}", report.rule_cycles.len());
+    if !report.strata.is_empty() {
+        println!("  Strata:");
+        for (pred, st) in &report.strata {
+            println!("    stratum {st}: {pred}");
+        }
+    }
+    for c in &report.conflicts {
+        println!(
+            "  CONFLICT ({} vs {} on {}): {}",
+            c.rule_a, c.rule_b, c.target_relation, c.reason
+        );
+    }
+    for w in &report.warnings {
+        println!("  WARNING: {w}");
+    }
+    if let Some(ref imp) = impact {
+        println!("\n=== Impact Analysis for '{}' ===", imp.relation);
+        println!("  Direct VRs:       {:?}", imp.direct_vrs);
+        println!("  Transitive VRs:   {:?}", imp.transitive_vrs);
+        println!("  Direct Rules:     {:?}", imp.direct_rules);
+        println!("  Transitive Rules: {:?}", imp.transitive_rules);
+        println!("  Affected Rels:    {:?}", imp.affected_relations);
+    }
+    Ok(())
+}
+
+fn cmd_test(
+    config: NucleoConfig,
+    file: PathBuf,
+    run_rules: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, run_rules)?;
+    let suite = net.run_tests();
+    if json {
+        println!("{}", test_suite_report_to_json(&suite));
+    } else {
+        println!(
+            "Running {} embedded TEST(s) from '{}': {} passed, {} failed",
+            suite.total,
+            file.display(),
+            suite.passed,
+            suite.failed
+        );
+        for r in &suite.results {
+            let tag = if r.passed { "PASS" } else { "FAIL" };
+            println!("  [{tag}] {} ({} step(s)): {}", r.name, r.steps, r.message);
+        }
+    }
+    if suite.failed > 0 {
+        Err(format!("{} embedded test(s) failed", suite.failed))
+    } else {
+        Ok(())
+    }
 }

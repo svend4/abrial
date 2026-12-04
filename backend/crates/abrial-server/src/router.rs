@@ -1,18 +1,21 @@
 use crate::diff::diff_lines;
 use crate::http::{HttpRequest, HttpResponse};
-use crate::state::{Workspace, WorkspaceManager};
+use crate::persistence::verify_journal_chain;
+use crate::state::{BranchRecord, Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
-    aspect_summary_to_json, association_def_to_json, class_def_to_json, fact_record_to_json,
-    graph_payload_to_json, json_opt_str, json_str, link_def_to_json, load_report_to_json,
-    nav_virtual_tuple_to_json, query_result_to_json, rule_def_to_json, stats_to_json,
-    tx_report_to_json, tx_trace_event_to_json,
+    analysis_report_to_json, aspect_summary_to_json, association_def_to_json, class_def_to_json,
+    fact_provenance_to_json, fact_record_to_json, graph_payload_to_json, impact_report_to_json,
+    json_opt_str, json_str, link_def_to_json, load_report_to_json, merge_report_to_json,
+    nav_virtual_tuple_to_json, query_plan_to_json, query_result_to_json, rule_def_to_json,
+    stats_to_json, test_suite_report_to_json, tx_report_to_json, tx_trace_event_to_json,
+    why_not_report_to_json,
 };
 use abrial_core::{
     export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, ExportScope,
-    FactId, GraphMode, GraphQuery, JsonValue, LinkType, Network, NucleoConfig, ObjectId,
-    QueryOptions, TxReport, Value,
+    FactId, GraphMode, GraphQuery, JsonValue, LinkType, MergeStrategy, Network, NucleoConfig,
+    ObjectId, QueryOptions, TxReport, Value,
 };
 use abrial_macro::{
     delete_db_macro, eval_method, eval_template, list_db_macros, upsert_db_macro, MacroError,
@@ -300,6 +303,44 @@ fn handle_api_v1(
         // DELETE /api/v1/kb/{id}/macros/{name}
         ("DELETE", ["kb", id, "macros", raw_name]) => handle_delete_macro(req, id, raw_name, state),
 
+        // PATCH /api/v1/kb/{id}/rules/{name}
+        ("PATCH", ["kb", id, "rules", rule_name]) => handle_patch_rule(req, id, rule_name, state),
+
+        // GET /api/v1/kb/{id}/analysis[?impact=<rel>]
+        ("GET", ["kb", id, "analysis"]) => handle_analysis(req, id, state),
+
+        // POST /api/v1/kb/{id}/tests/run
+        ("POST", ["kb", id, "tests", "run"]) => handle_run_tests(id, state),
+
+        // POST /api/v1/kb/{id}/explain
+        ("POST", ["kb", id, "explain"]) => handle_explain(req, id, state),
+
+        // GET /api/v1/kb/{id}/facts/{fid}/why
+        ("GET", ["kb", id, "facts", fid_str, "why"]) => handle_why_fact(id, fid_str, state),
+
+        // POST /api/v1/kb/{id}/why-not
+        ("POST", ["kb", id, "why-not"]) => handle_why_not(req, id, state),
+
+        // GET /api/v1/kb/{id}/provenance/verify
+        ("GET", ["kb", id, "provenance", "verify"]) => handle_verify_provenance(id, state),
+
+        // GET /api/v1/kb/{id}/branches
+        ("GET", ["kb", id, "branches"]) => handle_list_branches(id, state),
+
+        // POST /api/v1/kb/{id}/branches
+        ("POST", ["kb", id, "branches"]) => handle_create_branch(req, id, state),
+
+        // POST /api/v1/kb/{id}/branches/merge
+        ("POST", ["kb", id, "branches", "merge"]) => handle_merge_branch(req, id, state),
+
+        // POST /api/v1/kb/{id}/branches/{name}/checkout
+        ("POST", ["kb", id, "branches", name, "checkout"]) => {
+            handle_checkout_branch(req, id, name, state)
+        }
+
+        // DELETE /api/v1/kb/{id}/branches/{name}
+        ("DELETE", ["kb", id, "branches", name]) => handle_delete_branch(req, id, name, state),
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }
@@ -348,7 +389,7 @@ fn kb_not_found(id: &str) -> HttpResponse {
 
 fn workspace_summary_json(ws: &Workspace) -> String {
     format!(
-        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{}}}",
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"active_branch\":{},\"branches_count\":{},\"tests_count\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{}}}",
         json_str(&ws.id),
         json_str(&ws.name),
         json_str(&ws.description),
@@ -356,6 +397,9 @@ fn workspace_summary_json(ws: &Workspace) -> String {
         ws.network.config().strict_v16,
         ws.revision,
         ws.updated_at,
+        json_str(&ws.active_branch),
+        ws.branches.len(),
+        ws.network.tests().count(),
         !ws.undo_stack.is_empty(),
         !ws.redo_stack.is_empty(),
         json_opt_str(ws.undo_label()),
@@ -2520,4 +2564,511 @@ fn handle_delete_macro(
         stats_to_json(&stats)
     ))
     .with_revision_etag(rev)
+}
+
+fn branch_record_to_json(b: &BranchRecord, is_active: bool) -> String {
+    format!(
+        "{{\"name\":{},\"parent_branch\":{},\"base_revision\":{},\"head_revision\":{},\"updated_at\":{},\"active\":{}}}",
+        json_str(&b.name),
+        json_opt_str(b.parent_branch.as_deref()),
+        b.base_revision,
+        b.head_revision,
+        b.updated_at,
+        is_active
+    )
+}
+
+fn handle_patch_rule(
+    req: &HttpRequest,
+    id: &str,
+    rule_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let priority_opt = match body.get("priority") {
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(p) => Some(p),
+            None => {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_PRIORITY",
+                    "Field 'priority' must be a 32-bit integer",
+                );
+            }
+        },
+        None => None,
+    };
+    let enabled_opt = match body.get("enabled") {
+        Some(v) => match v.as_bool() {
+            Some(e) => Some(e),
+            None => {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_ENABLED",
+                    "Field 'enabled' must be a boolean",
+                );
+            }
+        },
+        None => None,
+    };
+    if priority_opt.is_none() && enabled_opt.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "EMPTY_PATCH",
+            "At least one of 'priority' or 'enabled' is required",
+        );
+    }
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(conflict) = check_if_match(req, ws.revision) {
+                return conflict;
+            }
+            ws.network.clone()
+        }
+        None => return kb_not_found(id),
+    };
+
+    if let Some(p) = priority_opt {
+        if let Err(e) = staged.set_rule_priority(rule_name, p) {
+            return map_abrial_error(e);
+        }
+    }
+    if let Some(en) = enabled_opt {
+        if let Err(e) = staged.set_rule_enabled(rule_name, en) {
+            return map_abrial_error(e);
+        }
+    }
+    let rule_json = staged
+        .rules()
+        .find(|r| r.name == rule_name)
+        .map(rule_def_to_json)
+        .unwrap_or_else(|| "null".to_string());
+
+    let mut changes = Vec::new();
+    if let Some(p) = priority_opt {
+        changes.push(format!("priority={p}"));
+    }
+    if let Some(en) = enabled_opt {
+        changes.push(format!("enabled={en}"));
+    }
+    let rev = match mgr.commit_staged_mutation(
+        id,
+        staged,
+        "rule_patch",
+        format!("Update rule '{}' ({})", rule_name, changes.join(", ")),
+        0,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"revision\":{},\"rule\":{}}}",
+        rev, rule_json
+    ))
+    .with_revision_etag(rev)
+}
+
+fn handle_analysis(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let report = ws.network.analyze_rules();
+    let impact_rel = req
+        .query
+        .get("impact")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let impact_json = if let Some(rel) = impact_rel {
+        match ws.network.impact_analysis(rel) {
+            Ok(imp) => Some(impact_report_to_json(&imp)),
+            Err(e) => return map_abrial_error(e),
+        }
+    } else {
+        None
+    };
+
+    let base = analysis_report_to_json(&report);
+    let body = if let Some(imp) = impact_json {
+        // Inject `"impact":...` cleanly into the JSON object.
+        let trimmed = base.trim_end_matches('}');
+        format!("{trimmed},\"impact\":{imp}}}")
+    } else {
+        base
+    };
+    HttpResponse::ok_json(body).with_revision_etag(ws.revision)
+}
+
+fn handle_run_tests(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let report = ws.network.run_tests();
+    HttpResponse::ok_json(test_suite_report_to_json(&report)).with_revision_etag(ws.revision)
+}
+
+fn handle_explain(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(expr) = body
+        .get("expr")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_EXPR",
+            "Field 'expr' is required (e.g. \"Брат(Иван, X)\")",
+        );
+    };
+    let allow_open_scan = body
+        .get("allow_open_scan")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let analyze = body
+        .get("analyze")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let opts = QueryOptions {
+        allow_open_scan,
+        ..QueryOptions::default()
+    };
+    match ws.network.explain_query(expr, opts, analyze) {
+        Ok(plan) => {
+            HttpResponse::ok_json(query_plan_to_json(&plan)).with_revision_etag(ws.revision)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_why_fact(id: &str, fid_str: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let Some(fid) = fid_str.parse::<u64>().ok().and_then(FactId::new) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_FACT_ID",
+            &format!("Invalid fact id '{fid_str}'"),
+        );
+    };
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let Some(fact) = ws.network.fact(fid) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "FACT_NOT_FOUND",
+            &format!("Fact #{fid} not found"),
+        );
+    };
+    let fact_json = fact_record_to_json(&ws.network, fact);
+    match ws.network.why_fact(fid) {
+        Some(prov) => HttpResponse::ok_json(format!(
+            "{{\"fact_id\":{},\"origin\":\"rule_tx\",\"fact\":{},\"provenance\":{}}}",
+            fid.get(),
+            fact_json,
+            fact_provenance_to_json(prov)
+        ))
+        .with_revision_etag(ws.revision),
+        None => HttpResponse::ok_json(format!(
+            "{{\"fact_id\":{},\"origin\":\"direct\",\"fact\":{},\"provenance\":null}}",
+            fid.get(),
+            fact_json
+        ))
+        .with_revision_etag(ws.revision),
+    }
+}
+
+fn handle_why_not(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(expr) = body
+        .get("expr")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_EXPR",
+            "Field 'expr' is required (e.g. \"Transfer(Alice, Bob, 500)\")",
+        );
+    };
+    let is_event = body
+        .get("is_event")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    match ws.network.explain_why_not(expr, is_event) {
+        Ok(report) => {
+            HttpResponse::ok_json(why_not_report_to_json(&report)).with_revision_etag(ws.revision)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_verify_provenance(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let verification = verify_journal_chain(&ws.journal);
+    HttpResponse::ok_json(verification.to_json()).with_revision_etag(ws.revision)
+}
+
+fn handle_list_branches(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let items: Vec<String> = ws
+        .branches
+        .values()
+        .map(|b| branch_record_to_json(b, b.name == ws.active_branch))
+        .collect();
+    HttpResponse::ok_json(format!(
+        "{{\"active_branch\":{},\"count\":{},\"branches\":[{}]}}",
+        json_str(&ws.active_branch),
+        items.len(),
+        items.join(",")
+    ))
+    .with_revision_etag(ws.revision)
+}
+
+fn handle_create_branch(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_NAME",
+            "Field 'name' is required",
+        );
+    };
+    let from_branch = body
+        .get("from")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+    match mgr.create_branch(id, name, from_branch) {
+        Ok(rec) => {
+            let ws = mgr.workspaces.get(id).unwrap();
+            HttpResponse::created_json(format!(
+                "{{\"ok\":true,\"active_branch\":{},\"branch\":{}}}",
+                json_str(&ws.active_branch),
+                branch_record_to_json(&rec, false)
+            ))
+            .with_revision_etag(ws.revision)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_checkout_branch(
+    req: &HttpRequest,
+    id: &str,
+    name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+    match mgr.checkout_branch(id, name) {
+        Ok(ws) => HttpResponse::ok_json(workspace_summary_json(ws)).with_revision_etag(ws.revision),
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_merge_branch(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(source) = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_SOURCE",
+            "Field 'source' (branch name to merge into active branch) is required",
+        );
+    };
+    let strat_raw = body
+        .get("strategy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("strict");
+    let Some(strategy) = MergeStrategy::from_str_name(strat_raw) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_STRATEGY",
+            &format!("Invalid merge strategy '{strat_raw}' (expected strict, ours, or theirs)"),
+        );
+    };
+    let dry_run = body
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+
+    match mgr.merge_branch(id, source, strategy, dry_run) {
+        Ok(report) => {
+            let ws = mgr.workspaces.get(id).unwrap();
+            let base_json = merge_report_to_json(&report);
+            let trimmed = base_json.trim_end_matches('}');
+            let payload = format!(
+                "{trimmed},\"active_branch\":{},\"source\":{},\"revision\":{}}}",
+                json_str(&ws.active_branch),
+                json_str(source),
+                ws.revision
+            );
+            if !report.ok && !dry_run {
+                HttpResponse::json(409, "Conflict", payload).with_revision_etag(ws.revision)
+            } else {
+                HttpResponse::ok_json(payload).with_revision_etag(ws.revision)
+            }
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_delete_branch(
+    req: &HttpRequest,
+    id: &str,
+    name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+    match mgr.delete_branch(id, name) {
+        Ok(true) => HttpResponse::no_content(),
+        Ok(false) => HttpResponse::error_json(
+            404,
+            "Not Found",
+            "BRANCH_NOT_FOUND",
+            &format!("Branch '{name}' not found"),
+        ),
+        Err(e) => map_abrial_error(e),
+    }
 }

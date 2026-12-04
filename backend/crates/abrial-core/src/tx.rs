@@ -1,4 +1,5 @@
 use crate::ids::{FactId, ObjectId, Value};
+use crate::provenance::FactProvenance;
 use crate::schema::{FactRecord, ObjectRecord};
 use std::collections::BTreeMap;
 
@@ -47,6 +48,11 @@ pub enum UndoEntry {
         aspect_idx: usize,
         obj_id: ObjectId,
         old_order: Vec<FactId>,
+    },
+    /// Undo removal or replacement of a `FactProvenance` record.
+    RestoreFactProvenance {
+        id: FactId,
+        prev: Option<FactProvenance>,
     },
 }
 

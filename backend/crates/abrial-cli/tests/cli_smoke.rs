@@ -88,4 +88,84 @@ fn cli_check_and_inspect_class1_and_testdb() {
     let mac_str = String::from_utf8(mac.stdout).unwrap();
     assert!(mac_str.contains("\"ok\":true"), "stdout: {mac_str}");
     assert!(mac_str.contains("List"), "stdout: {mac_str}");
+
+    // 7. `abrial explain class1.AB "ISA(Sub, List)" --analyze --json`
+    let exp = Command::new(abrial_bin())
+        .args([
+            "explain",
+            class1.to_str().unwrap(),
+            "ISA(Sub, List)",
+            "--analyze",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let exp_str = String::from_utf8(exp.stdout).unwrap();
+    assert!(
+        exp_str.contains("\"relation\":\"ISA\""),
+        "stdout: {exp_str}"
+    );
+    assert!(exp_str.contains("\"analyzed\":true"), "stdout: {exp_str}");
+
+    // 8. `abrial analyze` and `abrial test` on a temporary v3.5 DDL file
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_cli_9b_{}.ab", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        r#"
+Account:CLASS()
+Balance:LINK(Acc:&Account, Amount:[INT])
+RuleTransfer:RULE(
+  PRIORITY=10,
+  REQUIRE(GT(Amt, 0)),
+  ENSURE(GE(Bf, 0));
+  Transfer(From, To, Amt), Balance(From, Bf), Balance(To, Bt) =>
+    INT(nf, 0), ADD(nf, Bf), SUB(nf, Amt), LET(Bf, nf),
+    INT(nt, 0), ADD(nt, Bt), ADD(nt, Amt), LET(Bt, nt)
+)
+Alice:Account
+Bob:Account
+Balance(Alice, 100)
+Balance(Bob, 50)
+TestOk:TEST(EVENT(Transfer(Alice, Bob, 25)), EXPECT(Balance(Alice, 75)))
+TestBad:TEST(EVENT(Transfer(Alice, Bob, 500)), EXPECT_ROLLBACK)
+"#,
+    )
+    .unwrap();
+
+    let ana = Command::new(abrial_bin())
+        .args([
+            "analyze",
+            tmp_ab.to_str().unwrap(),
+            "--impact=Balance",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ana.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ana.stderr)
+    );
+    let ana_str = String::from_utf8(ana.stdout).unwrap();
+    assert!(ana_str.contains("\"stratified\":true"), "stdout: {ana_str}");
+    assert!(ana_str.contains("RuleTransfer"), "stdout: {ana_str}");
+
+    let tst = Command::new(abrial_bin())
+        .args(["test", tmp_ab.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        tst.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&tst.stderr)
+    );
+    let tst_str = String::from_utf8(tst.stdout).unwrap();
+    assert!(tst_str.contains("\"total\":2"), "stdout: {tst_str}");
+    assert!(tst_str.contains("\"passed\":2"), "stdout: {tst_str}");
+    let _ = std::fs::remove_file(&tmp_ab);
 }
