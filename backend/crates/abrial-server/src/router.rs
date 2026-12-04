@@ -10,8 +10,8 @@ use abrial_core::json::{
     tx_trace_event_to_json,
 };
 use abrial_core::{
-    export_ddl, load_ddl, parse_ddl, parse_json, AbrialError, FactId, GraphMode, GraphQuery,
-    LinkType, NucleoConfig, ObjectId, QueryOptions,
+    export_ddl, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, FactId, GraphMode,
+    GraphQuery, LinkType, NucleoConfig, ObjectId, QueryOptions, TxReport,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -73,7 +73,11 @@ fn handle_api_v1(
         // GET /api/v1/kb
         ("GET", ["kb"]) => {
             let mgr = state.read().unwrap();
-            let items: Vec<String> = mgr.workspaces.values().map(workspace_summary_json).collect();
+            let items: Vec<String> = mgr
+                .workspaces
+                .values()
+                .map(workspace_summary_json)
+                .collect();
             HttpResponse::ok_json(format!(
                 "{{\"knowledge_bases\":[{}],\"count\":{}}}",
                 items.join(","),
@@ -142,8 +146,9 @@ fn handle_api_v1(
                     ws.revision,
                     json_str(&ddl)
                 ))
+                .with_revision_etag(ws.revision)
             } else {
-                HttpResponse::text(200, "OK", ddl)
+                HttpResponse::text(200, "OK", ddl).with_revision_etag(ws.revision)
             }
         }
 
@@ -190,7 +195,7 @@ fn handle_api_v1(
                 focus_object_id,
                 hops,
             });
-            HttpResponse::ok_json(graph_payload_to_json(&payload))
+            HttpResponse::ok_json(graph_payload_to_json(&payload)).with_revision_etag(ws.revision)
         }
 
         // GET /api/v1/kb/{id}/facts
@@ -277,14 +282,10 @@ fn parse_json_body(req: &HttpRequest) -> Result<abrial_core::JsonValue, HttpResp
     let text = req
         .body_str()
         .map_err(|e| HttpResponse::error_json(400, "Bad Request", "INVALID_UTF8", &e))?;
-    parse_json(text)
-        .map_err(|e| HttpResponse::error_json(400, "Bad Request", "INVALID_JSON", &e))
+    parse_json(text).map_err(|e| HttpResponse::error_json(400, "Bad Request", "INVALID_JSON", &e))
 }
 
-fn handle_create_kb(
-    req: &HttpRequest,
-    state: &Arc<RwLock<WorkspaceManager>>,
-) -> HttpResponse {
+fn handle_create_kb(req: &HttpRequest, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
     let body = match parse_json_body(req) {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -324,7 +325,9 @@ fn handle_create_kb(
         NucleoConfig { strict_v16 },
         initial_ddl,
     ) {
-        Ok(ws) => HttpResponse::created_json(workspace_summary_json(ws)),
+        Ok(ws) => {
+            HttpResponse::created_json(workspace_summary_json(ws)).with_revision_etag(ws.revision)
+        }
         Err(e) => map_abrial_error(e),
     }
 }
@@ -391,6 +394,7 @@ fn handle_inspect_kb(
         associations.join(","),
         rules.join(",")
     ))
+    .with_revision_etag(ws.revision)
 }
 
 fn handle_list_revisions(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
@@ -409,6 +413,7 @@ fn handle_list_revisions(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> Htt
         ws.revision,
         revs.join(",")
     ))
+    .with_revision_etag(ws.revision)
 }
 
 fn handle_diff_revisions(
@@ -485,7 +490,8 @@ fn handle_restore_revision(
             "{{\"ok\":true,\"restored_from\":{},\"workspace\":{}}}",
             target_rev,
             workspace_summary_json(ws)
-        )),
+        ))
+        .with_revision_etag(ws.revision),
         Err(e) => map_abrial_error(e),
     }
 }
@@ -549,7 +555,11 @@ fn handle_move_list_fact(
             "Valid 'fact_id' is required",
         );
     };
-    let Some(new_pos) = body.get("new_pos").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+    let Some(new_pos) = body
+        .get("new_pos")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+    else {
         return HttpResponse::error_json(
             400,
             "Bad Request",
@@ -593,7 +603,8 @@ fn handle_move_list_fact(
             if let Some(ws) = mgr.workspaces.get_mut(id) {
                 ws.network = staged;
             }
-            let summary = format!("Move {link_name}.{aspect_name} fact #{fact_id} -> pos {new_pos}");
+            let summary =
+                format!("Move {link_name}.{aspect_name} fact #{fact_id} -> pos {new_pos}");
             let rev = match mgr.record_mutation(id, before_net, "move_list", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
@@ -603,6 +614,7 @@ fn handle_move_list_fact(
                 rev,
                 workspace_summary_json(&mgr.workspaces[id])
             ))
+            .with_revision_etag(rev)
         }
         Err(e) => map_abrial_error(e),
     }
@@ -637,6 +649,7 @@ fn handle_history(
         ws.journal.len(),
         entries.join(",")
     ))
+    .with_revision_etag(ws.revision)
 }
 
 fn handle_undo_redo_reset(
@@ -661,7 +674,8 @@ fn handle_undo_redo_reset(
         Ok(ws) => HttpResponse::ok_json(format!(
             "{{\"ok\":true,\"workspace\":{}}}",
             workspace_summary_json(ws)
-        )),
+        ))
+        .with_revision_etag(ws.revision),
         Err(e) => map_abrial_error(e),
     }
 }
@@ -723,6 +737,7 @@ fn handle_load_ddl(
                 load_report_to_json(&report),
                 stats_json
             ))
+            .with_revision_etag(rev)
         }
         Err(e) => map_abrial_error(e),
     }
@@ -792,6 +807,7 @@ fn handle_list_facts(
         offset,
         limit
     ))
+    .with_revision_etag(ws.revision)
 }
 
 fn handle_assert_fact(
@@ -850,16 +866,27 @@ fn handle_assert_fact(
     }
 
     let mut staged = before_net.clone();
-    let mut smap = HashMap::new();
-    let (link_id, args) = match resolve_fact_args(&mut staged, fact_ast, &mut smap) {
-        Ok(pair) => pair,
-        Err(e) => return map_abrial_error(e),
-    };
-
-    let tx_res = if is_event {
-        staged.assert_event_tx(link_id, args)
+    let tx_res = if !is_event && (fact_ast.rel_name == "ISA" || fact_ast.rel_name == "CATEG") {
+        // Route schema-modifying `ISA`/`CATEG` statements through `load_statements` so
+        // `ClassDef.parents` and `ClassDef.categ` remain synchronized (matching CLI REPL).
+        load_statements(&mut staged, &stmts, true).map(|_| TxReport {
+            committed: true,
+            root_fact: None,
+            steps: 0,
+            trace: vec![format!("[schema] applied {expr}")],
+            events: Vec::new(),
+        })
     } else {
-        staged.assert_fact_tx(link_id, args)
+        let mut smap = HashMap::new();
+        let (link_id, args) = match resolve_fact_args(&mut staged, fact_ast, &mut smap) {
+            Ok(pair) => pair,
+            Err(e) => return map_abrial_error(e),
+        };
+        if is_event {
+            staged.assert_event_tx(link_id, args)
+        } else {
+            staged.assert_fact_tx(link_id, args)
+        }
     };
 
     match tx_res {
@@ -901,6 +928,7 @@ fn handle_assert_fact(
                     stats_json
                 ),
             )
+            .with_revision_etag(rev)
         }
         Err(e) => map_abrial_error(e),
     }
@@ -927,7 +955,12 @@ fn handle_delete_fact(
     let (before_net, current_rev, rel_label) = match mgr.workspaces.get(id) {
         Some(ws) => {
             let Some(fact) = ws.network.fact(raw_id) else {
-                return HttpResponse::error_json(404, "Not Found", "FACT_NOT_FOUND", "Fact not found");
+                return HttpResponse::error_json(
+                    404,
+                    "Not Found",
+                    "FACT_NOT_FOUND",
+                    "Fact not found",
+                );
             };
             let rel = ws
                 .network
@@ -949,10 +982,11 @@ fn handle_delete_fact(
                 ws.network = staged;
             }
             let summary = format!("Retract fact #{raw_id} ({rel_label})");
-            if let Err(e) = mgr.record_mutation(id, before_net, "retract_fact", summary, 0, 0) {
-                return map_abrial_error(e);
-            }
-            HttpResponse::no_content()
+            let rev = match mgr.record_mutation(id, before_net, "retract_fact", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            HttpResponse::no_content().with_revision_etag(rev)
         }
         Err(e) => map_abrial_error(e),
     }
@@ -1111,12 +1145,9 @@ fn map_abrial_error(err: AbrialError) -> HttpResponse {
             "STEP_LIMIT_EXCEEDED",
             &err.to_string(),
         ),
-        AbrialError::Io(_) => HttpResponse::error_json(
-            500,
-            "Internal Server Error",
-            "IO_ERROR",
-            &err.to_string(),
-        ),
+        AbrialError::Io(_) => {
+            HttpResponse::error_json(500, "Internal Server Error", "IO_ERROR", &err.to_string())
+        }
     }
 }
 
@@ -1152,6 +1183,7 @@ fn serve_static(dir: &Path, req_path: &str) -> HttpResponse {
         status: 200,
         reason: "OK",
         content_type,
+        etag: None,
         body: bytes,
     }
 }

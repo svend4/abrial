@@ -11,15 +11,17 @@ fn nucleo_bootstrap_and_immutability() {
     // 27 core classes from nucleo.htm DDL dump, 0 user classes initially.
     assert_eq!(stats.total_classes, 27);
     assert_eq!(stats.user_classes, 0);
-    // Core REAL relations (33) + v3.0 NICKNAME/COMMENT (2) + 19 PRIM = 54 links.
-    assert_eq!(stats.total_links, 54);
+    // Core REAL relations (33) + v3.0 NICKNAME/COMMENT (2) + 19 core PRIM + 2 v3.0 PRIM (`MOD`, `STRLEN`) = 56 links.
+    assert_eq!(stats.total_links, 56);
     assert_eq!(stats.user_links, 0);
 
-    // Core ISA inheritance (`nucleo.htm:983-999`)
+    // Core ISA inheritance (`nucleo.htm:983-999`, all 14 edges including `ISA(VAR, AMEM)`)
     let nuc = net.nucleo().clone();
+    assert_eq!(net.class_def(nuc.key_legacy).unwrap().categ, Categ::Item);
     assert!(net.is_subclass_of(nuc.int, nuc.aval));
     assert!(net.is_subclass_of(nuc.liter, nuc.amem));
     assert!(net.is_subclass_of(nuc.liter, nuc.rarg));
+    assert!(net.is_subclass_of(nuc.var_legacy, nuc.amem));
     assert!(net.is_subclass_of(nuc.class, nuc.tobj));
 
     // Immutability checks (`abrisman.htm` Thesis 7)
@@ -40,10 +42,12 @@ fn nucleo_bootstrap_and_immutability() {
         Err(AbrialError::ImmutableNucleo(_))
     ));
 
-    // Strict v1.6 mode omits NICKNAME & COMMENT
+    // Strict v1.6 mode omits v3.0 additions (`NICKNAME`, `COMMENT`, `MOD`, `STRLEN`)
     let strict = Network::with_config(NucleoConfig { strict_v16: true }).unwrap();
     assert!(strict.link_id("NICKNAME").is_none());
     assert!(strict.link_id("COMMENT").is_none());
+    assert!(strict.link_id("MOD").is_none());
+    assert!(strict.link_id("STRLEN").is_none());
     assert_eq!(strict.stats().total_links, 52);
 }
 

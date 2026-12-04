@@ -918,4 +918,173 @@ describe('Abrial Frontend UI', () => {
     });
     expect(await screen.findByText(/Restored workspace from rev #1/)).toBeInTheDocument();
   });
+
+  it('sends If-Match revision header on FactList and KnowledgeGraph mutations', async () => {
+    const sentIfMatch: Array<{ url: string; method: string; ifMatch: string | null }> = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (method !== 'GET') {
+        sentIfMatch.push({
+          url,
+          method,
+          ifMatch: headers['If-Match'] ?? headers['if-match'] ?? null,
+        });
+      }
+      if (url.includes('/facts') && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            revision: 8,
+            tx: { committed: true, root_fact: 2, steps: 1, trace: ['[root]'], events: [] },
+            stats: sampleWorkspaceDetail.stats,
+          },
+          201,
+        );
+      }
+      if (url.includes('/facts/1') && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/facts')) {
+        return jsonResponse({
+          facts: [
+            {
+              id: 1,
+              link_id: 20,
+              relation: 'Пол',
+              arity: 2,
+              args: [
+                { aspect: 'Имя', object_id: 100, display: 'Пётр', class_name: 'Личность' },
+                { aspect: 'Пол', object_id: 101, display: 'Муж', class_name: 'Пол' },
+              ],
+              is_nucleo: false,
+              is_event: false,
+            },
+          ],
+          count: 1,
+          total: 1,
+          offset: 0,
+          limit: 50,
+        });
+      }
+      if (url.includes('/list/move') && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          revision: 9,
+          workspace: { ...sampleWorkspaces.knowledge_bases[0], revision: 9 },
+        });
+      }
+      if (url.includes('/graph')) {
+        return jsonResponse({
+          mode: 'data',
+          nodes: [
+            {
+              id: 'obj:50',
+              object_id: 50,
+              kind: 'object',
+              label: 'Mix',
+              class_name: 'Playlist',
+              categ: 'ITEM',
+              is_nucleo: false,
+            },
+          ],
+          edges: [],
+          total_nodes: 1,
+          total_edges: 0,
+          truncated: false,
+          available_relations: ['Contains'],
+          available_classes: ['Playlist'],
+          focus_object_id: null,
+          hops: 1,
+        });
+      }
+      if (url.includes('/nav/50')) {
+        return jsonResponse({
+          object_id: 50,
+          display: 'Mix',
+          class_name: 'Playlist',
+          aspects: [
+            {
+              summary: {
+                link_id: 30,
+                link_name: 'Contains',
+                aspect_idx: 0,
+                aspect_name: 'Pl',
+                aspect_type: 'LIST',
+                count: 2,
+              },
+              facts: [
+                {
+                  id: 10,
+                  link_id: 30,
+                  relation: 'Contains',
+                  arity: 2,
+                  args: [
+                    { aspect: 'Pl', object_id: 50, display: 'Mix', class_name: 'Playlist' },
+                    { aspect: 'Item', object_id: 51, display: 'T1', class_name: 'Track' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                },
+                {
+                  id: 11,
+                  link_id: 30,
+                  relation: 'Contains',
+                  arity: 2,
+                  args: [
+                    { aspect: 'Pl', object_id: 50, display: 'Mix', class_name: 'Playlist' },
+                    { aspect: 'Item', object_id: 52, display: 'T2', class_name: 'Track' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse(sampleWorkspaceDetail);
+    });
+
+    const { unmount } = render(
+      <FactList kbId="family" preset="family" currentRevision={7} onWorkspaceMutated={vi.fn()} />,
+    );
+    const input = await screen.findByPlaceholderText(/Beg\(W1, 10\)/);
+    fireEvent.change(input, { target: { value: 'Пол(Папа, Муж)' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Assert Fact' }));
+    await waitFor(() => {
+      expect(sentIfMatch.some((r) => r.url.includes('/facts') && r.method === 'POST')).toBe(true);
+    });
+    expect(sentIfMatch[0].ifMatch).toBe('"7"');
+
+    const retractBtn = await screen.findByRole('button', { name: 'Retract' });
+    fireEvent.click(retractBtn);
+    await waitFor(() => {
+      expect(sentIfMatch.some((r) => r.url.includes('/facts/1') && r.method === 'DELETE')).toBe(
+        true,
+      );
+    });
+    expect(sentIfMatch.find((r) => r.method === 'DELETE')?.ifMatch).toBe('"7"');
+    unmount();
+
+    const { container } = render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <KnowledgeGraph kbId="playlist" currentRevision={7} onWorkspaceMutated={vi.fn()} />
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(container.querySelector('circle')).not.toBeNull();
+    });
+    const entityGroup = container.querySelector('circle')?.parentElement;
+    if (entityGroup) {
+      fireEvent.click(entityGroup);
+    }
+    const moveUpBtn = await screen.findByLabelText('Move fact #11 up');
+    fireEvent.click(moveUpBtn);
+    await waitFor(() => {
+      expect(sentIfMatch.some((r) => r.url.includes('/list/move'))).toBe(true);
+    });
+    expect(sentIfMatch.find((r) => r.url.includes('/list/move'))?.ifMatch).toBe('"7"');
+  });
 });

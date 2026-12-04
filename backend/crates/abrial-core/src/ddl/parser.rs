@@ -95,7 +95,7 @@ impl Parser {
         if let TokenKind::StructId(id) = self.peek().kind {
             self.advance();
             self.expect(TokenKind::Colon, "':' after anonymous object '#id'")?;
-            let class_name = self.parse_name(false)?;
+            let class_name = self.parse_name(true)?;
             return Ok(Statement::StructDecl(StructDeclAst {
                 id,
                 class_name,
@@ -103,12 +103,12 @@ impl Parser {
             }));
         }
 
-        let path = self.parse_path(false)?;
+        let path = self.parse_path(true)?;
 
         match &self.peek().kind {
             TokenKind::Colon => {
                 self.advance();
-                let rhs = self.parse_name(false)?;
+                let rhs = self.parse_name(true)?;
                 match rhs.as_str() {
                     "CLASS" => {
                         let name = single_segment(&path, start_span, "CLASS")?;
@@ -370,10 +370,8 @@ impl Parser {
         }
 
         // Bare (no `&` and no `*`) and non-Target aspects are owning ("holding") aspects (`ddl.htm:267-271`).
+        // Preserve explicit `is_ref` on `Target` so `[T]`, `[&T]`, and `[*T]` round-trip losslessly.
         let hold = !is_ref && !is_source && aspect_type != AspectType::Target;
-        if aspect_type == AspectType::Target {
-            is_ref = true;
-        }
         Ok((aspect_type, hold, is_ref, is_source, domain_name))
     }
 
@@ -439,7 +437,10 @@ impl Parser {
                 return Err(AbrialError::Parse {
                     line: tok.span.line,
                     col: tok.span.col,
-                    message: format!("expected ')' or '.' to end RULE '{name}', found {:?}", tok.kind),
+                    message: format!(
+                        "expected ')' or '.' to end RULE '{name}', found {:?}",
+                        tok.kind
+                    ),
                 });
             }
         }
@@ -656,7 +657,10 @@ fn single_segment(path: &[String], span: Span, what: &str) -> AbrialResult<Strin
         Err(AbrialError::Parse {
             line: span.line,
             col: span.col,
-            message: format!("{what} name cannot be a compound path '{}'", path.join("\\")),
+            message: format!(
+                "{what} name cannot be a compound path '{}'",
+                path.join("\\")
+            ),
         })
     }
 }

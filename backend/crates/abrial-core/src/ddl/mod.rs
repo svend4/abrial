@@ -170,19 +170,15 @@ fn apply_categ_fact(net: &mut Network, f: &FactAst) -> AbrialResult<()> {
             actual: f.args.len(),
         });
     }
-    let class_name = f.args[0].simple_ident().ok_or_else(|| {
-        AbrialError::Parse {
-            line: f.span.line,
-            col: f.span.col,
-            message: "first argument of CATEG must be a class name".to_string(),
-        }
+    let class_name = f.args[0].simple_ident().ok_or_else(|| AbrialError::Parse {
+        line: f.span.line,
+        col: f.span.col,
+        message: "first argument of CATEG must be a class name".to_string(),
     })?;
-    let categ_name = f.args[1].simple_ident().ok_or_else(|| {
-        AbrialError::Parse {
-            line: f.span.line,
-            col: f.span.col,
-            message: "second argument of CATEG must be ITEM/DATA/SUPER/VALUE".to_string(),
-        }
+    let categ_name = f.args[1].simple_ident().ok_or_else(|| AbrialError::Parse {
+        line: f.span.line,
+        col: f.span.col,
+        message: "second argument of CATEG must be ITEM/DATA/SUPER/VALUE".to_string(),
     })?;
     let categ = Categ::from_str_name(categ_name).ok_or_else(|| {
         AbrialError::Schema(format!(
@@ -253,7 +249,22 @@ pub fn resolve_ground_term(
     struct_id_map: &mut HashMap<u64, ObjectId>,
 ) -> AbrialResult<ObjectId> {
     match term {
-        TermAst::Int(i) => Ok(net.create_value_object(Value::Int(*i))),
+        TermAst::Int(i) => {
+            let nuc = net.nucleo().clone();
+            if expected_domain == nuc.num {
+                Ok(net.create_value_object(Value::num(*i as f64)))
+            } else if net.is_subclass_of(nuc.int, expected_domain) {
+                Ok(net.create_value_object(Value::Int(*i)))
+            } else if net
+                .class_def(expected_domain)
+                .is_some_and(|c| c.categ == Categ::Item)
+            {
+                // Numeric entity names (e.g., Roget head `105` or date `20260101`) resolve as `ITEM`s.
+                net.get_or_create_item(expected_domain, &i.to_string())
+            } else {
+                Ok(net.create_value_object(Value::Int(*i)))
+            }
+        }
         TermAst::Num(n) => Ok(net.create_value_object(Value::num(*n))),
         TermAst::Str(s) => Ok(net.create_value_object(Value::Str(s.clone()))),
         TermAst::StructId(raw) => {

@@ -181,7 +181,13 @@ fn list_move_revision_diff_restore_and_ego_graph_api_end_to_end() {
             Some(3)
         );
 
-        let (st, _) = json_req(srv.addr, "POST", "/api/v1/kb/playlist/undo", Some("{}"), &[]);
+        let (st, _) = json_req(
+            srv.addr,
+            "POST",
+            "/api/v1/kb/playlist/undo",
+            Some("{}"),
+            &[],
+        );
         assert_eq!(st, 200);
 
         // Verify Ego-Graph endpoint + VR provenance fact_id on family
@@ -193,7 +199,10 @@ fn list_move_revision_diff_restore_and_ego_graph_api_end_to_end() {
             &[],
         );
         assert_eq!(st, 200);
-        assert_eq!(ego.get("focus_object_id").and_then(|v| v.as_u64()), Some(mix_oid));
+        assert_eq!(
+            ego.get("focus_object_id").and_then(|v| v.as_u64()),
+            Some(mix_oid)
+        );
         assert_eq!(ego.get("hops").and_then(|v| v.as_u64()), Some(1));
 
         let (st, qf) = json_req(
@@ -211,7 +220,10 @@ fn list_move_revision_diff_restore_and_ego_graph_api_end_to_end() {
             .unwrap()
             .as_array()
             .unwrap()[0];
-        assert!(first_child.get("fact_id").and_then(|v| v.as_u64()).is_some());
+        assert!(first_child
+            .get("fact_id")
+            .and_then(|v| v.as_u64())
+            .is_some());
         assert!(!first_child
             .get("object_ids")
             .unwrap()

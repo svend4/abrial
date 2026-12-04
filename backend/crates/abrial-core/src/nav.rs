@@ -33,7 +33,11 @@ impl Network {
 
     /// Returns all aspects applicable to `obj_id` (including inherited aspects via `ISA` up to `TOBJ`,
     /// paralleling `FORALLASP` in `abrisref.htm:2875-2877`).
-    pub fn nav_all_aspects(&self, obj_id: ObjectId, include_nucleo: bool) -> AbrialResult<Vec<AspectSummary>> {
+    pub fn nav_all_aspects(
+        &self,
+        obj_id: ObjectId,
+        include_nucleo: bool,
+    ) -> AbrialResult<Vec<AspectSummary>> {
         let obj = self
             .object(obj_id)
             .ok_or_else(|| AbrialError::Query(format!("unknown object {obj_id}")))?;

@@ -44,7 +44,8 @@ Contains(Mix1, T3)
     let initial_fids = net.facts_for_slot_arg(contains_lid, 0, mix1);
     assert_eq!(initial_fids.len(), 3);
     let fid_t3 = initial_fids[2];
-    net.move_list_fact(contains_lid, 0, mix1, fid_t3, 0).unwrap();
+    net.move_list_fact(contains_lid, 0, mix1, fid_t3, 0)
+        .unwrap();
 
     let exported = export_ddl(&net);
     assert!(
@@ -112,7 +113,9 @@ Balance(Bob, 50)
 
     // 1. Committed event carries structured root_event, try_rule (with bindings), and commit events.
     let amt30 = net.create_value_object(Value::Int(30));
-    let report = net.assert_event_tx(transfer_lid, vec![alice, bob, amt30]).unwrap();
+    let report = net
+        .assert_event_tx(transfer_lid, vec![alice, bob, amt30])
+        .unwrap();
     assert!(report.committed);
     assert!(report.events.iter().any(|e| e.kind == "root_event"));
     assert!(report.events.iter().any(|e| {

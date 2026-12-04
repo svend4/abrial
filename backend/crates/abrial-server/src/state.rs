@@ -356,9 +356,10 @@ impl WorkspaceManager {
         let summary_str = summary.into();
         let now = now_unix_secs();
         let (new_rev, entry) = {
-            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
-                AbrialError::Schema(format!("workspace '{id}' not found"))
-            })?;
+            let ws = self
+                .workspaces
+                .get_mut(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             ws.undo_stack.push(HistorySnapshot {
                 label: summary_str.clone(),
                 network: before_network,
@@ -393,9 +394,10 @@ impl WorkspaceManager {
     pub fn undo(&mut self, id: &str) -> AbrialResult<&Workspace> {
         let now = now_unix_secs();
         let entry = {
-            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
-                AbrialError::Schema(format!("workspace '{id}' not found"))
-            })?;
+            let ws = self
+                .workspaces
+                .get_mut(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             let Some(prev) = ws.undo_stack.pop() else {
                 return Err(AbrialError::Schema("nothing to undo".to_string()));
             };
@@ -433,9 +435,10 @@ impl WorkspaceManager {
     pub fn redo(&mut self, id: &str) -> AbrialResult<&Workspace> {
         let now = now_unix_secs();
         let entry = {
-            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
-                AbrialError::Schema(format!("workspace '{id}' not found"))
-            })?;
+            let ws = self
+                .workspaces
+                .get_mut(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             let Some(next) = ws.redo_stack.pop() else {
                 return Err(AbrialError::Schema("nothing to redo".to_string()));
             };
@@ -472,9 +475,10 @@ impl WorkspaceManager {
     /// Restores workspace `id` to a previously saved revision snapshot (undoable via `undo`).
     pub fn restore_revision(&mut self, id: &str, target_rev: u64) -> AbrialResult<&Workspace> {
         let (ddl, config) = {
-            let ws = self.workspaces.get(id).ok_or_else(|| {
-                AbrialError::Schema(format!("workspace '{id}' not found"))
-            })?;
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             let ddl = ws.snapshot_for_revision(target_rev).ok_or_else(|| {
                 AbrialError::Schema(format!(
                     "revision #{target_rev} is not available for workspace '{id}'"
@@ -504,9 +508,10 @@ impl WorkspaceManager {
     /// Resets workspace `id` back to its clean preset state (undoable via `undo`).
     pub fn reset(&mut self, id: &str) -> AbrialResult<&Workspace> {
         let (preset, config) = {
-            let ws = self.workspaces.get(id).ok_or_else(|| {
-                AbrialError::Schema(format!("workspace '{id}' not found"))
-            })?;
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
             (ws.preset.clone(), ws.network.config())
         };
         let fresh_net = self.build_preset_network(&preset, config)?;

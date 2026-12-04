@@ -59,6 +59,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub reason: &'static str,
     pub content_type: &'static str,
+    pub etag: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -68,6 +69,7 @@ impl HttpResponse {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
+            etag: None,
             body: body.into_bytes(),
         }
     }
@@ -85,6 +87,7 @@ impl HttpResponse {
             status: 204,
             reason: "No Content",
             content_type: "text/plain; charset=utf-8",
+            etag: None,
             body: Vec::new(),
         }
     }
@@ -94,8 +97,15 @@ impl HttpResponse {
             status,
             reason,
             content_type: "text/plain; charset=utf-8",
+            etag: None,
             body: body.into_bytes(),
         }
+    }
+
+    /// Attaches a quoted revision `ETag: "<rev>"` header matching `If-Match` optimistic locking.
+    pub fn with_revision_etag(mut self, revision: u64) -> Self {
+        self.etag = Some(format!("\"{revision}\""));
+        self
     }
 
     pub fn error_json(status: u16, reason: &'static str, code: &str, message: &str) -> Self {
@@ -108,10 +118,15 @@ impl HttpResponse {
     }
 
     pub fn write_to(&self, stream: &mut TcpStream, cors_origin: &str) -> std::io::Result<()> {
+        let etag_line = match &self.etag {
+            Some(tag) => format!("ETag: {tag}\r\n"),
+            None => String::new(),
+        };
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
+             {}\
              Access-Control-Allow-Origin: {}\r\n\
              Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type, Authorization, If-Match\r\n\
@@ -123,6 +138,7 @@ impl HttpResponse {
             self.reason,
             self.content_type,
             self.body.len(),
+            etag_line,
             cors_origin,
         );
         stream.write_all(header.as_bytes())?;
@@ -134,19 +150,32 @@ impl HttpResponse {
 }
 
 /// Reads a single HTTP/1.1 request from a TCP stream.
-pub fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
+pub fn read_http_request(
+    stream: &TcpStream,
+) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| (400, "Bad Request", format!("failed to read request line: {e}")))?;
+    let n = reader.read_line(&mut request_line).map_err(|e| {
+        (
+            400,
+            "Bad Request",
+            format!("failed to read request line: {e}"),
+        )
+    })?;
     if n == 0 {
         return Ok(None);
     }
 
-    let parts: Vec<&str> = request_line.trim_end_matches(&['\r', '\n'][..]).split_whitespace().collect();
+    let parts: Vec<&str> = request_line
+        .trim_end_matches(&['\r', '\n'][..])
+        .split_whitespace()
+        .collect();
     if parts.len() < 2 {
-        return Err((400, "Bad Request", "malformed HTTP request line".to_string()));
+        return Err((
+            400,
+            "Bad Request",
+            "malformed HTTP request line".to_string(),
+        ));
     }
     let method = parts[0].to_ascii_uppercase();
     let raw_target = parts[1];
@@ -188,7 +217,11 @@ pub fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>, (u16
             let val = v.trim().to_string();
             if key == "content-length" {
                 content_length = val.parse::<usize>().map_err(|_| {
-                    (400, "Bad Request", "invalid Content-Length header".to_string())
+                    (
+                        400,
+                        "Bad Request",
+                        "invalid Content-Length header".to_string(),
+                    )
                 })?;
                 if content_length > MAX_BODY_BYTES {
                     return Err((

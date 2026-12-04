@@ -1,7 +1,8 @@
-use crate::ddl::ast::{AssociationClause, RuleAst};
+use crate::ddl::ast::{AssociationClause, Quantifier, RuleAst};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 use crate::nucleo::{bootstrap_nucleo, NucleoIds};
+use crate::primitives::PrimitiveOp;
 use crate::schema::{
     AspectDef, AspectForm, AssociationDef, ClassColumnSpec, ClassDef, FactRecord, LinkDef,
     ObjectRecord, RuleDef,
@@ -151,10 +152,7 @@ impl Network {
     pub fn v3_metadata(&self) -> Vec<(String, String, String)> {
         let nuc = self.nucleo();
         let mut out = Vec::new();
-        for (rel_name, rel_opt) in [
-            ("NICKNAME", nuc.rel_nickname),
-            ("COMMENT", nuc.rel_comment),
-        ] {
+        for (rel_name, rel_opt) in [("NICKNAME", nuc.rel_nickname), ("COMMENT", nuc.rel_comment)] {
             let Some(lid) = rel_opt else { continue };
             for fid in self.facts_of_link(lid) {
                 let Some(f) = self.fact(fid) else { continue };
@@ -271,7 +269,8 @@ impl Network {
             is_nucleo: true,
         };
         self.objects.insert(id, rec);
-        self.global_dict.insert((link_meta_id, name.to_string()), id);
+        self.global_dict
+            .insert((link_meta_id, name.to_string()), id);
 
         let mut aspects = Vec::with_capacity(aspects_in.len());
         for (idx, a) in aspects_in.into_iter().enumerate() {
@@ -296,7 +295,8 @@ impl Network {
                 is_nucleo: true,
             };
             self.objects.insert(slot_id, slot_rec);
-            self.local_dict.insert((id, slot_meta_id, a.name.clone()), slot_id);
+            self.local_dict
+                .insert((id, slot_meta_id, a.name.clone()), slot_id);
             self.global_dict.insert((slot_meta_id, slot_name), slot_id);
             aspects.push(AspectDef {
                 id: slot_id,
@@ -690,7 +690,8 @@ impl Network {
             self.objects.insert(slot_id, slot_rec);
             self.local_dict
                 .insert((id, slot_meta, a.name.clone()), slot_id);
-            self.global_dict.insert((slot_meta, full_slot_name), slot_id);
+            self.global_dict
+                .insert((slot_meta, full_slot_name), slot_id);
             aspects.push(AspectDef {
                 id: slot_id,
                 name: a.name,
@@ -896,6 +897,10 @@ impl Network {
         let mut real_pred_ids = Vec::new();
         let mut event_pred_ids = Vec::new();
         for atom in &ast.lhs {
+            // Built-in primitives (including v3.0 `MOD`/`STRLEN` and 2-ary `NAME`) are never Event triggers.
+            if PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()).is_some() {
+                continue;
+            }
             let pid = if let Some(lid) = self.link_id(&atom.rel_name) {
                 lid
             } else {
@@ -914,6 +919,10 @@ impl Network {
                     .collect();
                 self.define_link(&atom.rel_name, LinkType::Event, aspects, Vec::new())?
             };
+            // Negated LHS atoms (`~Rel(...)`, `~Event(...)`) are guards, never positive firing triggers.
+            if atom.quantifier == Quantifier::Neg {
+                continue;
+            }
             match self.links[&pid].ltype {
                 LinkType::Event => {
                     if !event_pred_ids.contains(&pid) {
@@ -936,6 +945,9 @@ impl Network {
         // Also ensure any transient Event relations referenced in RHS actions exist.
         for alt in &ast.alternatives {
             for act in alt {
+                if PrimitiveOp::resolve_for_call(&act.rel_name, act.args.len()).is_some() {
+                    continue;
+                }
                 if self.link_id(&act.rel_name).is_none() {
                     let tobj = self.nucleo().tobj;
                     let aspects = (0..act.args.len())
@@ -1075,6 +1087,7 @@ impl Network {
         // Walk GENLK parent classes backwards to determine the class of each prefix segment.
         let mut class_chain = vec![class_id];
         let mut curr_cls = class_id;
+        let str_cls = self.nucleo().str_cls;
         for _ in 0..(path.len() - 1) {
             let parent_cls = self
                 .classes
@@ -1082,12 +1095,12 @@ impl Network {
                 .and_then(|c| c.genlk_id)
                 .and_then(|lid| self.links.get(&lid))
                 .and_then(|ldef| {
+                    // Prefer distinct non-STR parent domain; fall back to first non-STR aspect
+                    // for self-referential `GENLK` hierarchies (e.g. `Folder\Folder`).
                     ldef.aspects
                         .iter()
-                        .find(|a| {
-                            a.form.domain_class != curr_cls
-                                && a.form.domain_class != self.nucleo().str_cls
-                        })
+                        .find(|a| a.form.domain_class != curr_cls && a.form.domain_class != str_cls)
+                        .or_else(|| ldef.aspects.iter().find(|a| a.form.domain_class != str_cls))
                         .map(|a| a.form.domain_class)
                 })
                 .unwrap_or(self.nucleo().tobj);
@@ -1098,10 +1111,74 @@ impl Network {
 
         let mut scope_obj = self.get_or_create_item(class_chain[0], &path[0])?;
         for idx in 1..path.len() {
+            let parent_obj = scope_obj;
             let seg_cls = class_chain[idx];
-            scope_obj = self.get_or_create_local_item(scope_obj, seg_cls, &path[idx])?;
+            let local_obj = self.get_or_create_local_item(parent_obj, seg_cls, &path[idx])?;
+            self.ensure_genlk_naming_fact(seg_cls, parent_obj, &path[idx], local_obj)?;
+            scope_obj = local_obj;
         }
         Ok(scope_obj)
+    }
+
+    /// Materializes the 3-ary `GENLK` naming fact `(Parent, "LocalName", LocalObj)` when a local
+    /// object is created/resolved via a compound path (`nucleo.htm:646-660`, `class1.AB:11-16`).
+    fn ensure_genlk_naming_fact(
+        &mut self,
+        seg_cls: ObjectId,
+        parent_obj: ObjectId,
+        local_name: &str,
+        local_obj: ObjectId,
+    ) -> AbrialResult<()> {
+        let Some(genlk_lid) = self.classes.get(&seg_cls).and_then(|c| c.genlk_id) else {
+            return Ok(());
+        };
+        let Some(ldef) = self.links.get(&genlk_lid).cloned() else {
+            return Ok(());
+        };
+        if ldef.ltype != LinkType::Real || ldef.arity() != 3 {
+            return Ok(());
+        }
+        let str_cls = self.nucleo().str_cls;
+        let Some(str_idx) = ldef
+            .aspects
+            .iter()
+            .position(|a| a.form.domain_class == str_cls)
+        else {
+            return Ok(());
+        };
+        let child_idx = ldef
+            .aspects
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, a)| i != str_idx && self.is_subclass_of(seg_cls, a.form.domain_class))
+            .map(|(i, _)| i);
+        let Some(child_idx) = child_idx else {
+            return Ok(());
+        };
+        let Some(parent_idx) = (0..3).find(|&i| i != str_idx && i != child_idx) else {
+            return Ok(());
+        };
+        let Some(parent_cls) = self.objects.get(&parent_obj).map(|o| o.class_id) else {
+            return Ok(());
+        };
+        if !self.is_subclass_of(parent_cls, ldef.aspects[parent_idx].form.domain_class) {
+            return Ok(());
+        }
+        // Skip if this local object already has its `GENLK` naming fact materialized.
+        if !self
+            .facts_for_slot_arg(genlk_lid, child_idx, local_obj)
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let name_val_oid = self.create_value_object(Value::Str(local_name.to_string()));
+        let mut args = vec![parent_obj; 3];
+        args[parent_idx] = parent_obj;
+        args[str_idx] = name_val_oid;
+        args[child_idx] = local_obj;
+        let _ = self.insert_fact_raw(genlk_lid, args, false, false)?;
+        Ok(())
     }
 
     /// Creates an unnamed structural `DATA` object (`#id`).
@@ -1151,7 +1228,7 @@ impl Network {
 
     /// Mutates a `Value` object in place, updating `aspect_val_index` and recording undo history.
     pub fn set_object_value(&mut self, id: ObjectId, new_val: Value) -> AbrialResult<Vec<FactId>> {
-        let old_val = {
+        let (old_val, old_class_id) = {
             let obj = self
                 .objects
                 .get(&id)
@@ -1161,7 +1238,7 @@ impl Network {
                     "cannot mutate Nucleo object {id}"
                 )));
             }
-            obj.value.clone()
+            (obj.value.clone(), obj.class_id)
         };
 
         if old_val.as_ref() == Some(&new_val) {
@@ -1174,7 +1251,9 @@ impl Network {
         if let Some(ref ov) = old_val {
             for &(fid, asp_idx) in &affected {
                 if let Some(f) = self.facts.get(&fid) {
-                    if let Some(vec) = self.aspect_val_index.get_mut(&(f.link_id, asp_idx, ov.clone()))
+                    if let Some(vec) =
+                        self.aspect_val_index
+                            .get_mut(&(f.link_id, asp_idx, ov.clone()))
                     {
                         vec.retain(|&x| x != fid);
                     }
@@ -1196,6 +1275,7 @@ impl Network {
             self.undo_log.push(UndoEntry::RestoreObjectValue {
                 id,
                 old_value: old_val,
+                old_class_id,
             });
         }
 
@@ -1215,8 +1295,21 @@ impl Network {
         Ok(affected_facts)
     }
 
-    /// Deletes a user object and all facts referencing it (rejecting immutable Nucleo objects).
+    /// Deletes a user object and all facts referencing it, transitively cascading `HOLD`-owned
+    /// child objects (`ddl.htm:267-271`) while rejecting immutable Nucleo objects.
     pub fn delete_object(&mut self, id: ObjectId) -> AbrialResult<()> {
+        let mut visited = HashSet::new();
+        self.delete_object_visited(id, &mut visited)
+    }
+
+    fn delete_object_visited(
+        &mut self,
+        id: ObjectId,
+        visited: &mut HashSet<ObjectId>,
+    ) -> AbrialResult<()> {
+        if !visited.insert(id) {
+            return Ok(());
+        }
         let Some(rec) = self.objects.get(&id).cloned() else {
             return Ok(());
         };
@@ -1226,7 +1319,7 @@ impl Network {
                 self.display_object(id)
             )));
         }
-        // Retract all incident facts first.
+        // Retract all incident facts, cascading deletion to `HOLD`-owned dependent objects.
         let incident: Vec<FactId> = self
             .obj_facts
             .get(&id)
@@ -1234,12 +1327,14 @@ impl Network {
             .unwrap_or_default();
         for fid in incident {
             if self.facts.contains_key(&fid) {
-                self.retract_fact_internal(fid, false)?;
+                self.retract_fact_internal_visited(fid, true, visited)?;
             }
         }
-        self.remove_object_raw(id);
-        if self.tx_active {
-            self.undo_log.push(UndoEntry::RestoreObject { record: rec });
+        if self.objects.contains_key(&id) {
+            self.remove_object_raw(id);
+            if self.tx_active {
+                self.undo_log.push(UndoEntry::RestoreObject { record: rec });
+            }
         }
         Ok(())
     }
@@ -1329,6 +1424,13 @@ impl Network {
             .get(&link_id)
             .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
             .clone();
+
+        if !is_nucleo && matches!(ldef.ltype, LinkType::Virt | LinkType::Prim) {
+            return Err(AbrialError::Schema(format!(
+                "cannot assert ground fact into {:?} relation '{}'",
+                ldef.ltype, ldef.name
+            )));
+        }
 
         if args.len() != ldef.arity() {
             return Err(AbrialError::ArityMismatch {
@@ -1485,12 +1587,7 @@ impl Network {
     fn fact_sort_key(&self, fid: FactId) -> Vec<String> {
         self.facts
             .get(&fid)
-            .map(|f| {
-                f.args
-                    .iter()
-                    .map(|&oid| self.display_object(oid))
-                    .collect()
-            })
+            .map(|f| f.args.iter().map(|&oid| self.display_object(oid)).collect())
             .unwrap_or_default()
     }
 
@@ -1551,7 +1648,10 @@ impl Network {
 
     /// Returns all materialized facts of a relation `link_id`.
     pub fn facts_of_link(&self, link_id: ObjectId) -> Vec<FactId> {
-        self.facts_by_link.get(&link_id).cloned().unwrap_or_default()
+        self.facts_by_link
+            .get(&link_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Retracts a fact, enforcing `Nucleo` immutability and cascading `HOLD` aspect ownership (`ddl.htm:267-271`).
@@ -1572,7 +1672,10 @@ impl Network {
             .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
             .clone();
         let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
-            AbrialError::Schema(format!("invalid aspect index {aspect_idx} on {}", ldef.name))
+            AbrialError::Schema(format!(
+                "invalid aspect index {aspect_idx} on {}",
+                ldef.name
+            ))
         })?;
         if asp.form.hold {
             return Err(AbrialError::HoldingAspectProtected {
@@ -1592,6 +1695,16 @@ impl Network {
         &mut self,
         fid: FactId,
         cascade_hold: bool,
+    ) -> AbrialResult<()> {
+        let mut visited = HashSet::new();
+        self.retract_fact_internal_visited(fid, cascade_hold, &mut visited)
+    }
+
+    fn retract_fact_internal_visited(
+        &mut self,
+        fid: FactId,
+        cascade_hold: bool,
+        visited: &mut HashSet<ObjectId>,
     ) -> AbrialResult<()> {
         let Some(rec) = self.facts.get(&fid).cloned() else {
             return Ok(());
@@ -1635,7 +1748,9 @@ impl Network {
                 of.retain(|&(f, a)| !(f == fid && a == idx));
             }
 
-            if cascade_hold && asp.form.hold && !self.objects.get(&arg_id).is_some_and(|o| o.is_nucleo)
+            if cascade_hold
+                && asp.form.hold
+                && !self.objects.get(&arg_id).is_some_and(|o| o.is_nucleo)
             {
                 owned_to_cascade.push(arg_id);
             }
@@ -1650,8 +1765,11 @@ impl Network {
 
         // Cascade deletion of owned objects that have no other remaining holding link.
         for owned_id in owned_to_cascade {
-            if self.objects.contains_key(&owned_id) && !self.has_holding_link(owned_id) {
-                self.delete_object(owned_id)?;
+            if !visited.contains(&owned_id)
+                && self.objects.contains_key(&owned_id)
+                && !self.has_holding_link(owned_id)
+            {
+                self.delete_object_visited(owned_id, visited)?;
             }
         }
         Ok(())
@@ -1687,7 +1805,10 @@ impl Network {
             .get(&link_id)
             .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?;
         let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
-            AbrialError::Schema(format!("invalid aspect index {aspect_idx} on {}", ldef.name))
+            AbrialError::Schema(format!(
+                "invalid aspect index {aspect_idx} on {}",
+                ldef.name
+            ))
         })?;
         if asp.form.aspect_type != AspectType::List {
             return Err(AbrialError::Schema(format!(
@@ -1747,32 +1868,29 @@ impl Network {
                 UndoEntry::RestoreObject { record } => {
                     self.restore_object_raw(record);
                 }
-                UndoEntry::RestoreObjectValue { id, old_value } => {
+                UndoEntry::RestoreObjectValue {
+                    id,
+                    old_value,
+                    old_class_id,
+                } => {
                     let current_val = self.objects.get(&id).and_then(|o| o.value.clone());
                     let affected: Vec<(FactId, usize)> =
                         self.obj_facts.get(&id).cloned().unwrap_or_default();
                     if let Some(ref cv) = current_val {
                         for &(fid, asp_idx) in &affected {
                             if let Some(f) = self.facts.get(&fid) {
-                                if let Some(v) = self
-                                    .aspect_val_index
-                                    .get_mut(&(f.link_id, asp_idx, cv.clone()))
+                                if let Some(v) =
+                                    self.aspect_val_index
+                                        .get_mut(&(f.link_id, asp_idx, cv.clone()))
                                 {
                                     v.retain(|&x| x != fid);
                                 }
                             }
                         }
                     }
-                    let restored_cls = old_value.as_ref().map(|ov| match ov {
-                        Value::Int(_) => self.nucleo().int,
-                        Value::Num(_) => self.nucleo().num,
-                        Value::Str(_) => self.nucleo().str_cls,
-                    });
                     if let Some(obj) = self.objects.get_mut(&id) {
                         obj.value = old_value.clone();
-                        if let Some(cid) = restored_cls {
-                            obj.class_id = cid;
-                        }
+                        obj.class_id = old_class_id;
                     }
                     if let Some(ref ov) = old_value {
                         for &(fid, asp_idx) in &affected {

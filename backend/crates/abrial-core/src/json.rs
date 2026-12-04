@@ -289,7 +289,10 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             if self.next() != Some(b':') {
-                return Err(format!("expected ':' after key '{key}' at byte {}", self.pos));
+                return Err(format!(
+                    "expected ':' after key '{key}' at byte {}",
+                    self.pos
+                ));
             }
             let val = self.parse_value(depth)?;
             map.insert(key, val);

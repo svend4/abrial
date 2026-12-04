@@ -152,10 +152,7 @@ impl DiskStore {
                 .get("strict_v16")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let revision = item
-                .get("revision")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0) as u64;
+            let revision = item.get("revision").and_then(|v| v.as_f64()).unwrap_or(1.0) as u64;
             let updated_at = item
                 .get("updated_at")
                 .and_then(|v| v.as_f64())
@@ -248,7 +245,10 @@ impl DiskStore {
             let Ok(entry) = entry else { continue };
             let fname = entry.file_name();
             let Some(name) = fname.to_str() else { continue };
-            if let Some(num_str) = name.strip_prefix("rev-").and_then(|s| s.strip_suffix(".ab")) {
+            if let Some(num_str) = name
+                .strip_prefix("rev-")
+                .and_then(|s| s.strip_suffix(".ab"))
+            {
                 if let Ok(r) = num_str.parse::<u64>() {
                     revs.push(r);
                 }

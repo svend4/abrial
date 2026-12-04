@@ -21,7 +21,10 @@ fn json_parser_handles_unicode_escapes_arrays_and_nested_objects() {
     assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(parsed.get("empty"), Some(&JsonValue::Null));
     assert_eq!(
-        parsed.get("tags").and_then(|v| v.as_array()).map(|a| a.len()),
+        parsed
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
         Some(3)
     );
     assert_eq!(
@@ -74,7 +77,10 @@ Grade(Alice, Rust101, 98)
         .filter(|e| e.relation == "Grade")
         .collect();
     assert_eq!(grade_spokes.len(), 3);
-    let aspect_names: Vec<&str> = grade_spokes.iter().map(|e| e.aspect_name.as_str()).collect();
+    let aspect_names: Vec<&str> = grade_spokes
+        .iter()
+        .map(|e| e.aspect_name.as_str())
+        .collect();
     assert!(aspect_names.contains(&"Student"));
     assert!(aspect_names.contains(&"Course"));
     assert!(aspect_names.contains(&"Score"));

@@ -125,7 +125,9 @@ COMMENT(CLASS:CLASS, "Stage 4 v3.0 metadata check")
     assert_eq!(real_leaf.object_ids.len(), 2);
 
     // 2. Wildcard `_` in top-level query is excluded from columns
-    let wq = net.query_str("Parent(X, _)", QueryOptions::default()).unwrap();
+    let wq = net
+        .query_str("Parent(X, _)", QueryOptions::default())
+        .unwrap();
     assert_eq!(wq.columns, vec!["X"]);
     assert_eq!(wq.rows.len(), 1);
     assert_eq!(wq.rows[0].bindings["X"], "Alice");
@@ -147,9 +149,9 @@ COMMENT(CLASS:CLASS, "Stage 4 v3.0 metadata check")
     assert!(meta
         .iter()
         .any(|(rel, tgt, txt)| rel == "NICKNAME" && tgt == "CLASS" && txt == "DemoKB"));
-    assert!(meta
-        .iter()
-        .any(|(rel, tgt, txt)| rel == "COMMENT" && tgt == "CLASS" && txt == "Stage 4 v3.0 metadata check"));
+    assert!(meta.iter().any(|(rel, tgt, txt)| rel == "COMMENT"
+        && tgt == "CLASS"
+        && txt == "Stage 4 v3.0 metadata check"));
 
     let exported = export_ddl(&net);
     let mut reloaded = Network::new();

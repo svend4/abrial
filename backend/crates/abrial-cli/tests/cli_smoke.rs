@@ -47,7 +47,12 @@ fn cli_check_and_inspect_class1_and_testdb() {
 
     // 4. `abrial query class1.AB "ISA(Sub, List)" --json`
     let q_out = Command::new(abrial_bin())
-        .args(["query", class1.to_str().unwrap(), "ISA(Sub, List)", "--json"])
+        .args([
+            "query",
+            class1.to_str().unwrap(),
+            "ISA(Sub, List)",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(q_out.status.success());

@@ -41,11 +41,7 @@ fn bidirectional_brother_association_from_vr_htm() {
             },
         )
         .unwrap();
-    let mut brothers: Vec<String> = res
-        .rows
-        .iter()
-        .map(|r| r.bindings["B"].clone())
-        .collect();
+    let mut brothers: Vec<String> = res.rows.iter().map(|r| r.bindings["B"].clone()).collect();
     brothers.sort();
     assert_eq!(brothers, vec!["Иван", "Пётр"]);
     // Provenance derivation tree recorded
@@ -56,11 +52,7 @@ fn bidirectional_brother_association_from_vr_htm() {
     let rev = net
         .query_str("Брат(X, Пётр)", QueryOptions::default())
         .unwrap();
-    let mut siblings: Vec<String> = rev
-        .rows
-        .iter()
-        .map(|r| r.bindings["X"].clone())
-        .collect();
+    let mut siblings: Vec<String> = rev.rows.iter().map(|r| r.bindings["X"].clone()).collect();
     siblings.sort();
     assert_eq!(siblings, vec!["Анна", "Иван"]);
 

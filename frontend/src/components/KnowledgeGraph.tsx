@@ -14,6 +14,7 @@ import { extractHighlightFromResult, GraphHighlight } from '../utils/provenance'
 
 interface KnowledgeGraphProps {
   kbId: string;
+  currentRevision?: number;
   refreshKey?: number;
   onWorkspaceMutated?: () => void;
 }
@@ -69,6 +70,7 @@ const SVG_HEIGHT = 540;
 
 const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   kbId,
+  currentRevision,
   refreshKey = 0,
   onWorkspaceMutated,
 }) => {
@@ -227,13 +229,17 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     setNavError(null);
     setNavActionMsg(null);
     try {
-      await abrialApi.moveListFact(kbId, {
-        link_name: linkName,
-        aspect_name: aspectName,
-        object_id: navDetail.object_id,
-        fact_id: factId,
-        new_pos: newPos,
-      });
+      await abrialApi.moveListFact(
+        kbId,
+        {
+          link_name: linkName,
+          aspect_name: aspectName,
+          object_id: navDetail.object_id,
+          fact_id: factId,
+          new_pos: newPos,
+        },
+        currentRevision,
+      );
       setNavActionMsg(`Moved ${linkName} fact #${factId} to position ${newPos + 1}.`);
       onWorkspaceMutated?.();
       await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
@@ -250,7 +256,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     setNavError(null);
     setNavActionMsg(null);
     try {
-      await abrialApi.deleteFact(kbId, factId);
+      await abrialApi.deleteFact(kbId, factId, currentRevision);
       setNavActionMsg(`Retracted fact #${factId}.`);
       onWorkspaceMutated?.();
       await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
@@ -269,7 +275,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     setNavError(null);
     setNavActionMsg(null);
     try {
-      const res = await abrialApi.assertFact(kbId, expr);
+      const res = await abrialApi.assertFact(kbId, expr, currentRevision);
       setQuickFactExpr('');
       setNavActionMsg(`Committed ${expr} (${res.tx.steps} steps).`);
       onWorkspaceMutated?.();

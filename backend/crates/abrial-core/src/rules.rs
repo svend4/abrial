@@ -166,7 +166,11 @@ impl RuleRunner {
                         .enumerate()
                         .filter_map(|(i, a)| if i != atom_idx { Some(a.clone()) } else { None })
                         .collect();
+                    let sp_probe = net.savepoint();
                     let envs = self.match_lhs_atoms(net, &remaining, 0, seed_env)?;
+                    if envs.is_empty() {
+                        net.rollback_to(sp_probe);
+                    }
                     for env in envs {
                         activations.push(Activation {
                             rule_id: rid,
@@ -206,10 +210,12 @@ impl RuleRunner {
         };
 
         // Re-verify LHS still holds in the current state (an earlier activation may have resolved the violation,
-        // e.g., `Rule3` after `Rule1`/`Rule2` already fixed `End`!).
+        // e.g., `Rule3` after `Rule1`/`Rule2` already fixed `End`!). Roll back probe savepoint so no temp objects leak.
+        let sp_verify = net.savepoint();
         let still_holds = !self
             .match_lhs_atoms(net, &rdef.ast.lhs, 0, act.env.clone())?
             .is_empty();
+        net.rollback_to(sp_verify);
         if !still_holds {
             return self.run_activations(net, activations, idx + 1, guards, depth);
         }
@@ -322,9 +328,24 @@ impl RuleRunner {
         let atom = &actions[idx];
 
         // 1. Built-in primitive action (`INT`, `ADD`, `SUB`, `MUL`, `DIV`, `CAT`, `GT`, `LE`, `LET`, `SET`, ...)
-        if let Some(op) = PrimitiveOp::from_name(&atom.rel_name) {
+        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
+            if atom.quantifier == Quantifier::Neg {
+                let sp = net.savepoint();
+                let mut probe_env = env.clone();
+                let (ok, _, _) =
+                    self.exec_primitive_action(net, op, atom, &mut probe_env, guards, false)?;
+                net.rollback_to(sp);
+                if ok {
+                    self.last_failure = format!(
+                        "negated primitive ~{} failed at depth {depth}",
+                        format_cond_atom(net, atom, &env)
+                    );
+                    return Ok(None);
+                }
+                return self.exec_actions(net, actions, idx + 1, env, guards, depth);
+            }
             let (ok, new_guards, triggered_facts) =
-                self.exec_primitive_action(net, op, atom, &mut env, guards)?;
+                self.exec_primitive_action(net, op, atom, &mut env, guards, true)?;
             if !ok {
                 self.last_failure = format!(
                     "primitive {} failed at depth {depth}",
@@ -428,7 +449,10 @@ impl RuleRunner {
 
         let triggered_fid = if let Some((u_idx, entity_id, old_fid)) = uniq_collision {
             // Conflict if this UNIQ slot was already set/modified in the active transaction branch!
-            if cur_guards.touched_slots.contains(&(link_id, u_idx, entity_id)) {
+            if cur_guards
+                .touched_slots
+                .contains(&(link_id, u_idx, entity_id))
+            {
                 self.last_failure = format!(
                     "UNIQ conflict on '{}.{}' for {} (already modified in active transaction)",
                     ldef.name,
@@ -444,7 +468,11 @@ impl RuleRunner {
             if old_fact.args.len() == 2 && u_idx == 0 {
                 let target_oid = old_fact.args[1];
                 if let Some(new_val) = net.object(resolved_args[1]).and_then(|o| o.value.clone()) {
-                    if net.object(target_oid).and_then(|o| o.value.as_ref()).is_some() {
+                    if net
+                        .object(target_oid)
+                        .and_then(|o| o.value.as_ref())
+                        .is_some()
+                    {
                         if cur_guards.touched_values.contains(&target_oid) {
                             self.last_failure = format!(
                                 "value conflict on {} (already mutated in active transaction)",
@@ -532,6 +560,7 @@ impl RuleRunner {
         atom: &CondAtomAst,
         env: &mut RuleEnv,
         guards: &TxGuards,
+        allow_db_mutation: bool,
     ) -> AbrialResult<(bool, TxGuards, Vec<FactId>)> {
         if atom.args.len() != 2 {
             return Err(AbrialError::ArityMismatch {
@@ -583,10 +612,11 @@ impl RuleRunner {
             let Some(val) = apply_construct_or_convert(op, &rv) else {
                 return Ok((false, next_guards, Vec::new()));
             };
-            let Some(var) = lhs.simple_ident() else {
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
                 let (_, lv_opt) = resolve_term_for_prim(net, lhs, env);
                 return Ok((
-                    lv_opt.is_some_and(|lv| values_equal(&lv, &val)),
+                    lhs.simple_ident() == Some("_")
+                        || lv_opt.is_some_and(|lv| values_equal(&lv, &val)),
                     next_guards,
                     Vec::new(),
                 ));
@@ -597,7 +627,7 @@ impl RuleRunner {
         }
 
         if op.is_mutating_arith_or_cat() {
-            let Some(var) = lhs.simple_ident() else {
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
                 return Ok((false, next_guards, Vec::new()));
             };
             let Some(&lhs_oid) = env.get(var) else {
@@ -614,6 +644,13 @@ impl RuleRunner {
                 return Ok((false, next_guards, Vec::new()));
             };
             let incident = net.obj_facts.get(&lhs_oid).map(|v| v.len()).unwrap_or(0);
+            if !allow_db_mutation && incident > 0 {
+                // During LHS matching, never mutate a live DB fact's value object in place;
+                // fork an unattached local temp value instead.
+                let tid = net.create_value_object(updated);
+                env.insert(var.to_string(), tid);
+                return Ok((true, next_guards, Vec::new()));
+            }
             if incident > 0 && next_guards.touched_values.contains(&lhs_oid) {
                 return Ok((false, next_guards, Vec::new()));
             }
@@ -628,8 +665,8 @@ impl RuleRunner {
         }
 
         if matches!(op, PrimitiveOp::Let | PrimitiveOp::Set) {
-            let Some(var) = lhs.simple_ident() else {
-                return Ok((false, next_guards, Vec::new()));
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
+                return Ok((lhs.simple_ident() == Some("_"), next_guards, Vec::new()));
             };
             let (_, rv_opt) = resolve_term_for_prim(net, rhs, env);
             let Some(rv) = rv_opt else {
@@ -640,6 +677,11 @@ impl RuleRunner {
                 env.insert(var.to_string(), oid);
                 return Ok((true, next_guards, Vec::new()));
             };
+            let incident = net.obj_facts.get(&lhs_oid).map(|v| v.len()).unwrap_or(0);
+            if !allow_db_mutation && incident > 0 {
+                // Never allow `LET`/`SET` to mutate a live DB value during LHS probing.
+                return Ok((false, next_guards, Vec::new()));
+            }
             let Some(cur_val) = net.object(lhs_oid).and_then(|o| o.value.clone()) else {
                 return Ok((false, next_guards, Vec::new()));
             };
@@ -728,7 +770,13 @@ impl RuleRunner {
         let next_envs = self.match_lhs_single(net, atom, env)?;
         let mut results = Vec::new();
         for nenv in next_envs {
-            results.extend(self.match_lhs_atoms(net, atoms, idx + 1, nenv)?);
+            let sp_branch = net.savepoint();
+            let sub = self.match_lhs_atoms(net, atoms, idx + 1, nenv)?;
+            if sub.is_empty() {
+                net.rollback_to(sp_branch);
+            } else {
+                results.extend(sub);
+            }
         }
         Ok(results)
     }
@@ -740,10 +788,10 @@ impl RuleRunner {
         mut env: RuleEnv,
     ) -> AbrialResult<Vec<RuleEnv>> {
         // Primitive inside rule LHS (e.g., `INT(bx,1), ADD(bx,E), SUB(bx,L), NE(B,bx)` in `ddl.htm:728`).
-        if let Some(op) = PrimitiveOp::from_name(&atom.rel_name) {
+        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
             let dummy_guards = TxGuards::new();
             let (ok, _, _) =
-                self.exec_primitive_action(net, op, atom, &mut env, &dummy_guards)?;
+                self.exec_primitive_action(net, op, atom, &mut env, &dummy_guards, false)?;
             return Ok(if ok { vec![env] } else { Vec::new() });
         }
 
@@ -1069,7 +1117,11 @@ impl Network {
                 if let Some(&old_fid) = existing.first() {
                     let old_val_oid = self.facts[&old_fid].args[1];
                     if let Some(new_val) = self.object(args[1]).and_then(|o| o.value.clone()) {
-                        if self.object(old_val_oid).and_then(|o| o.value.as_ref()).is_some() {
+                        if self
+                            .object(old_val_oid)
+                            .and_then(|o| o.value.as_ref())
+                            .is_some()
+                        {
                             self.set_object_value(old_val_oid, new_val)?;
                             guards.touched_values.insert(old_val_oid);
                             updated_existing = Some(old_fid);
@@ -1193,7 +1245,10 @@ impl Network {
                     None,
                     None,
                     BTreeMap::new(),
-                    format!("Transient event committed and cleaned up ({} steps)", runner.steps),
+                    format!(
+                        "Transient event committed and cleaned up ({} steps)",
+                        runner.steps
+                    ),
                     None,
                 );
                 Ok(TxReport {

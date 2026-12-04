@@ -30,6 +30,7 @@ pub enum UndoEntry {
     RestoreObjectValue {
         id: ObjectId,
         old_value: Option<Value>,
+        old_class_id: ObjectId,
     },
     /// Undo `AssertFact` by removing the fact and all symmetric index entries.
     RemoveFact { id: FactId },

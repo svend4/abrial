@@ -1,8 +1,6 @@
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
-use abrial_core::json::{
-    json_str, load_report_to_json, query_result_to_json, stats_to_json,
-};
+use abrial_core::json::{json_str, load_report_to_json, query_result_to_json, stats_to_json};
 use abrial_core::{
     export_ddl, load_ddl, load_statements, parse_ddl, DerivationNode, Network, NucleoConfig,
     QueryOptions,
@@ -316,13 +314,7 @@ fn cmd_inspect(
                 .map(|a| format!("{}:{}", a.name, a.form.format_ddl()))
                 .collect();
             let tag = if l.is_nucleo { " [nucleo]" } else { "" };
-            println!(
-                "  {} [{}] ({}){}",
-                l.name,
-                l.ltype,
-                aspects.join(", "),
-                tag
-            );
+            println!("  {} [{}] ({}){}", l.name, l.ltype, aspects.join(", "), tag);
         }
     }
 

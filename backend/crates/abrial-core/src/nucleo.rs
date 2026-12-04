@@ -91,7 +91,7 @@ pub struct NucleoIds {
     pub rel_nickname: Option<ObjectId>,
     pub rel_comment: Option<ObjectId>,
 
-    // All 19 built-in primitive relations (`PRIM`)
+    // All 19 built-in primitive relations (`PRIM`) + optional v3.0 primitives (`MOD`, `STRLEN`)
     pub prim_add: ObjectId,
     pub prim_sub: ObjectId,
     pub prim_mul: ObjectId,
@@ -111,6 +111,8 @@ pub struct NucleoIds {
     pub prim_le: ObjectId,
     pub prim_let: ObjectId,
     pub prim_set: ObjectId,
+    pub prim_mod: Option<ObjectId>,
+    pub prim_strlen: Option<ObjectId>,
 }
 
 impl NucleoIds {
@@ -170,7 +172,7 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
     let str_cls = net.register_bootstrap_class("STR", Categ::Value);
     let key_cls = net.register_bootstrap_class("KEY_", Categ::Data);
     let akey = net.register_bootstrap_class("AKEY", Categ::Super);
-    let key_legacy = net.register_bootstrap_class("KEY", Categ::Data);
+    let key_legacy = net.register_bootstrap_class("KEY", Categ::Item);
     let var_legacy = net.register_bootstrap_class("VAR", Categ::Item);
 
     // Fix class_id of all bootstrap CLASS descriptors to `class`.
@@ -204,6 +206,7 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         (ref_cls, amem),
         (ref_cls, rarg),
         (vari, amem),
+        (var_legacy, amem),
         (rvar, rarg),
         (key_cls, akey),
         (key_legacy, akey),
@@ -518,6 +521,7 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
     };
 
     // 5. Register all 19 built-in primitive relations (`vr.htm:276-429`, `ddl.htm:584-659`).
+    let strict_v16 = net.config().strict_v16;
     let mut reg_prim = |name: &str, a1: AspectInput, a2: AspectInput| {
         net.register_bootstrap_link(link, slot, name, LinkType::Prim, vec![a1, a2])
     };
@@ -540,6 +544,13 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
     let prim_le = reg_prim("LE", source("X", aval), source("Y", aval));
     let prim_let = reg_prim("LET", source("X", aval), source("Y", aval));
     let prim_set = reg_prim("SET", source("X", tobj), source("Y", tobj));
+    let (prim_mod, prim_strlen) = if strict_v16 {
+        (None, None)
+    } else {
+        let p_mod = reg_prim("MOD", source("X", aval), source("Y", aval));
+        let p_strlen = reg_prim("STRLEN", target("X", int), source("Y", aval));
+        (Some(p_mod), Some(p_strlen))
+    };
 
     let ids = NucleoIds {
         tobj,
@@ -635,6 +646,8 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         prim_le,
         prim_let,
         prim_set,
+        prim_mod,
+        prim_strlen,
     };
 
     // 6. Emit core reflexive metamodel facts so `Nucleo` itself is queryable identically to user data.

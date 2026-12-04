@@ -12,6 +12,7 @@ import RuleDebugger from './RuleDebugger';
 interface FactListProps {
   kbId: string;
   preset: string;
+  currentRevision?: number;
   refreshKey?: number;
   onWorkspaceMutated: () => void;
 }
@@ -57,6 +58,7 @@ const PAGE_SIZE = 50;
 const FactList: React.FC<FactListProps> = ({
   kbId,
   preset,
+  currentRevision,
   refreshKey = 0,
   onWorkspaceMutated,
 }) => {
@@ -119,8 +121,8 @@ const FactList: React.FC<FactListProps> = ({
     setTxOutcome(null);
     try {
       const res = asEvent
-        ? await abrialApi.assertEvent(kbId, trimmed)
-        : await abrialApi.assertFact(kbId, trimmed);
+        ? await abrialApi.assertEvent(kbId, trimmed, currentRevision)
+        : await abrialApi.assertFact(kbId, trimmed, currentRevision);
       setTxOutcome({
         kind: 'committed',
         expr: trimmed,
@@ -177,7 +179,7 @@ const FactList: React.FC<FactListProps> = ({
     if (!kbId) return;
     setListError(null);
     try {
-      await abrialApi.deleteFact(kbId, factId);
+      await abrialApi.deleteFact(kbId, factId, currentRevision);
       onWorkspaceMutated();
       await fetchFactsAndLinks();
     } catch (err) {

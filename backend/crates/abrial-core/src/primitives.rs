@@ -59,6 +59,17 @@ impl PrimitiveOp {
         }
     }
 
+    /// Resolves a built-in primitive respecting arity disambiguation:
+    /// `NAME` is the 2-ary display-name primitive only when called with 2 arguments,
+    /// preserving the 3-ary Nucleo `REAL` relation `NAME(ITEMS, NAME_OF, CLASS)` (`nucleo.htm:885`).
+    pub fn resolve_for_call(name: &str, arity: usize) -> Option<Self> {
+        let op = Self::from_name(name)?;
+        if op == Self::Name && arity != 2 {
+            return None;
+        }
+        Some(op)
+    }
+
     pub fn is_constructor_or_converter(self) -> bool {
         matches!(
             self,
@@ -194,6 +205,16 @@ pub fn eval_comparison(
 ) -> bool {
     let va = a_val.or_else(|| a_obj.and_then(|id| net.object(id).and_then(|o| o.value.as_ref())));
     let vb = b_val.or_else(|| b_obj.and_then(|id| net.object(id).and_then(|o| o.value.as_ref())));
+    let a_bound = a_obj.is_some() || a_val.is_some();
+    let b_bound = b_obj.is_some() || b_val.is_some();
+
+    let ord = match (va, vb) {
+        (Some(x), Some(y)) => compare_values(x, y),
+        (None, None) => a_obj
+            .zip(b_obj)
+            .map(|(ao, bo)| net.display_object(ao).cmp(&net.display_object(bo))),
+        _ => None,
+    };
 
     match op {
         PrimitiveOp::Eq => match (va, vb) {
@@ -201,23 +222,16 @@ pub fn eval_comparison(
             (None, None) => a_obj.is_some() && a_obj == b_obj,
             _ => false,
         },
-        PrimitiveOp::Ne => !eval_comparison(net, PrimitiveOp::Eq, a_obj, a_val, b_obj, b_val),
-        PrimitiveOp::Gt => matches!(
-            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
-            Some(Ordering::Greater)
-        ),
-        PrimitiveOp::Ge => matches!(
-            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        PrimitiveOp::Lt => matches!(
-            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
-            Some(Ordering::Less)
-        ),
-        PrimitiveOp::Le => matches!(
-            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
+        PrimitiveOp::Ne => {
+            if !a_bound || !b_bound {
+                return false;
+            }
+            !eval_comparison(net, PrimitiveOp::Eq, a_obj, a_val, b_obj, b_val)
+        }
+        PrimitiveOp::Gt => matches!(ord, Some(Ordering::Greater)),
+        PrimitiveOp::Ge => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+        PrimitiveOp::Lt => matches!(ord, Some(Ordering::Less)),
+        PrimitiveOp::Le => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
         _ => false,
     }
 }

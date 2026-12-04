@@ -58,7 +58,8 @@ fn json_req(
     extra_headers: &[(&str, &str)],
 ) -> (u16, JsonValue) {
     let (status, text) = http_req(addr, method, path, body, extra_headers);
-    let parsed = parse_json(&text).unwrap_or_else(|e| panic!("invalid JSON ({status}): {e}\n{text}"));
+    let parsed =
+        parse_json(&text).unwrap_or_else(|e| panic!("invalid JSON ({status}): {e}\n{text}"));
     (status, parsed)
 }
 
@@ -91,7 +92,10 @@ fn disk_persistence_survives_restart_with_undo_redo_reset_and_if_match() {
         // 1. Health reports persistent=true
         let (st, health) = json_req(srv.addr, "GET", "/api/v1/health", None, &[]);
         assert_eq!(st, 200);
-        assert_eq!(health.get("persistent").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            health.get("persistent").and_then(|v| v.as_bool()),
+            Some(true)
+        );
 
         // 2. Create custom workspace with 3-ary Supply link & fact
         let (st, created) = json_req(
@@ -126,7 +130,9 @@ fn disk_persistence_survives_restart_with_undo_redo_reset_and_if_match() {
             .expect("structured tx.events");
         assert!(evs.len() >= 3);
         assert_eq!(
-            evs.last().and_then(|e| e.get("kind")).and_then(|v| v.as_str()),
+            evs.last()
+                .and_then(|e| e.get("kind"))
+                .and_then(|v| v.as_str()),
             Some("commit")
         );
 
@@ -249,7 +255,11 @@ fn disk_persistence_survives_restart_with_undo_redo_reset_and_if_match() {
         let rows = supply_q.get("rows").unwrap().as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            rows[0].get("bindings").unwrap().get("P").and_then(|v| v.as_str()),
+            rows[0]
+                .get("bindings")
+                .unwrap()
+                .get("P")
+                .and_then(|v| v.as_str()),
             Some("Bolt")
         );
 
@@ -276,10 +286,7 @@ fn disk_persistence_survives_restart_with_undo_redo_reset_and_if_match() {
         assert_eq!(hist.get("revision").and_then(|v| v.as_f64()), Some(4.0));
         let entries = hist.get("entries").unwrap().as_array().unwrap();
         assert_eq!(entries.len(), 4);
-        assert_eq!(
-            entries[0].get("op").and_then(|v| v.as_str()),
-            Some("redo")
-        );
+        assert_eq!(entries[0].get("op").and_then(|v| v.as_str()), Some("redo"));
 
         // Reset banking back to canonical preset (Alice=100), then Undo reset back to 70!
         let (st, _) = json_req(

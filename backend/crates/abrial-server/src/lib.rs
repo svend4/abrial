@@ -76,8 +76,8 @@ pub fn spawn_server(config: ServerConfig) -> Result<RunningServer, String> {
     .map_err(|e| e.to_string())?;
     let state = Arc::new(RwLock::new(mgr));
     let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let listener =
+        TcpListener::bind(&bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
@@ -110,8 +110,8 @@ pub fn run_blocking(config: ServerConfig) -> Result<(), String> {
     };
     let state = Arc::new(RwLock::new(mgr));
     let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let listener =
+        TcpListener::bind(&bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     println!(
         "Abrial Semantic Server listening on http://{addr} ({ws_count} workspace(s) ready{persistence_msg})"

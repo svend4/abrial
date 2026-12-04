@@ -153,8 +153,8 @@ impl<'a> VrEvaluator<'a> {
             return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
         }
 
-        // Check built-in primitive first.
-        if let Some(op) = PrimitiveOp::from_name(rel_name) {
+        // Check built-in primitive first (respecting arity so 3-ary Nucleo `NAME` is not shadowed).
+        if let Some(op) = PrimitiveOp::resolve_for_call(rel_name, args.len()) {
             let mut frame = EvalFrame::new();
             let atom_terms: Vec<TermAst> = args.iter().map(query_arg_to_term).collect();
             let atom = CondAtomAst {
@@ -334,8 +334,7 @@ impl<'a> VrEvaluator<'a> {
             let mut head_vars = HashSet::new();
             let mut unify_ok = true;
 
-            for (idx, (head_term, call_arg)) in
-                clause.head_args.iter().zip(args.iter()).enumerate()
+            for (idx, (head_term, call_arg)) in clause.head_args.iter().zip(args.iter()).enumerate()
             {
                 let dom_cls = ldef.aspects[idx].form.domain_class;
                 if let Some(hvar) = head_term.simple_ident().filter(|&v| v != "_") {
@@ -557,7 +556,8 @@ impl<'a> VrEvaluator<'a> {
                 plain.quantifier = Quantifier::None;
                 let sub = self.eval_single_atom(&plain, &frame, head_vars, depth)?;
                 if sub.is_empty() {
-                    let mut rest = self.eval_body(body, idx + 1, frame.clone(), head_vars, depth)?;
+                    let mut rest =
+                        self.eval_body(body, idx + 1, frame.clone(), head_vars, depth)?;
                     if self.options.record_trace {
                         let node = self.make_trace(atom, "NEG", &frame, Vec::new());
                         if let Some(n) = node {
@@ -579,12 +579,8 @@ impl<'a> VrEvaluator<'a> {
                 if let Some((next_frame, sub_trace)) = sub.into_iter().next() {
                     let mut rest = self.eval_body(body, idx + 1, next_frame, head_vars, depth)?;
                     if self.options.record_trace {
-                        let node = self.make_trace(
-                            atom,
-                            "ONCE",
-                            &frame,
-                            sub_trace.into_iter().collect(),
-                        );
+                        let node =
+                            self.make_trace(atom, "ONCE", &frame, sub_trace.into_iter().collect());
                         if let Some(n) = node {
                             for (_, traces) in &mut rest {
                                 traces.insert(0, n.clone());
@@ -610,7 +606,7 @@ impl<'a> VrEvaluator<'a> {
                 while accum_end < body.len() {
                     let next_atom = &body[accum_end];
                     if next_atom.quantifier == Quantifier::None
-                        && PrimitiveOp::from_name(&next_atom.rel_name)
+                        && PrimitiveOp::resolve_for_call(&next_atom.rel_name, next_atom.args.len())
                             .is_some_and(|op| op.is_mutating_arith_or_cat())
                         && next_atom
                             .args
@@ -644,7 +640,9 @@ impl<'a> VrEvaluator<'a> {
                     }
                     // Run folded accumulator steps on `iter_frame`, copying updated outer temps back to `acc_frame`.
                     for step_atom in &body[(idx + 1)..accum_end] {
-                        if let Some(op) = PrimitiveOp::from_name(&step_atom.rel_name) {
+                        if let Some(op) =
+                            PrimitiveOp::resolve_for_call(&step_atom.rel_name, step_atom.args.len())
+                        {
                             let _ = self.eval_primitive(op, step_atom, &mut iter_frame)?;
                         }
                     }
@@ -659,7 +657,8 @@ impl<'a> VrEvaluator<'a> {
                     }
                 }
 
-                let mut rest = self.eval_body(body, accum_end, acc_frame.clone(), head_vars, depth)?;
+                let mut rest =
+                    self.eval_body(body, accum_end, acc_frame.clone(), head_vars, depth)?;
                 if self.options.record_trace {
                     let node = self.make_trace(atom, "REP", &acc_frame, loop_children);
                     if let Some(n) = node {
@@ -694,7 +693,7 @@ impl<'a> VrEvaluator<'a> {
         head_vars: &HashSet<String>,
         depth: usize,
     ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
-        if let Some(op) = PrimitiveOp::from_name(&atom.rel_name) {
+        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
             let mut next = frame.clone();
             if self.eval_primitive(op, atom, &mut next)? {
                 let trace = self.make_trace(atom, "PRIM", &next, Vec::new());
@@ -918,9 +917,10 @@ impl<'a> VrEvaluator<'a> {
             let Some(constructed) = apply_construct_or_convert(op, &rv) else {
                 return Ok(false);
             };
-            let Some(var) = lhs.simple_ident() else {
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
                 let (_, lv) = self.eval_term_readonly(lhs, frame);
-                return Ok(lv.is_some_and(|v| values_equal(&v, &constructed)));
+                return Ok(lhs.simple_ident() == Some("_")
+                    || lv.is_some_and(|v| values_equal(&v, &constructed)));
             };
             if let Some(existing) = frame.get_val(self.net, var) {
                 return Ok(values_equal(&existing, &constructed));
@@ -931,7 +931,7 @@ impl<'a> VrEvaluator<'a> {
         }
 
         if op.is_mutating_arith_or_cat() {
-            let Some(var) = lhs.simple_ident() else {
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
                 return Ok(false);
             };
             let Some(lv) = frame.get_val(self.net, var) else {
@@ -957,8 +957,8 @@ impl<'a> VrEvaluator<'a> {
                 None => Ok(false),
             }
         } else if matches!(op, PrimitiveOp::Let | PrimitiveOp::Set) {
-            let Some(var) = lhs.simple_ident() else {
-                return Ok(false);
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
+                return Ok(lhs.simple_ident() == Some("_"));
             };
             let (_, rhs_val) = self.eval_term_readonly(rhs, frame);
             let Some(rv) = rhs_val else {
@@ -1017,10 +1017,9 @@ impl<'a> VrEvaluator<'a> {
                     }
                 }
                 match self.resolve_constant_term(term, self.net.nucleo().tobj) {
-                    Ok(Some(QueryArg::BoundObj(id))) => (
-                        Some(id),
-                        self.net.object(id).and_then(|o| o.value.clone()),
-                    ),
+                    Ok(Some(QueryArg::BoundObj(id))) => {
+                        (Some(id), self.net.object(id).and_then(|o| o.value.clone()))
+                    }
                     Ok(Some(QueryArg::BoundVal(v))) => (None, Some(v)),
                     _ => (None, None),
                 }
@@ -1150,9 +1149,8 @@ impl Network {
                 TermAst::Num(n) => args.push(QueryArg::BoundVal(Value::num(*n))),
                 TermAst::Str(s) => args.push(QueryArg::BoundVal(Value::Str(s.clone()))),
                 TermAst::StructId(raw) => {
-                    let oid = ObjectId::new(*raw).ok_or_else(|| {
-                        AbrialError::Query(format!("invalid object id '#{raw}'"))
-                    })?;
+                    let oid = ObjectId::new(*raw)
+                        .ok_or_else(|| AbrialError::Query(format!("invalid object id '#{raw}'")))?;
                     args.push(QueryArg::BoundObj(oid));
                 }
                 TermAst::Ident {
@@ -1219,7 +1217,10 @@ impl Network {
                             }
                         }
                         let oid = curr.ok_or_else(|| {
-                            AbrialError::Query(format!("local object '{}' not found", path.join("\\")))
+                            AbrialError::Query(format!(
+                                "local object '{}' not found",
+                                path.join("\\")
+                            ))
                         })?;
                         args.push(QueryArg::BoundObj(oid));
                     }

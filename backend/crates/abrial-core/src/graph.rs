@@ -201,15 +201,17 @@ impl Network {
                 for asp in &ldef.aspects {
                     let dom_key = format!("cls:{}", asp.form.domain_class.get());
                     if let Some(ddef) = self.class_def(asp.form.domain_class) {
-                        nodes_map.entry(dom_key.clone()).or_insert_with(|| GraphNode {
-                            id: dom_key.clone(),
-                            object_id: Some(ddef.id.get()),
-                            kind: "class".to_string(),
-                            label: ddef.name.clone(),
-                            class_name: "CLASS".to_string(),
-                            categ: Some(ddef.categ.as_str().to_string()),
-                            is_nucleo: ddef.is_nucleo,
-                        });
+                        nodes_map
+                            .entry(dom_key.clone())
+                            .or_insert_with(|| GraphNode {
+                                id: dom_key.clone(),
+                                object_id: Some(ddef.id.get()),
+                                kind: "class".to_string(),
+                                label: ddef.name.clone(),
+                                class_name: "CLASS".to_string(),
+                                categ: Some(ddef.categ.as_str().to_string()),
+                                is_nucleo: ddef.is_nucleo,
+                            });
                     }
                     edges.push(GraphEdge {
                         id: format!("slot:{}:{}", ldef.id.get(), asp.index),
@@ -226,33 +228,31 @@ impl Network {
 
         // 2. Data view (objects + facts with explicit hyperedges for arity >= 3)
         if matches!(query.mode, GraphMode::Data | GraphMode::Both) {
-            let ensure_obj_node = |net: &Network,
-                                   oid: ObjectId,
-                                   map: &mut BTreeMap<String, GraphNode>|
-             -> String {
-                let key = format!("obj:{}", oid.get());
-                map.entry(key.clone()).or_insert_with(|| {
-                    let rec = net.object(oid);
-                    let is_val = rec.and_then(|o| o.value.as_ref()).is_some();
-                    let cls_name = rec
-                        .and_then(|o| net.class_def(o.class_id))
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "TOBJ".to_string());
-                    let categ = rec
-                        .and_then(|o| net.class_def(o.class_id))
-                        .map(|c| c.categ.as_str().to_string());
-                    GraphNode {
-                        id: key.clone(),
-                        object_id: Some(oid.get()),
-                        kind: if is_val { "value" } else { "object" }.to_string(),
-                        label: net.display_object(oid),
-                        class_name: cls_name,
-                        categ,
-                        is_nucleo: rec.is_some_and(|o| o.is_nucleo),
-                    }
-                });
-                key
-            };
+            let ensure_obj_node =
+                |net: &Network, oid: ObjectId, map: &mut BTreeMap<String, GraphNode>| -> String {
+                    let key = format!("obj:{}", oid.get());
+                    map.entry(key.clone()).or_insert_with(|| {
+                        let rec = net.object(oid);
+                        let is_val = rec.and_then(|o| o.value.as_ref()).is_some();
+                        let cls_name = rec
+                            .and_then(|o| net.class_def(o.class_id))
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| "TOBJ".to_string());
+                        let categ = rec
+                            .and_then(|o| net.class_def(o.class_id))
+                            .map(|c| c.categ.as_str().to_string());
+                        GraphNode {
+                            id: key.clone(),
+                            object_id: Some(oid.get()),
+                            kind: if is_val { "value" } else { "object" }.to_string(),
+                            label: net.display_object(oid),
+                            class_name: cls_name,
+                            categ,
+                            is_nucleo: rec.is_some_and(|o| o.is_nucleo),
+                        }
+                    });
+                    key
+                };
 
             for obj in self.objects.values() {
                 if obj.is_nucleo
@@ -272,7 +272,8 @@ impl Network {
                 if fact.is_event {
                     continue;
                 }
-                if !query.include_nucleo && (fact.is_nucleo || skip_reflexive.contains(&fact.link_id))
+                if !query.include_nucleo
+                    && (fact.is_nucleo || skip_reflexive.contains(&fact.link_id))
                 {
                     continue;
                 }
@@ -381,7 +382,9 @@ impl Network {
             // Include hyperedge hubs that connect at least one matched node.
             for e in &edges {
                 if matched.contains(&e.target)
-                    && nodes_map.get(&e.source).is_some_and(|n| n.kind == "hyperedge")
+                    && nodes_map
+                        .get(&e.source)
+                        .is_some_and(|n| n.kind == "hyperedge")
                 {
                     keep.insert(e.source.clone());
                 }

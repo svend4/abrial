@@ -11,7 +11,12 @@ fn repo_root() -> PathBuf {
         .join("..")
 }
 
-fn send_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String, String) {
+fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to test server");
     let body_bytes = body.unwrap_or("").as_bytes();
     let req = format!(
@@ -89,7 +94,10 @@ fn end_to_end_http_api_covers_all_abrial_capabilities() {
     );
     assert_eq!(st, 200, "body={body}");
     let qr = parse_json(&body).unwrap();
-    assert_eq!(qr.get("rows").and_then(|r| r.as_array()).map(|a| a.len()), Some(2));
+    assert_eq!(
+        qr.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(2)
+    );
     assert!(body.contains("\"kind\":\"VIRT\""));
 
     // Unbound VR rejected with 422
@@ -183,23 +191,24 @@ fn end_to_end_http_api_covers_all_abrial_capabilities() {
     );
     assert_eq!(st, 201, "body={body}");
     let created = parse_json(&body).unwrap();
-    let kb_id = created.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    let kb_id = created
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
 
     let (st, _, body) = send_http(
         addr,
         "POST",
         &format!("/api/v1/kb/{kb_id}/ddl"),
-        Some(r#"{"ddl":"Node:CLASS()\nEdge:LINK(A:{&Node},B:{&Node})\nEdge(N1,N2)\n","run_rules":false}"#),
+        Some(
+            r#"{"ddl":"Node:CLASS()\nEdge:LINK(A:{&Node},B:{&Node})\nEdge(N1,N2)\n","run_rules":false}"#,
+        ),
     );
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains("\"facts_loaded\":1"));
 
-    let (st, _, export_text) = send_http(
-        addr,
-        "GET",
-        &format!("/api/v1/kb/{kb_id}/export"),
-        None,
-    );
+    let (st, _, export_text) = send_http(addr, "GET", &format!("/api/v1/kb/{kb_id}/export"), None);
     assert_eq!(st, 200);
     assert!(export_text.contains("Edge(N1,N2)"), "export={export_text}");
 
@@ -208,6 +217,93 @@ fn end_to_end_http_api_covers_all_abrial_capabilities() {
 
     let (st, _, _) = send_http(addr, "GET", &format!("/api/v1/kb/{kb_id}"), None);
     assert_eq!(st, 404);
+
+    srv.stop();
+}
+
+#[test]
+fn stage5_etag_headers_and_isa_categ_sync_via_facts_endpoint() {
+    let srv = spawn_server(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cors_origin: "*".to_string(),
+        static_dir: None,
+        load_demos: false,
+        roget_path: None,
+        data_dir: None,
+    })
+    .expect("spawn abrial-server");
+    let addr = srv.addr;
+
+    // 1. Create KB -> emits `ETag: "1"`
+    let (st, head, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb",
+        Some(r#"{"name":"Stage5 KB","preset":"empty"}"#),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(head.contains("ETag: \"1\""), "head={head}");
+    let kb_id = parse_json(&body)
+        .unwrap()
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // 2. Load base classes -> bumps revision to 2 and emits `ETag: "2"`
+    let (st, head, body) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/kb/{kb_id}/ddl"),
+        Some(r#"{"ddl":"Animal:CLASS()\nDog:CLASS()\n","run_rules":false}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(head.contains("ETag: \"2\""), "head={head}");
+
+    // 3. Assert `CATEG(Animal, SUPER)` and `ISA(Dog, Animal)` via `POST /facts`
+    let (st, head, body) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/kb/{kb_id}/facts"),
+        Some(r#"{"expr":"CATEG(Animal, SUPER)"}"#),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(head.contains("ETag: \"3\""), "head={head}");
+
+    let (st, head, body) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/kb/{kb_id}/facts"),
+        Some(r#"{"expr":"ISA(Dog, Animal)"}"#),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(head.contains("ETag: \"4\""), "head={head}");
+
+    // 4. Inspect KB -> emits `ETag: "4"`, Animal has categ SUPER, Dog has parent Animal!
+    let (st, head, body) = send_http(addr, "GET", &format!("/api/v1/kb/{kb_id}"), None);
+    assert_eq!(st, 200, "body={body}");
+    assert!(head.contains("ETag: \"4\""), "head={head}");
+    let detail = parse_json(&body).unwrap();
+    let classes = detail.get("classes").and_then(|v| v.as_array()).unwrap();
+    let animal = classes
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("Animal"))
+        .expect("Animal class");
+    assert_eq!(
+        animal.get("categ").and_then(|v| v.as_str()),
+        Some("SUPER"),
+        "CATEG via POST /facts must sync ClassDef.categ"
+    );
+    let dog = classes
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("Dog"))
+        .expect("Dog class");
+    let parents = dog.get("parents").and_then(|v| v.as_array()).unwrap();
+    assert!(
+        parents.iter().any(|p| p.as_str() == Some("Animal")),
+        "ISA via POST /facts must sync ClassDef.parents: {dog:?}"
+    );
 
     srv.stop();
 }

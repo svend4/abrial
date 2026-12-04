@@ -375,6 +375,7 @@ export const AppShell: React.FC = () => {
             element={
               <KnowledgeGraph
                 kbId={selectedKbId}
+                currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
@@ -396,6 +397,7 @@ export const AppShell: React.FC = () => {
               <FactList
                 kbId={selectedKbId}
                 preset={activeWorkspace?.preset ?? 'empty'}
+                currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
