@@ -14,7 +14,9 @@ mod middleware;
 use handlers::*;
 use auth::jwt::JwtManager;
 use auth::middleware::JwtMiddleware;
+use auth::{AuditLogger, TokenRevocation};
 use middleware::{RateLimiter, RateLimitConfig, RateLimitMiddleware};
+use std::sync::Arc;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -53,8 +55,17 @@ async fn main() -> std::io::Result<()> {
     };
     let rate_limiter = RateLimiter::new(rate_limit_config);
 
+    // Initialize audit logger
+    let audit_logger = AuditLogger::new(pool.clone(), 100);
+
+    // Initialize token revocation
+    let token_revocation = Arc::new(TokenRevocation::new());
+    TokenRevocation::start_cleanup_task(token_revocation.clone());
+
     println!("✓ Database connected");
     println!("✓ JWT authentication enabled");
+    println!("✓ Audit logging enabled");
+    println!("✓ Token revocation enabled");
     println!("✓ Rate limiting enabled (100 req/min per IP, 1000 req/hour per user)");
     println!("✓ Starting Abrial API server on http://0.0.0.0:8000");
 
@@ -64,6 +75,8 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(jwt_manager.clone()))
             .app_data(web::Data::new(rate_limiter.clone()))
+            .app_data(web::Data::new(audit_logger.clone()))
+            .app_data(web::Data::new(token_revocation.clone()))
             .wrap(middleware::Logger::default())
             .wrap(RateLimitMiddleware::new(rate_limiter.clone()))
             .service(
@@ -76,6 +89,7 @@ async fn main() -> std::io::Result<()> {
                         web::scope("/auth")
                             .route("/login", web::post().to(handlers::auth::login))
                             .route("/register", web::post().to(handlers::auth::register))
+                            .route("/logout", web::post().to(auth::logout))
                             .route("/refresh", web::post().to(handlers::auth::refresh_token))
                             .route("/me", web::get().to(handlers::auth::get_current_user))
                     )

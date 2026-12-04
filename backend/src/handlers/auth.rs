@@ -1,7 +1,7 @@
 use actix_web::{web, HttpResponse, HttpRequest};
 use serde::{Deserialize, Serialize};
 use crate::auth::jwt::JwtManager;
-use crate::auth::{LoginRequest, TokenResponse};
+use crate::auth::{LoginRequest, TokenResponse, AuditLogger, AuditAction, AuditResult};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegisterPayload {
@@ -13,10 +13,24 @@ pub struct RegisterPayload {
 /// Login endpoint - returns JWT token
 pub async fn login(
     jwt_manager: web::Data<JwtManager>,
+    audit_logger: web::Data<AuditLogger>,
+    req: HttpRequest,
     payload: web::Json<LoginRequest>,
 ) -> HttpResponse {
+    let ip = extract_ip(&req);
+
     // Validate credentials (simplified - in production, check database)
     if payload.username.is_empty() || payload.password.is_empty() {
+        // Log failed login
+        audit_logger.log_event(
+            Some(payload.username.clone()),
+            AuditAction::Login,
+            None,
+            AuditResult::Failure,
+            ip,
+            Some(serde_json::json!({ "reason": "Empty credentials" })),
+        ).await;
+
         return HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "Invalid credentials"
         }));
@@ -25,6 +39,16 @@ pub async fn login(
     // Generate token with 24 hour expiration
     match jwt_manager.generate_token(payload.username.clone(), 24) {
         Ok(token) => {
+            // Log successful login
+            audit_logger.log_event(
+                Some(payload.username.clone()),
+                AuditAction::Login,
+                None,
+                AuditResult::Success,
+                ip,
+                None,
+            ).await;
+
             HttpResponse::Ok().json(TokenResponse {
                 access_token: token,
                 token_type: "Bearer".to_string(),
@@ -33,6 +57,17 @@ pub async fn login(
         }
         Err(e) => {
             eprintln!("Token generation error: {}", e);
+
+            // Log failed login
+            audit_logger.log_event(
+                Some(payload.username.clone()),
+                AuditAction::Login,
+                None,
+                AuditResult::Failure,
+                ip,
+                Some(serde_json::json!({ "reason": format!("Token generation error: {}", e) })),
+            ).await;
+
             HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": "Failed to generate token"
             }))
@@ -43,22 +78,54 @@ pub async fn login(
 /// Register endpoint - creates user and returns JWT token
 pub async fn register(
     jwt_manager: web::Data<JwtManager>,
+    audit_logger: web::Data<AuditLogger>,
+    req: HttpRequest,
     payload: web::Json<RegisterPayload>,
 ) -> HttpResponse {
+    let ip = extract_ip(&req);
+
     // Validate input
     if payload.username.is_empty() || payload.password.is_empty() {
+        // Log failed registration
+        audit_logger.log_event(
+            Some(payload.username.clone()),
+            AuditAction::Register,
+            None,
+            AuditResult::Failure,
+            ip,
+            Some(serde_json::json!({ "reason": "Empty username or password" })),
+        ).await;
+
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Username and password required"
         }));
     }
 
     if payload.username.len() < 3 {
+        audit_logger.log_event(
+            Some(payload.username.clone()),
+            AuditAction::Register,
+            None,
+            AuditResult::Failure,
+            ip,
+            Some(serde_json::json!({ "reason": "Username too short" })),
+        ).await;
+
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Username must be at least 3 characters"
         }));
     }
 
     if payload.password.len() < 6 {
+        audit_logger.log_event(
+            Some(payload.username.clone()),
+            AuditAction::Register,
+            None,
+            AuditResult::Failure,
+            ip,
+            Some(serde_json::json!({ "reason": "Password too short" })),
+        ).await;
+
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Password must be at least 6 characters"
         }));
@@ -72,6 +139,16 @@ pub async fn register(
     // Generate token
     match jwt_manager.generate_token(payload.username.clone(), 24) {
         Ok(token) => {
+            // Log successful registration
+            audit_logger.log_event(
+                Some(payload.username.clone()),
+                AuditAction::Register,
+                None,
+                AuditResult::Success,
+                ip,
+                None,
+            ).await;
+
             HttpResponse::Created().json(serde_json::json!({
                 "message": "User registered successfully",
                 "access_token": token,
@@ -81,6 +158,17 @@ pub async fn register(
         }
         Err(e) => {
             eprintln!("Token generation error: {}", e);
+
+            // Log failed registration
+            audit_logger.log_event(
+                Some(payload.username.clone()),
+                AuditAction::Register,
+                None,
+                AuditResult::Failure,
+                ip,
+                Some(serde_json::json!({ "reason": format!("Token generation error: {}", e) })),
+            ).await;
+
             HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": "Failed to register user"
             }))
@@ -152,4 +240,11 @@ pub async fn refresh_token(
     HttpResponse::Unauthorized().json(serde_json::json!({
         "error": "No token provided"
     }))
+}
+
+/// Helper function to extract client IP address
+fn extract_ip(req: &HttpRequest) -> Option<String> {
+    req.connection_info()
+        .peer_addr()
+        .map(|addr| addr.to_string())
 }
