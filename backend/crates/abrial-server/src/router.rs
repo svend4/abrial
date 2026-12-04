@@ -6,8 +6,8 @@ use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     aspect_summary_to_json, association_def_to_json, class_def_to_json, fact_record_to_json,
     graph_payload_to_json, json_opt_str, json_str, link_def_to_json, load_report_to_json,
-    query_result_to_json, rule_def_to_json, stats_to_json, tx_report_to_json,
-    tx_trace_event_to_json,
+    nav_virtual_tuple_to_json, query_result_to_json, rule_def_to_json, stats_to_json,
+    tx_report_to_json, tx_trace_event_to_json,
 };
 use abrial_core::{
     export_ddl, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, FactId, GraphMode,
@@ -1076,13 +1076,19 @@ fn handle_nav_object(
 
     let mut aspect_entries = Vec::with_capacity(aspects.len());
     for asp in &aspects {
-        let fids = net
-            .nav_aspect_facts(oid, &asp.link_name, &asp.aspect_name)
-            .unwrap_or_default();
-        let facts_json: Vec<String> = fids
-            .iter()
-            .filter_map(|&fid| net.fact(fid).map(|f| fact_record_to_json(net, f)))
-            .collect();
+        let facts_json: Vec<String> = if asp.is_virtual {
+            net.nav_aspect_virtual_rows(oid, &asp.link_name, &asp.aspect_name)
+                .unwrap_or_default()
+                .iter()
+                .map(nav_virtual_tuple_to_json)
+                .collect()
+        } else {
+            net.nav_aspect_facts(oid, &asp.link_name, &asp.aspect_name)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&fid| net.fact(fid).map(|f| fact_record_to_json(net, f)))
+                .collect()
+        };
         aspect_entries.push(format!(
             "{{\"summary\":{},\"facts\":[{}]}}",
             aspect_summary_to_json(asp),
@@ -1098,6 +1104,7 @@ fn handle_nav_object(
         obj.is_nucleo,
         aspect_entries.join(",")
     ))
+    .with_revision_etag(ws.revision)
 }
 
 fn map_abrial_error(err: AbrialError) -> HttpResponse {

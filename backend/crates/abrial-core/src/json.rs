@@ -1,7 +1,7 @@
 use crate::ddl::LoadReport;
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::Value;
-use crate::nav::AspectSummary;
+use crate::nav::{AspectSummary, NavVirtualTuple};
 use crate::rules::TxReport;
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
@@ -543,13 +543,37 @@ pub fn tx_report_to_json(r: &TxReport) -> String {
 
 pub fn aspect_summary_to_json(a: &AspectSummary) -> String {
     format!(
-        "{{\"link_id\":{},\"link_name\":{},\"aspect_idx\":{},\"aspect_name\":{},\"aspect_type\":{},\"count\":{}}}",
+        "{{\"link_id\":{},\"link_name\":{},\"aspect_idx\":{},\"aspect_name\":{},\"aspect_type\":{},\"count\":{},\"is_virtual\":{}}}",
         a.link_id.get(),
         json_str(&a.link_name),
         a.aspect_idx,
         json_str(&a.aspect_name),
         json_str(a.aspect_type.as_str()),
-        a.count
+        a.count,
+        a.is_virtual
+    )
+}
+
+pub fn nav_virtual_tuple_to_json(t: &NavVirtualTuple) -> String {
+    let args: Vec<String> = t
+        .args
+        .iter()
+        .map(|a| {
+            format!(
+                "{{\"aspect\":{},\"object_id\":{},\"display\":{},\"class_name\":{}}}",
+                json_str(&a.aspect),
+                a.object_id.map(|o| o.get()).unwrap_or(0),
+                json_str(&a.display),
+                json_str(&a.class_name)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\":0,\"link_id\":{},\"relation\":{},\"arity\":{},\"args\":[{}],\"is_nucleo\":false,\"is_event\":false,\"is_virtual\":true}}",
+        t.link_id.get(),
+        json_str(&t.relation),
+        t.args.len(),
+        args.join(",")
     )
 }
 

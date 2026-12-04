@@ -307,3 +307,73 @@ fn stage5_etag_headers_and_isa_categ_sync_via_facts_endpoint() {
 
     srv.stop();
 }
+
+#[test]
+fn stage6_nav_endpoint_exposes_virtual_aspects_with_etag() {
+    let srv = spawn_server(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cors_origin: "*".to_string(),
+        static_dir: None,
+        load_demos: true,
+        roget_path: None,
+        data_dir: None,
+    })
+    .expect("spawn abrial-server");
+    let addr = srv.addr;
+
+    // Locate `Анна` in the `family` preset graph.
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        "/api/v1/kb/family/graph?search=%D0%90%D0%BD%D0%BD%D0%B0",
+        None,
+    );
+    assert_eq!(st, 200, "body={body}");
+    let g = parse_json(&body).unwrap();
+    let anna_id = g
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .find(|n| n.get("label").and_then(|v| v.as_str()) == Some("Анна"))
+        .and_then(|n| n.get("object_id"))
+        .and_then(|v| v.as_u64())
+        .expect("Анна node in family graph");
+
+    // Inspect `Анна` via `/nav/{id}` -> must include virtual aspect `Брат` (`is_virtual: true`, 2 rows) and `ETag`.
+    let (st, head, nav_body) = send_http(
+        addr,
+        "GET",
+        &format!("/api/v1/kb/family/nav/{anna_id}"),
+        None,
+    );
+    assert_eq!(st, 200, "nav={nav_body}");
+    assert!(head.contains("ETag: \"1\""), "head={head}");
+    let nav = parse_json(&nav_body).unwrap();
+    let aspects = nav.get("aspects").and_then(|v| v.as_array()).unwrap();
+    let virt_group = aspects
+        .iter()
+        .find(|g| {
+            g.get("summary")
+                .and_then(|s| s.get("link_name"))
+                .and_then(|v| v.as_str())
+                == Some("Брат")
+        })
+        .expect("virtual aspect Брат must appear in /nav/{anna_id}");
+    assert_eq!(
+        virt_group
+            .get("summary")
+            .and_then(|s| s.get("is_virtual"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let virt_facts = virt_group.get("facts").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(virt_facts.len(), 2);
+    assert_eq!(
+        virt_facts[0].get("is_virtual").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    srv.stop();
+}

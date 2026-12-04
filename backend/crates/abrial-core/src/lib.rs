@@ -17,7 +17,7 @@ pub use error::{AbrialError, AbrialResult};
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 pub use json::{parse_json, JsonValue};
-pub use nav::{AspectSummary, CursorPosition};
+pub use nav::{AspectSummary, CursorPosition, NavVirtualArg, NavVirtualTuple};
 pub use nucleo::NucleoIds;
 pub use primitives::PrimitiveOp;
 pub use rules::{RuleExecOptions, TxReport};

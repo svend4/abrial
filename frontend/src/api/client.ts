@@ -182,6 +182,7 @@ export interface FactRecord {
   args: FactArg[];
   is_nucleo: boolean;
   is_event: boolean;
+  is_virtual?: boolean;
 }
 
 export interface FactListResponse {
@@ -314,6 +315,7 @@ export interface AspectSummary {
   aspect_name: string;
   aspect_type: string;
   count: number;
+  is_virtual?: boolean;
 }
 
 export interface NavAspectGroup {

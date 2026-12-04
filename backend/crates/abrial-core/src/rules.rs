@@ -8,7 +8,9 @@ use crate::primitives::{
 use crate::storage::Network;
 use crate::tx::TxTraceEvent;
 use crate::vr::{QueryArg, QueryOptions};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+const MAX_UPDATES_PER_OBJECT: usize = 8;
 
 /// Configuration for transactional production rule execution (`rules.htm:151-216`).
 #[derive(Debug, Clone, Copy)]
@@ -46,19 +48,98 @@ struct Activation {
 }
 
 #[derive(Debug, Clone)]
+enum PendingWork {
+    /// Execute `actions[idx..]` of a rule alternative with its `env` at `depth`.
+    Actions {
+        actions: Vec<CondAtomAst>,
+        idx: usize,
+        env: RuleEnv,
+        depth: usize,
+    },
+    /// Satisfy a triggered rule activation (re-verify LHS, then try its `|` alternatives
+    /// against the full remaining transaction continuation).
+    Activation { act: Activation, depth: usize },
+}
+
+#[derive(Debug, Clone)]
 struct TxGuards {
-    /// `(link_id, uniq_aspect_idx, entity_obj_id)` locked in the active transaction branch.
-    touched_slots: HashSet<(ObjectId, usize, ObjectId)>,
-    /// Value objects mutated in the active transaction branch (prevents ping-pong overwrites).
-    touched_values: HashSet<ObjectId>,
+    /// Root user-asserted `(link_id, uniq_aspect_idx, entity_obj_id)` slots that rules may NOT revert/overwrite.
+    root_slots: HashSet<(ObjectId, usize, ObjectId)>,
+    /// Root user-mutated `Value` `ObjectId`s that rules may NOT revert/overwrite.
+    root_values: HashSet<ObjectId>,
+    /// Visited scalar values per mutated `Value` object in this branch: prevents ping-pong cycles
+    /// (`10 -> 15 -> 10`) while allowing monotonic multi-updates in diamond DAGs (`W1 -> {W2, W3} -> W4`).
+    value_history: HashMap<ObjectId, Vec<Value>>,
+    /// Visited argument tuples per mutated `UNIQ` slot in this branch.
+    slot_history: HashMap<(ObjectId, usize, ObjectId), Vec<Vec<ObjectId>>>,
 }
 
 impl TxGuards {
     fn new() -> Self {
         Self {
-            touched_slots: HashSet::new(),
-            touched_values: HashSet::new(),
+            root_slots: HashSet::new(),
+            root_values: HashSet::new(),
+            value_history: HashMap::new(),
+            slot_history: HashMap::new(),
         }
+    }
+
+    fn can_mutate_value(&self, net: &Network, val_oid: ObjectId, new_val: &Value) -> bool {
+        if self.root_values.contains(&val_oid) {
+            return false;
+        }
+        if let Some(inc) = net.obj_facts.get(&val_oid) {
+            for &(fid, _) in inc {
+                if is_fact_root_locked(net, fid, self) {
+                    return false;
+                }
+            }
+        }
+        if let Some(hist) = self.value_history.get(&val_oid) {
+            if hist.len() >= MAX_UPDATES_PER_OBJECT {
+                return false;
+            }
+            if hist.iter().any(|v| values_equal(v, new_val)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_value_mutation(&mut self, val_oid: ObjectId, old_val: Value, new_val: Value) {
+        let hist = self
+            .value_history
+            .entry(val_oid)
+            .or_insert_with(|| vec![old_val]);
+        hist.push(new_val);
+    }
+
+    fn can_replace_slot(&self, key: (ObjectId, usize, ObjectId), new_args: &[ObjectId]) -> bool {
+        if self.root_slots.contains(&key) {
+            return false;
+        }
+        if let Some(hist) = self.slot_history.get(&key) {
+            if hist.len() >= MAX_UPDATES_PER_OBJECT {
+                return false;
+            }
+            if hist.iter().any(|args| args.as_slice() == new_args) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_slot_replacement(
+        &mut self,
+        key: (ObjectId, usize, ObjectId),
+        old_args: Vec<ObjectId>,
+        new_args: Vec<ObjectId>,
+    ) {
+        let hist = self
+            .slot_history
+            .entry(key)
+            .or_insert_with(|| vec![old_args]);
+        hist.push(new_args);
     }
 }
 
@@ -116,22 +197,14 @@ impl RuleRunner {
         Ok(())
     }
 
-    /// Triggers all rules whose LHS contains `fact.link_id`, running full transactional backtracking
-    /// across both rule alternatives (`|`) and downstream triggered activations (`rules.htm:178-202`).
-    fn trigger_fact(
+    /// Collects all rule activations matching `fid` using predicate indexing (no full-DB rule scan).
+    fn collect_fact_activations(
         &mut self,
         net: &mut Network,
         fid: FactId,
-        guards: &TxGuards,
-        depth: usize,
-    ) -> AbrialResult<Option<TxGuards>> {
-        self.tick()?;
-        if depth > self.options.max_depth {
-            return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
-        }
-
+    ) -> AbrialResult<Vec<Activation>> {
         let Some(fact) = net.fact(fid).cloned() else {
-            return Ok(Some(guards.clone()));
+            return Ok(Vec::new());
         };
         let rule_ids: Vec<ObjectId> = net
             .rules_by_predicate
@@ -139,10 +212,9 @@ impl RuleRunner {
             .cloned()
             .unwrap_or_default();
         if rule_ids.is_empty() {
-            return Ok(Some(guards.clone()));
+            return Ok(Vec::new());
         }
 
-        // Collect all rule activations matching this triggering fact (predicate-indexed; no full-DB rule scan).
         let mut activations = Vec::new();
         for rid in rule_ids {
             let Some(rdef) = net.rules.get(&rid).cloned() else {
@@ -158,7 +230,7 @@ impl RuleRunner {
                     continue;
                 }
                 if let Some(seed_env) = unify_atom_with_fact(net, atom, &fact.args) {
-                    // Solve all remaining LHS atoms around the bound triggering atom.
+                    // Solve all remaining LHS atoms around the bound triggering atom using dynamic ordering.
                     let remaining: Vec<CondAtomAst> = rdef
                         .ast
                         .lhs
@@ -167,7 +239,7 @@ impl RuleRunner {
                         .filter_map(|(i, a)| if i != atom_idx { Some(a.clone()) } else { None })
                         .collect();
                     let sp_probe = net.savepoint();
-                    let envs = self.match_lhs_atoms(net, &remaining, 0, seed_env)?;
+                    let envs = self.match_lhs_pending(net, &remaining, seed_env)?;
                     if envs.is_empty() {
                         net.rollback_to(sp_probe);
                     }
@@ -181,152 +253,206 @@ impl RuleRunner {
                 }
             }
         }
-
-        if activations.is_empty() {
-            return Ok(Some(guards.clone()));
-        }
-
-        self.run_activations(net, &activations, 0, guards, depth)
+        Ok(activations)
     }
 
-    /// Recursively satisfies `activations[idx..]` so that a downstream failure backtracks into
-    /// the next `|` alternative of an earlier activation.
-    fn run_activations(
+    /// Runs a transaction from one or more root facts using a unified `PendingWork` continuation
+    /// queue so any downstream failure backtracks cleanly across nested child rule `|` alternatives
+    /// (`rules.htm:178-202`).
+    fn trigger_facts(
         &mut self,
         net: &mut Network,
-        activations: &[Activation],
-        idx: usize,
+        fids: &[FactId],
         guards: &TxGuards,
         depth: usize,
     ) -> AbrialResult<Option<TxGuards>> {
-        self.tick()?;
-        if idx >= activations.len() {
-            return Ok(Some(guards.clone()));
+        let mut queue = VecDeque::new();
+        for &fid in fids {
+            let acts = self.collect_fact_activations(net, fid)?;
+            for act in acts {
+                queue.push_back(PendingWork::Activation { act, depth });
+            }
         }
+        self.run_work(net, queue, guards)
+    }
 
-        let act = &activations[idx];
-        let Some(rdef) = net.rules.get(&act.rule_id).cloned() else {
-            return self.run_activations(net, activations, idx + 1, guards, depth);
+    /// Continuation-based transactional work executor providing true deep backtracking across
+    /// chained rule activations and RHS action sequences (`rules.htm:178-202`).
+    fn run_work(
+        &mut self,
+        net: &mut Network,
+        mut queue: VecDeque<PendingWork>,
+        guards: &TxGuards,
+    ) -> AbrialResult<Option<TxGuards>> {
+        self.tick()?;
+        let Some(work) = queue.pop_front() else {
+            return Ok(Some(guards.clone()));
         };
 
-        // Re-verify LHS still holds in the current state (an earlier activation may have resolved the violation,
-        // e.g., `Rule3` after `Rule1`/`Rule2` already fixed `End`!). Roll back probe savepoint so no temp objects leak.
-        let sp_verify = net.savepoint();
-        let still_holds = !self
-            .match_lhs_atoms(net, &rdef.ast.lhs, 0, act.env.clone())?
-            .is_empty();
-        net.rollback_to(sp_verify);
-        if !still_holds {
-            return self.run_activations(net, activations, idx + 1, guards, depth);
-        }
-
-        for (alt_idx, alt_actions) in rdef.ast.alternatives.iter().enumerate() {
-            let sp = net.savepoint();
-            let branch_guards = guards.clone();
-            let env_map: BTreeMap<String, String> = act
-                .env
-                .iter()
-                .map(|(k, &oid)| (k.clone(), net.display_object(oid)))
-                .collect();
-            let line = format!(
-                "[d={depth}] try {} alt #{}/{} ({})",
-                act.rule_name,
-                alt_idx + 1,
-                rdef.ast.alternatives.len(),
-                format_env(net, &act.env)
-            );
-            self.push_event(
-                depth,
-                "try_rule",
-                Some(act.rule_name.clone()),
-                Some(alt_idx + 1),
-                Some(rdef.ast.alternatives.len()),
-                env_map.clone(),
-                format!(
-                    "Try {} branch #{}/{}",
-                    act.rule_name,
-                    alt_idx + 1,
-                    rdef.ast.alternatives.len()
-                ),
-                Some(line),
-            );
-
-            if let Some(after_alt_guards) = self.exec_actions(
-                net,
-                alt_actions,
-                0,
-                act.env.clone(),
-                &branch_guards,
-                depth + 1,
-            )? {
-                // Continue to remaining activations; if any later activation fails, backtrack to next `|` here!
-                if let Some(final_guards) =
-                    self.run_activations(net, activations, idx + 1, &after_alt_guards, depth)?
-                {
-                    return Ok(Some(final_guards));
+        match work {
+            PendingWork::Activation { act, depth } => {
+                if depth > self.options.max_depth {
+                    return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
                 }
-            }
+                let Some(rdef) = net.rules.get(&act.rule_id).cloned() else {
+                    return self.run_work(net, queue, guards);
+                };
 
-            net.rollback_to(sp);
-            let bt_line = format!(
-                "[d={depth}] backtrack {} alt #{}",
-                act.rule_name,
-                alt_idx + 1
-            );
-            let detail = if self.last_failure.is_empty() {
-                format!(
-                    "Backtrack {} branch #{}/{}",
+                // Re-verify LHS still holds in the current state (an earlier activation may have
+                // resolved the violation, e.g. `Rule3` after `Rule1`/`Rule2` already fixed `End`!).
+                let sp_verify = net.savepoint();
+                let verified = self.match_lhs_pending(net, &rdef.ast.lhs, act.env.clone())?;
+                let Some(fresh_env) = verified.into_iter().next() else {
+                    net.rollback_to(sp_verify);
+                    return self.run_work(net, queue, guards);
+                };
+
+                for (alt_idx, alt_actions) in rdef.ast.alternatives.iter().enumerate() {
+                    let sp = net.savepoint();
+                    let branch_guards = guards.clone();
+                    let env_map: BTreeMap<String, String> = fresh_env
+                        .iter()
+                        .map(|(k, &oid)| (k.clone(), net.display_object(oid)))
+                        .collect();
+                    let line = format!(
+                        "[d={depth}] try {} alt #{}/{} ({})",
+                        act.rule_name,
+                        alt_idx + 1,
+                        rdef.ast.alternatives.len(),
+                        format_env(net, &fresh_env)
+                    );
+                    self.push_event(
+                        depth,
+                        "try_rule",
+                        Some(act.rule_name.clone()),
+                        Some(alt_idx + 1),
+                        Some(rdef.ast.alternatives.len()),
+                        env_map.clone(),
+                        format!(
+                            "Try {} branch #{}/{}",
+                            act.rule_name,
+                            alt_idx + 1,
+                            rdef.ast.alternatives.len()
+                        ),
+                        Some(line),
+                    );
+
+                    // Push this branch's actions onto a clone of the FULL remaining continuation queue.
+                    // If ANY later action or sibling/child activation fails, we backtrack right here!
+                    let mut branch_queue = queue.clone();
+                    branch_queue.push_front(PendingWork::Actions {
+                        actions: alt_actions.clone(),
+                        idx: 0,
+                        env: fresh_env.clone(),
+                        depth: depth + 1,
+                    });
+
+                    if let Some(final_guards) = self.run_work(net, branch_queue, &branch_guards)? {
+                        return Ok(Some(final_guards));
+                    }
+
+                    net.rollback_to(sp);
+                    let bt_line = format!(
+                        "[d={depth}] backtrack {} alt #{}",
+                        act.rule_name,
+                        alt_idx + 1
+                    );
+                    let detail = if self.last_failure.is_empty() {
+                        format!(
+                            "Backtrack {} branch #{}/{}",
+                            act.rule_name,
+                            alt_idx + 1,
+                            rdef.ast.alternatives.len()
+                        )
+                    } else {
+                        format!(
+                            "Backtrack {} branch #{}/{}: {}",
+                            act.rule_name,
+                            alt_idx + 1,
+                            rdef.ast.alternatives.len(),
+                            self.last_failure
+                        )
+                    };
+                    self.push_event(
+                        depth,
+                        "backtrack",
+                        Some(act.rule_name.clone()),
+                        Some(alt_idx + 1),
+                        Some(rdef.ast.alternatives.len()),
+                        env_map,
+                        detail,
+                        Some(bt_line),
+                    );
+                }
+
+                net.rollback_to(sp_verify);
+                self.last_failure = format!(
+                    "rule '{}' failed all {} alternative(s) for ({})",
                     act.rule_name,
-                    alt_idx + 1,
-                    rdef.ast.alternatives.len()
-                )
-            } else {
-                format!(
-                    "Backtrack {} branch #{}/{}: {}",
-                    act.rule_name,
-                    alt_idx + 1,
                     rdef.ast.alternatives.len(),
-                    self.last_failure
-                )
-            };
-            self.push_event(
+                    format_env(net, &act.env)
+                );
+                Ok(None)
+            }
+            PendingWork::Actions {
+                actions,
+                idx,
+                mut env,
                 depth,
-                "backtrack",
-                Some(act.rule_name.clone()),
-                Some(alt_idx + 1),
-                Some(rdef.ast.alternatives.len()),
-                env_map,
-                detail,
-                Some(bt_line),
-            );
-        }
+            } => {
+                if depth > self.options.max_depth {
+                    return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
+                }
+                if idx >= actions.len() {
+                    return self.run_work(net, queue, guards);
+                }
 
-        self.last_failure = format!(
-            "rule '{}' failed all {} alternative(s) for ({})",
-            act.rule_name,
-            rdef.ast.alternatives.len(),
-            format_env(net, &act.env)
-        );
-        Ok(None)
+                let atom = actions[idx].clone();
+                let Some((next_guards, triggered_fids)) =
+                    self.exec_single_action(net, &atom, &mut env, guards, depth)?
+                else {
+                    return Ok(None);
+                };
+
+                // Queue remaining actions of this rule alternative first, then prepend newly
+                // triggered child activations in front so child rules run before `actions[idx+1]`
+                // while keeping all choice points live for deep backtracking!
+                if idx + 1 < actions.len() {
+                    queue.push_front(PendingWork::Actions {
+                        actions,
+                        idx: idx + 1,
+                        env,
+                        depth,
+                    });
+                }
+
+                if !triggered_fids.is_empty() {
+                    let mut child_acts = Vec::new();
+                    for tfid in triggered_fids {
+                        child_acts.extend(self.collect_fact_activations(net, tfid)?);
+                    }
+                    for cact in child_acts.into_iter().rev() {
+                        queue.push_front(PendingWork::Activation {
+                            act: cact,
+                            depth: depth + 1,
+                        });
+                    }
+                }
+
+                self.run_work(net, queue, &next_guards)
+            }
+        }
     }
 
-    /// Executes an ordered sequence of RHS actions in one rule alternative (`rules.htm:85-93`).
-    fn exec_actions(
+    /// Executes one RHS action atom (`rules.htm:85-93`), returning updated guards and any triggered facts.
+    fn exec_single_action(
         &mut self,
         net: &mut Network,
-        actions: &[CondAtomAst],
-        idx: usize,
-        mut env: RuleEnv,
+        atom: &CondAtomAst,
+        env: &mut RuleEnv,
         guards: &TxGuards,
         depth: usize,
-    ) -> AbrialResult<Option<TxGuards>> {
-        self.tick()?;
-        if idx >= actions.len() {
-            return Ok(Some(guards.clone()));
-        }
-
-        let atom = &actions[idx];
-
+    ) -> AbrialResult<Option<(TxGuards, Vec<FactId>)>> {
         // 1. Built-in primitive action (`INT`, `ADD`, `SUB`, `MUL`, `DIV`, `CAT`, `GT`, `LE`, `LET`, `SET`, ...)
         if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
             if atom.quantifier == Quantifier::Neg {
@@ -338,29 +464,22 @@ impl RuleRunner {
                 if ok {
                     self.last_failure = format!(
                         "negated primitive ~{} failed at depth {depth}",
-                        format_cond_atom(net, atom, &env)
+                        format_cond_atom(net, atom, env)
                     );
                     return Ok(None);
                 }
-                return self.exec_actions(net, actions, idx + 1, env, guards, depth);
+                return Ok(Some((guards.clone(), Vec::new())));
             }
             let (ok, new_guards, triggered_facts) =
-                self.exec_primitive_action(net, op, atom, &mut env, guards, true)?;
+                self.exec_primitive_action(net, op, atom, env, guards, true)?;
             if !ok {
                 self.last_failure = format!(
                     "primitive {} failed at depth {depth}",
-                    format_cond_atom(net, atom, &env)
+                    format_cond_atom(net, atom, env)
                 );
                 return Ok(None);
             }
-            let mut cur_guards = new_guards;
-            for tfid in triggered_facts {
-                match self.trigger_fact(net, tfid, &cur_guards, depth + 1)? {
-                    Some(g) => cur_guards = g,
-                    None => return Ok(None),
-                }
-            }
-            return self.exec_actions(net, actions, idx + 1, env, &cur_guards, depth);
+            return Ok(Some((new_guards, triggered_facts)));
         }
 
         // 2. Database fact or transient Event action
@@ -382,7 +501,7 @@ impl RuleRunner {
         let mut resolved_args = Vec::with_capacity(atom.args.len());
         for (i, term) in atom.args.iter().enumerate() {
             let dom_cls = ldef.aspects[i].form.domain_class;
-            let oid = resolve_rule_term_mut(net, term, dom_cls, &env)?;
+            let oid = resolve_rule_term_mut(net, term, dom_cls, env)?;
             resolved_args.push(oid);
         }
 
@@ -402,7 +521,7 @@ impl RuleRunner {
                     Some(format!("[d={depth}] retract {fact_text}")),
                 );
             }
-            return self.exec_actions(net, actions, idx + 1, env, guards, depth);
+            return Ok(Some((guards.clone(), Vec::new())));
         }
 
         // Transient Event action (`rules.htm:92-93`, e.g., `IsLen`, `DoLess`):
@@ -419,16 +538,13 @@ impl RuleRunner {
                 fact_text.clone(),
                 Some(format!("[d={depth}] event {fact_text}")),
             );
-            let Some(after_ev) = self.trigger_fact(net, ev_fid, guards, depth + 1)? else {
-                return Ok(None);
-            };
-            return self.exec_actions(net, actions, idx + 1, env, &after_ev, depth);
+            return Ok(Some((guards.clone(), vec![ev_fid])));
         }
 
         // REAL link action: handle idempotent match, UNIQ slot update/conflict, or fresh insert.
         if net.find_matching_fact(link_id, &resolved_args).is_some() {
             // Exact fact already holds — no-op.
-            return self.exec_actions(net, actions, idx + 1, env, guards, depth);
+            return Ok(Some((guards.clone(), Vec::new())));
         }
 
         let mut cur_guards = guards.clone();
@@ -448,41 +564,24 @@ impl RuleRunner {
         }
 
         let triggered_fid = if let Some((u_idx, entity_id, old_fid)) = uniq_collision {
-            // Conflict if this UNIQ slot was already set/modified in the active transaction branch!
-            if cur_guards
-                .touched_slots
-                .contains(&(link_id, u_idx, entity_id))
-            {
-                self.last_failure = format!(
-                    "UNIQ conflict on '{}.{}' for {} (already modified in active transaction)",
-                    ldef.name,
-                    ldef.aspects[u_idx].name,
-                    net.display_object(entity_id)
-                );
-                return Ok(None);
-            }
-            // Update value slots in-place when replacing a functional `Entity -> Value` fact,
-            // otherwise retract old and assert new.
+            let slot_key = (link_id, u_idx, entity_id);
             let old_fact = net.facts[&old_fid].clone();
             let mut updated_in_place = false;
             if old_fact.args.len() == 2 && u_idx == 0 {
                 let target_oid = old_fact.args[1];
                 if let Some(new_val) = net.object(resolved_args[1]).and_then(|o| o.value.clone()) {
-                    if net
-                        .object(target_oid)
-                        .and_then(|o| o.value.as_ref())
-                        .is_some()
-                    {
-                        if cur_guards.touched_values.contains(&target_oid) {
+                    if let Some(cur_val) = net.object(target_oid).and_then(|o| o.value.clone()) {
+                        if !cur_guards.can_mutate_value(net, target_oid, &new_val) {
                             self.last_failure = format!(
-                                "value conflict on {} (already mutated in active transaction)",
-                                net.display_object(target_oid)
+                                "value conflict on '{}.{}' for {} (root-locked or cyclic update)",
+                                ldef.name,
+                                ldef.aspects[u_idx].name,
+                                net.display_object(entity_id)
                             );
                             return Ok(None);
                         }
-                        net.set_object_value(target_oid, new_val)?;
-                        cur_guards.touched_values.insert(target_oid);
-                        cur_guards.touched_slots.insert((link_id, u_idx, entity_id));
+                        net.set_object_value(target_oid, new_val.clone())?;
+                        cur_guards.record_value_mutation(target_oid, cur_val, new_val);
                         updated_in_place = true;
                     }
                 }
@@ -501,6 +600,15 @@ impl RuleRunner {
                 );
                 old_fid
             } else {
+                if !cur_guards.can_replace_slot(slot_key, &resolved_args) {
+                    self.last_failure = format!(
+                        "UNIQ conflict on '{}.{}' for {} (root-locked or cyclic update)",
+                        ldef.name,
+                        ldef.aspects[u_idx].name,
+                        net.display_object(entity_id)
+                    );
+                    return Ok(None);
+                }
                 net.retract_fact_internal(old_fid, false)?;
                 let new_fid = match net.assert_fact(link_id, resolved_args.clone()) {
                     Ok(fid) => fid,
@@ -509,7 +617,7 @@ impl RuleRunner {
                         return Ok(None);
                     }
                 };
-                mark_fact_uniq_slots(net, new_fid, &mut cur_guards);
+                cur_guards.record_slot_replacement(slot_key, old_fact.args, resolved_args);
                 let fact_text = format_fact_str(net, new_fid);
                 self.push_event(
                     depth,
@@ -531,7 +639,6 @@ impl RuleRunner {
                     return Ok(None);
                 }
             };
-            mark_fact_uniq_slots(net, new_fid, &mut cur_guards);
             let fact_text = format_fact_str(net, new_fid);
             self.push_event(
                 depth,
@@ -546,11 +653,7 @@ impl RuleRunner {
             new_fid
         };
 
-        let Some(after_trigger) = self.trigger_fact(net, triggered_fid, &cur_guards, depth + 1)?
-        else {
-            return Ok(None);
-        };
-        self.exec_actions(net, actions, idx + 1, env, &after_trigger, depth)
+        Ok(Some((cur_guards, vec![triggered_fid])))
     }
 
     fn exec_primitive_action(
@@ -651,15 +754,12 @@ impl RuleRunner {
                 env.insert(var.to_string(), tid);
                 return Ok((true, next_guards, Vec::new()));
             }
-            if incident > 0 && next_guards.touched_values.contains(&lhs_oid) {
+            if incident > 0 && !next_guards.can_mutate_value(net, lhs_oid, &updated) {
                 return Ok((false, next_guards, Vec::new()));
             }
-            let affected = net.set_object_value(lhs_oid, updated)?;
+            let affected = net.set_object_value(lhs_oid, updated.clone())?;
             if !affected.is_empty() {
-                next_guards.touched_values.insert(lhs_oid);
-                for &fid in &affected {
-                    mark_fact_uniq_slots(net, fid, &mut next_guards);
-                }
+                next_guards.record_value_mutation(lhs_oid, lv, updated);
             }
             return Ok((true, next_guards, affected));
         }
@@ -696,26 +796,15 @@ impl RuleRunner {
             if values_equal(&cur_val, &coerced) {
                 return Ok((true, next_guards, Vec::new()));
             }
-            if next_guards.touched_values.contains(&lhs_oid) {
+            if !next_guards.can_mutate_value(net, lhs_oid, &coerced) {
                 self.last_failure = format!(
-                    "LET conflict: value {} already mutated in active transaction",
+                    "LET conflict: value {} root-locked or cyclic in active transaction",
                     net.display_object(lhs_oid)
                 );
                 return Ok((false, next_guards, Vec::new()));
             }
-            // Also check if the owning fact's UNIQ slot is already locked.
-            if let Some(inc) = net.obj_facts.get(&lhs_oid) {
-                for &(fid, _) in inc {
-                    if is_fact_uniq_locked(net, fid, &next_guards) {
-                        return Ok((false, next_guards, Vec::new()));
-                    }
-                }
-            }
-            let affected = net.set_object_value(lhs_oid, coerced)?;
-            next_guards.touched_values.insert(lhs_oid);
-            for &fid in &affected {
-                mark_fact_uniq_slots(net, fid, &mut next_guards);
-            }
+            let affected = net.set_object_value(lhs_oid, coerced.clone())?;
+            next_guards.record_value_mutation(lhs_oid, cur_val, coerced);
             // `LET` triggers network re-verification; `SET` mutates directly without triggering (`vr.htm:418-429`).
             let triggers = if op == PrimitiveOp::Let {
                 affected
@@ -728,21 +817,183 @@ impl RuleRunner {
         Ok((false, next_guards, Vec::new()))
     }
 
-    /// Evaluates remaining LHS conditions of a rule (supports REAL links, VR associations, EVENTs,
-    /// built-in primitives like `INT`/`ADD`/`SUB`/`NE` in `Rule3`, and `~` negation).
-    fn match_lhs_atoms(
+    fn is_lhs_term_bound(term: &TermAst, env: &RuleEnv) -> bool {
+        match term {
+            TermAst::Int(_) | TermAst::Num(_) | TermAst::Str(_) | TermAst::StructId(_) => true,
+            TermAst::Ident {
+                path,
+                class_qualifier,
+            } => {
+                if class_qualifier.is_some() || path.len() > 1 {
+                    return true;
+                }
+                let ident = &path[0];
+                ident != "_" && env.contains_key(ident)
+            }
+        }
+    }
+
+    /// Scores readiness of a rule LHS atom under current `env` for dynamic adjacency ordering
+    /// (`rules.htm:170-177`). Avoids full-table scans like `Beg(W2, B)` in `Rule4`.
+    fn lhs_atom_priority(net: &Network, atom: &CondAtomAst, env: &RuleEnv) -> u32 {
+        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
+            if atom.args.len() != 2 {
+                return 1;
+            }
+            let lhs_b = Self::is_lhs_term_bound(&atom.args[0], env);
+            let rhs_b = Self::is_lhs_term_bound(&atom.args[1], env);
+            if op.is_comparison() {
+                return if lhs_b && rhs_b { 100 } else { 0 };
+            }
+            if op.is_mutating_arith_or_cat() {
+                return if lhs_b && rhs_b { 95 } else { 0 };
+            }
+            if op.is_constructor_or_converter() || op == PrimitiveOp::Name {
+                return if rhs_b { 92 } else { 0 };
+            }
+            return if rhs_b { 90 } else { 0 };
+        }
+
+        let Some(lid) = net.link_id(&atom.rel_name) else {
+            return 1;
+        };
+        let ldef = &net.links[&lid];
+        let total = atom.args.len();
+        let bound_count = atom
+            .args
+            .iter()
+            .filter(|t| Self::is_lhs_term_bound(t, env))
+            .count();
+
+        let base = match ldef.ltype {
+            LinkType::Real | LinkType::Event => {
+                if bound_count == total {
+                    98
+                } else if bound_count > 0 {
+                    70 + (bound_count as u32).min(10)
+                } else {
+                    20
+                }
+            }
+            LinkType::Virt => {
+                let mut sources_ok = true;
+                let mut bound_non_target = 0usize;
+                for (asp, term) in ldef.aspects.iter().zip(atom.args.iter()) {
+                    let b = Self::is_lhs_term_bound(term, env);
+                    if asp.form.is_source && !b {
+                        sources_ok = false;
+                        break;
+                    }
+                    if asp.form.aspect_type != AspectType::Target && b {
+                        bound_non_target += 1;
+                    }
+                }
+                if !sources_ok || bound_non_target == 0 {
+                    0
+                } else {
+                    60 + (bound_non_target as u32).min(10)
+                }
+            }
+            LinkType::Prim => 1,
+        };
+
+        match atom.quantifier {
+            Quantifier::None => base,
+            Quantifier::Once => {
+                if base == 0 {
+                    0
+                } else {
+                    base.min(50)
+                }
+            }
+            Quantifier::Neg => {
+                if base == 0 {
+                    0
+                } else if bound_count == total {
+                    85
+                } else {
+                    15
+                }
+            }
+            Quantifier::Rep => base.min(55),
+        }
+    }
+
+    fn lhs_atom_mutated_var(atom: &CondAtomAst) -> Option<&str> {
+        let op = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len())?;
+        if op.is_mutating_arith_or_cat()
+            || op.is_constructor_or_converter()
+            || matches!(op, PrimitiveOp::Let | PrimitiveOp::Set | PrimitiveOp::Name)
+        {
+            return atom
+                .args
+                .first()
+                .and_then(|t| t.simple_ident())
+                .filter(|&v| v != "_");
+        }
+        None
+    }
+
+    fn has_earlier_lhs_hazard(pending: &[CondAtomAst], idx: usize, env: &RuleEnv) -> bool {
+        let atom = &pending[idx];
+        let init_var = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len())
+            .filter(|op| matches!(op, PrimitiveOp::Int | PrimitiveOp::Num | PrimitiveOp::Str))
+            .and_then(|_| atom.args.first().and_then(|t| t.simple_ident()))
+            .filter(|&v| v != "_" && !env.contains_key(v));
+
+        for earlier in &pending[..idx] {
+            if let Some(mutated) = Self::lhs_atom_mutated_var(earlier) {
+                if init_var == Some(mutated) {
+                    continue;
+                }
+                if atom.args.iter().any(|t| t.simple_ident() == Some(mutated)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn pick_next_lhs_atom(net: &Network, pending: &[CondAtomAst], env: &RuleEnv) -> usize {
+        let mut best_idx = 0usize;
+        let mut best_prio = if Self::has_earlier_lhs_hazard(pending, 0, env) {
+            0
+        } else {
+            Self::lhs_atom_priority(net, &pending[0], env)
+        };
+        for (i, atom) in pending.iter().enumerate().skip(1) {
+            let p = if Self::has_earlier_lhs_hazard(pending, i, env) {
+                0
+            } else {
+                Self::lhs_atom_priority(net, atom, env)
+            };
+            if p > best_prio {
+                best_prio = p;
+                best_idx = i;
+            }
+        }
+        best_idx
+    }
+
+    /// Evaluates remaining LHS conditions of a rule using dynamic bound-first scheduling
+    /// (supports REAL links, VR associations, EVENTs, primitives like `Rule3`, `~`, and `^`).
+    fn match_lhs_pending(
         &mut self,
         net: &mut Network,
-        atoms: &[CondAtomAst],
-        idx: usize,
+        pending: &[CondAtomAst],
         env: RuleEnv,
     ) -> AbrialResult<Vec<RuleEnv>> {
         self.tick()?;
-        if idx >= atoms.len() {
+        if pending.is_empty() {
             return Ok(vec![env]);
         }
 
-        let atom = &atoms[idx];
+        let pick = Self::pick_next_lhs_atom(net, pending, &env);
+        let atom = &pending[pick];
+        let mut rest_pending = Vec::with_capacity(pending.len() - 1);
+        rest_pending.extend_from_slice(&pending[..pick]);
+        rest_pending.extend_from_slice(&pending[pick + 1..]);
+
         // Handle `~` negation in LHS (`ddl.htm:744-749`).
         if atom.quantifier == Quantifier::Neg {
             let mut plain = atom.clone();
@@ -751,7 +1002,7 @@ impl RuleRunner {
             let sub = self.match_lhs_single(net, &plain, env.clone())?;
             net.rollback_to(sp);
             if sub.is_empty() {
-                return self.match_lhs_atoms(net, atoms, idx + 1, env);
+                return self.match_lhs_pending(net, &rest_pending, env);
             }
             return Ok(Vec::new());
         }
@@ -762,7 +1013,7 @@ impl RuleRunner {
             plain.quantifier = Quantifier::None;
             let sub = self.match_lhs_single(net, &plain, env)?;
             if let Some(first_env) = sub.into_iter().next() {
-                return self.match_lhs_atoms(net, atoms, idx + 1, first_env);
+                return self.match_lhs_pending(net, &rest_pending, first_env);
             }
             return Ok(Vec::new());
         }
@@ -771,7 +1022,7 @@ impl RuleRunner {
         let mut results = Vec::new();
         for nenv in next_envs {
             let sp_branch = net.savepoint();
-            let sub = self.match_lhs_atoms(net, atoms, idx + 1, nenv)?;
+            let sub = self.match_lhs_pending(net, &rest_pending, nenv)?;
             if sub.is_empty() {
                 net.rollback_to(sp_branch);
             } else {
@@ -1017,26 +1268,26 @@ fn resolve_rule_term_mut(
     }
 }
 
-fn mark_fact_uniq_slots(net: &Network, fid: FactId, guards: &mut TxGuards) {
+fn mark_fact_root_slots(net: &Network, fid: FactId, guards: &mut TxGuards) {
     if let Some(fact) = net.fact(fid) {
         if let Some(ldef) = net.link_def(fact.link_id) {
             for (i, (&oid, asp)) in fact.args.iter().zip(ldef.aspects.iter()).enumerate() {
                 if asp.form.aspect_type == AspectType::Uniq
                     && net.object(oid).and_then(|o| o.value.as_ref()).is_none()
                 {
-                    guards.touched_slots.insert((fact.link_id, i, oid));
+                    guards.root_slots.insert((fact.link_id, i, oid));
                 }
             }
         }
     }
 }
 
-fn is_fact_uniq_locked(net: &Network, fid: FactId, guards: &TxGuards) -> bool {
+fn is_fact_root_locked(net: &Network, fid: FactId, guards: &TxGuards) -> bool {
     if let Some(fact) = net.fact(fid) {
         if let Some(ldef) = net.link_def(fact.link_id) {
             for (i, (&oid, asp)) in fact.args.iter().zip(ldef.aspects.iter()).enumerate() {
                 if asp.form.aspect_type == AspectType::Uniq
-                    && guards.touched_slots.contains(&(fact.link_id, i, oid))
+                    && guards.root_slots.contains(&(fact.link_id, i, oid))
                 {
                     return true;
                 }
@@ -1123,7 +1374,7 @@ impl Network {
                             .is_some()
                         {
                             self.set_object_value(old_val_oid, new_val)?;
-                            guards.touched_values.insert(old_val_oid);
+                            guards.root_values.insert(old_val_oid);
                             updated_existing = Some(old_fid);
                         }
                     }
@@ -1142,7 +1393,7 @@ impl Network {
             }
         };
 
-        mark_fact_uniq_slots(self, fid, &mut guards);
+        mark_fact_root_slots(self, fid, &mut guards);
         let root_text = format_fact_str(self, fid);
         runner.push_event(
             0,
@@ -1155,7 +1406,7 @@ impl Network {
             Some(format!("[root] {root_text}")),
         );
 
-        match runner.trigger_fact(self, fid, &guards, 0) {
+        match runner.trigger_facts(self, &[fid], &guards, 0) {
             Ok(Some(_)) => {
                 self.commit_transaction()?;
                 runner.push_event(
@@ -1235,7 +1486,7 @@ impl Network {
             Some(format!("[root event] {ev_text}")),
         );
 
-        match runner.trigger_fact(self, ev_fid, &guards, 0) {
+        match runner.trigger_facts(self, &[ev_fid], &guards, 0) {
             Ok(Some(_)) => {
                 self.commit_transaction()?;
                 runner.push_event(
@@ -1302,9 +1553,9 @@ impl Network {
                 return Err(e);
             }
         };
-        guards.touched_values.insert(obj_id);
+        guards.root_values.insert(obj_id);
         for &fid in &affected {
-            mark_fact_uniq_slots(self, fid, &mut guards);
+            mark_fact_root_slots(self, fid, &mut guards);
             let upd_text = format_fact_str(self, fid);
             runner.push_event(
                 0,
@@ -1318,37 +1569,34 @@ impl Network {
             );
         }
 
-        let mut cur_guards = guards;
-        for fid in affected {
-            match runner.trigger_fact(self, fid, &cur_guards, 0) {
-                Ok(Some(g)) => cur_guards = g,
-                Ok(None) => {
-                    self.abort_transaction(root_sp);
-                    let reason = if runner.last_failure.is_empty() {
-                        "rule constraints could not be satisfied".to_string()
-                    } else {
-                        runner.last_failure.clone()
-                    };
-                    runner.push_event(
-                        0,
-                        "rollback",
-                        None,
-                        None,
-                        None,
-                        BTreeMap::new(),
-                        reason.clone(),
-                        None,
-                    );
-                    return Err(AbrialError::TransactionRollback {
-                        reason,
-                        trace: runner.trace,
-                        events: runner.events,
-                    });
-                }
-                Err(e) => {
-                    self.abort_transaction(root_sp);
-                    return Err(e);
-                }
+        match runner.trigger_facts(self, &affected, &guards, 0) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.abort_transaction(root_sp);
+                let reason = if runner.last_failure.is_empty() {
+                    "rule constraints could not be satisfied".to_string()
+                } else {
+                    runner.last_failure.clone()
+                };
+                runner.push_event(
+                    0,
+                    "rollback",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    reason.clone(),
+                    None,
+                );
+                return Err(AbrialError::TransactionRollback {
+                    reason,
+                    trace: runner.trace,
+                    events: runner.events,
+                });
+            }
+            Err(e) => {
+                self.abort_transaction(root_sp);
+                return Err(e);
             }
         }
 

@@ -1087,4 +1087,90 @@ describe('Abrial Frontend UI', () => {
     });
     expect(sentIfMatch.find((r) => r.url.includes('/list/move'))?.ifMatch).toBe('"7"');
   });
+
+  it('renders virtual aspects with VIRT badge and hides Retract controls in KnowledgeGraph Navigator', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/graph')) {
+        return jsonResponse({
+          mode: 'data',
+          nodes: [
+            {
+              id: 'obj:102',
+              object_id: 102,
+              kind: 'object',
+              label: 'Анна',
+              class_name: 'Личность',
+              categ: 'ITEM',
+              is_nucleo: false,
+            },
+          ],
+          edges: [],
+          total_nodes: 1,
+          total_edges: 0,
+          truncated: false,
+          available_relations: ['Родитель'],
+          available_classes: ['Личность'],
+          focus_object_id: null,
+          hops: 1,
+        });
+      }
+      if (url.includes('/nav/102')) {
+        return jsonResponse({
+          object_id: 102,
+          display: 'Анна',
+          class_name: 'Личность',
+          is_nucleo: false,
+          aspects: [
+            {
+              summary: {
+                link_id: 22,
+                link_name: 'Брат',
+                aspect_idx: 0,
+                aspect_name: 'Брат_для',
+                aspect_type: 'SET',
+                count: 1,
+                is_virtual: true,
+              },
+              facts: [
+                {
+                  id: 0,
+                  link_id: 22,
+                  relation: 'Брат',
+                  arity: 2,
+                  args: [
+                    { aspect: 'Брат_для', object_id: 102, display: 'Анна', class_name: 'Личность' },
+                    { aspect: 'Брат', object_id: 100, display: 'Пётр', class_name: 'Личность' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                  is_virtual: true,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse(sampleWorkspaceDetail);
+    });
+
+    const { container } = render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <KnowledgeGraph kbId="family" currentRevision={1} onWorkspaceMutated={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('circle')).not.toBeNull();
+    });
+    const entityGroup = container.querySelector('circle')?.parentElement;
+    if (entityGroup) {
+      fireEvent.click(entityGroup);
+    }
+
+    expect(await screen.findByText('Брат.Брат_для')).toBeInTheDocument();
+    expect(screen.getAllByText('VIRT').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: 'Пётр' })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Retract fact/)).toBeNull();
+  });
 });

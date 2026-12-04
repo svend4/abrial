@@ -880,91 +880,104 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                         <code>
                           {grp.summary.link_name}.{grp.summary.aspect_name}
                         </code>
-                        <span className="tag">
-                          {grp.summary.aspect_type} ({grp.summary.count})
+                        <span>
+                          {grp.summary.is_virtual && <span className="tag">VIRT</span>}{' '}
+                          <span className="tag">
+                            {grp.summary.aspect_type} ({grp.summary.count})
+                          </span>
                         </span>
                       </div>
                       <ul className="nav-fact-list">
-                        {grp.facts.map((fact, factIdx) => (
-                          <li key={fact.id} className="nav-fact-row">
-                            <span className="nav-fact-expr">
-                              <span className="muted">#{fact.id}</span>{' '}
-                              <code>{fact.relation}</code>(
-                              {fact.args.map((arg, idx) => (
-                                <React.Fragment key={`${fact.id}-${idx}`}>
-                                  {idx > 0 ? ', ' : ''}
+                        {grp.facts.map((fact, factIdx) => {
+                          const isVirt = Boolean(fact.is_virtual || grp.summary.is_virtual);
+                          return (
+                            <li
+                              key={isVirt ? `virt-${grp.summary.link_id}-${factIdx}` : fact.id}
+                              className="nav-fact-row"
+                            >
+                              <span className="nav-fact-expr">
+                                <span className="muted">{isVirt ? 'VIRT' : `#${fact.id}`}</span>{' '}
+                                <code>{fact.relation}</code>(
+                                {fact.args.map((arg, idx) => (
+                                  <React.Fragment key={`${fact.id}-${factIdx}-${idx}`}>
+                                    {idx > 0 ? ', ' : ''}
+                                    {arg.object_id > 0 ? (
+                                      <button
+                                        type="button"
+                                        className="link-chip"
+                                        onClick={() =>
+                                          void inspectObject(arg.object_id, {
+                                            id: `obj:${arg.object_id}`,
+                                            object_id: arg.object_id,
+                                            kind: 'object',
+                                            label: arg.display,
+                                            class_name: arg.class_name,
+                                            categ: null,
+                                            is_nucleo: false,
+                                          })
+                                        }
+                                      >
+                                        {arg.display}
+                                      </button>
+                                    ) : (
+                                      <code>{arg.display}</code>
+                                    )}
+                                  </React.Fragment>
+                                ))}
+                                )
+                              </span>
+                              <span className="nav-fact-controls">
+                                {!isVirt && grp.summary.aspect_type === 'LIST' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="mini-icon-btn"
+                                      aria-label={`Move fact #${fact.id} up`}
+                                      disabled={navActionBusy || factIdx === 0}
+                                      onClick={() =>
+                                        void handleMoveList(
+                                          grp.summary.link_name,
+                                          grp.summary.aspect_name,
+                                          fact.id,
+                                          factIdx - 1,
+                                        )
+                                      }
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="mini-icon-btn"
+                                      aria-label={`Move fact #${fact.id} down`}
+                                      disabled={navActionBusy || factIdx === grp.facts.length - 1}
+                                      onClick={() =>
+                                        void handleMoveList(
+                                          grp.summary.link_name,
+                                          grp.summary.aspect_name,
+                                          fact.id,
+                                          factIdx + 1,
+                                        )
+                                      }
+                                    >
+                                      ↓
+                                    </button>
+                                  </>
+                                )}
+                                {!isVirt && !fact.is_nucleo && (
                                   <button
                                     type="button"
-                                    className="link-chip"
-                                    onClick={() =>
-                                      void inspectObject(arg.object_id, {
-                                        id: `obj:${arg.object_id}`,
-                                        object_id: arg.object_id,
-                                        kind: 'object',
-                                        label: arg.display,
-                                        class_name: arg.class_name,
-                                        categ: null,
-                                        is_nucleo: false,
-                                      })
-                                    }
+                                    className="mini-icon-btn danger"
+                                    aria-label={`Retract fact #${fact.id}`}
+                                    disabled={navActionBusy}
+                                    onClick={() => void handleRetractFact(fact.id)}
                                   >
-                                    {arg.display}
+                                    ×
                                   </button>
-                                </React.Fragment>
-                              ))}
-                              )
-                            </span>
-                            <span className="nav-fact-controls">
-                              {grp.summary.aspect_type === 'LIST' && (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="mini-icon-btn"
-                                    aria-label={`Move fact #${fact.id} up`}
-                                    disabled={navActionBusy || factIdx === 0}
-                                    onClick={() =>
-                                      void handleMoveList(
-                                        grp.summary.link_name,
-                                        grp.summary.aspect_name,
-                                        fact.id,
-                                        factIdx - 1,
-                                      )
-                                    }
-                                  >
-                                    ↑
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="mini-icon-btn"
-                                    aria-label={`Move fact #${fact.id} down`}
-                                    disabled={navActionBusy || factIdx === grp.facts.length - 1}
-                                    onClick={() =>
-                                      void handleMoveList(
-                                        grp.summary.link_name,
-                                        grp.summary.aspect_name,
-                                        fact.id,
-                                        factIdx + 1,
-                                      )
-                                    }
-                                  >
-                                    ↓
-                                  </button>
-                                </>
-                              )}
-                              {!fact.is_nucleo && (
-                                <button
-                                  type="button"
-                                  className="mini-icon-btn danger"
-                                  aria-label={`Retract fact #${fact.id}`}
-                                  disabled={navActionBusy}
-                                  onClick={() => void handleRetractFact(fact.id)}
-                                >
-                                  ×
-                                </button>
-                              )}
-                            </span>
-                          </li>
-                        ))}
+                                )}
+                              </span>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   ))}
