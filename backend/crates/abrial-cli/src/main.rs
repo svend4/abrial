@@ -1,0 +1,626 @@
+use abrial_core::ddl::ast::Statement;
+use abrial_core::ddl::resolve_fact_args;
+use abrial_core::json::{
+    json_str, load_report_to_json, query_result_to_json, stats_to_json,
+};
+use abrial_core::{
+    export_ddl, load_ddl, load_statements, parse_ddl, DerivationNode, Network, NucleoConfig,
+    QueryOptions,
+};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "\
+Abrial Semantic Active Database Engine CLI v0.1.0
+(n-ary LINKs, reflexive Nucleo, VR associations, backtracking RULEs)
+
+USAGE:
+  abrial [--strict-v16] <COMMAND> [OPTIONS]
+
+COMMANDS:
+  check <file> [--run-rules] [--json]
+      Parse and validate a .AB DDL file against the Nucleo metamodel.
+  inspect <file> [--nucleo] [--classes] [--links] [--rules] [--stats] [--json]
+      Inspect classes, n-ary links, associations, rules, and statistics.
+  query <file> <expr> [--trace] [--open-scan] [--run-rules] [--json]
+      Evaluate a query against REAL, VIRT (association), or PRIM relations.
+  run <file> [--export] [--json]
+      Load a .AB file executing all facts through the transactional rule engine.
+  export <file>
+      Canonicalize and export a .AB file (excluding immutable Nucleo).
+  repl [file]
+      Start an interactive Abrial REPL session.
+
+GLOBAL OPTIONS:
+  --strict-v16    Enforce strict Abrial 1.6 Nucleo (disables v3.0 NICKNAME/COMMENT)
+  -h, --help      Print help information
+  -V, --version   Print version information";
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut strict_v16 = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut flags: Vec<String> = Vec::new();
+
+    for arg in raw_args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("abrial {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--strict-v16" => strict_v16 = true,
+            s if s.starts_with("--") => flags.push(arg),
+            _ => positional.push(arg),
+        }
+    }
+
+    let Some(cmd) = positional.first().map(String::as_str) else {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    };
+    let rest = &positional[1..];
+    let has_flag = |f: &str| flags.iter().any(|x| x == f);
+    let config = NucleoConfig { strict_v16 };
+
+    let res = match cmd {
+        "check" => {
+            if rest.len() != 1 {
+                Err("usage: abrial check <file> [--run-rules] [--json]".to_string())
+            } else {
+                cmd_check(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    has_flag("--run-rules"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "inspect" => {
+            if rest.len() != 1 {
+                Err(
+                    "usage: abrial inspect <file> [--nucleo] [--classes] [--links] [--rules] [--stats] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_inspect(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    has_flag("--nucleo"),
+                    has_flag("--classes"),
+                    has_flag("--links"),
+                    has_flag("--rules"),
+                    has_flag("--stats"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "query" => {
+            if rest.len() != 2 {
+                Err(
+                    "usage: abrial query <file> <expr> [--trace] [--open-scan] [--run-rules] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_query(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    &rest[1],
+                    has_flag("--trace"),
+                    has_flag("--open-scan"),
+                    has_flag("--run-rules"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "run" => {
+            if rest.len() != 1 {
+                Err("usage: abrial run <file> [--export] [--json]".to_string())
+            } else {
+                cmd_run(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    has_flag("--export"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "export" => {
+            if rest.len() != 1 {
+                Err("usage: abrial export <file>".to_string())
+            } else {
+                cmd_export(config, PathBuf::from(&rest[0]))
+            }
+        }
+        "repl" => {
+            if rest.len() > 1 {
+                Err("usage: abrial repl [file]".to_string())
+            } else {
+                cmd_repl(config, rest.first().map(PathBuf::from))
+            }
+        }
+        other => Err(format!("unknown command '{other}' (run `abrial --help`)")),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load_file_into_network(
+    config: NucleoConfig,
+    file: &PathBuf,
+    run_rules: bool,
+) -> Result<(Network, abrial_core::LoadReport), String> {
+    let source = fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+    let mut net = Network::with_config(config).map_err(|e| e.to_string())?;
+    let report = load_ddl(&mut net, &source, run_rules).map_err(|e| e.to_string())?;
+    Ok((net, report))
+}
+
+fn cmd_check(
+    config: NucleoConfig,
+    file: PathBuf,
+    run_rules: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, report) = load_file_into_network(config, &file, run_rules)?;
+    let stats = net.stats();
+    if json {
+        println!(
+            "{{\"ok\":true,\"file\":{},\"load_report\":{},\"stats\":{}}}",
+            json_str(&file.display().to_string()),
+            load_report_to_json(&report),
+            stats_to_json(&stats),
+        );
+    } else {
+        println!(
+            "OK: '{}' loaded cleanly (classes: {} user / {} total, links: {} user / {} total, facts: {} user, VR: {}, rules: {})",
+            file.display(),
+            stats.user_classes,
+            stats.total_classes,
+            stats.user_links,
+            stats.total_links,
+            stats.user_facts,
+            stats.associations,
+            stats.rules,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_inspect(
+    config: NucleoConfig,
+    file: PathBuf,
+    nucleo: bool,
+    classes: bool,
+    links: bool,
+    rules: bool,
+    stats_only: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let stats = net.stats();
+    let show_all = !classes && !links && !rules && !stats_only;
+
+    if json {
+        let cls_json: Vec<String> = net
+            .classes()
+            .filter(|c| nucleo || !c.is_nucleo)
+            .map(|c| {
+                format!(
+                    "{{\"name\":{},\"categ\":{},\"is_nucleo\":{}}}",
+                    json_str(&c.name),
+                    json_str(c.categ.as_str()),
+                    c.is_nucleo
+                )
+            })
+            .collect();
+        let lnk_json: Vec<String> = net
+            .links()
+            .filter(|l| nucleo || !l.is_nucleo)
+            .map(|l| {
+                format!(
+                    "{{\"name\":{},\"ltype\":{},\"arity\":{},\"is_nucleo\":{}}}",
+                    json_str(&l.name),
+                    json_str(l.ltype.as_str()),
+                    l.arity(),
+                    l.is_nucleo
+                )
+            })
+            .collect();
+        if stats_only {
+            println!("{{\"stats\":{}}}", stats_to_json(&stats));
+        } else {
+            println!(
+                "{{\"stats\":{},\"classes\":[{}],\"links\":[{}]}}",
+                stats_to_json(&stats),
+                cls_json.join(","),
+                lnk_json.join(",")
+            );
+        }
+        return Ok(());
+    }
+
+    println!("=== Network Statistics ({}) ===", file.display());
+    println!(
+        "  Classes:      {} user ({} total incl. Nucleo)",
+        stats.user_classes, stats.total_classes
+    );
+    println!(
+        "  Links:        {} user ({} total incl. Nucleo)",
+        stats.user_links, stats.total_links
+    );
+    println!(
+        "  Objects:      {} user ({} total incl. Nucleo)",
+        stats.user_objects, stats.total_objects
+    );
+    println!(
+        "  Facts:        {} user ({} total incl. Nucleo)",
+        stats.user_facts, stats.total_facts
+    );
+    println!("  Associations: {}", stats.associations);
+    println!("  Rules:        {}", stats.rules);
+
+    if stats_only {
+        return Ok(());
+    }
+
+    if show_all || classes {
+        println!("\n=== Classes ===");
+        for c in net.classes().filter(|c| nucleo || !c.is_nucleo) {
+            let parents: Vec<String> = c
+                .parents
+                .iter()
+                .filter_map(|&p| net.class_def(p).map(|pd| pd.name.clone()))
+                .collect();
+            let genlk = c
+                .genlk_name
+                .as_deref()
+                .map(|g| format!(" GENLK={g}"))
+                .unwrap_or_default();
+            let isa = if parents.is_empty() {
+                String::new()
+            } else {
+                format!(" ISA [{}]", parents.join(", "))
+            };
+            let tag = if c.is_nucleo { " [nucleo]" } else { "" };
+            println!("  {} ({}){}{}{}", c.name, c.categ, isa, genlk, tag);
+        }
+    }
+
+    if show_all || links {
+        println!("\n=== N-ary Links ===");
+        for l in net.links().filter(|l| nucleo || !l.is_nucleo) {
+            let aspects: Vec<String> = l
+                .aspects
+                .iter()
+                .map(|a| format!("{}:{}", a.name, a.form.format_ddl()))
+                .collect();
+            let tag = if l.is_nucleo { " [nucleo]" } else { "" };
+            println!(
+                "  {} [{}] ({}){}",
+                l.name,
+                l.ltype,
+                aspects.join(", "),
+                tag
+            );
+        }
+    }
+
+    if show_all || rules {
+        println!("\n=== Associations (VR) & Rules ===");
+        for a in net.associations() {
+            println!("  VR {} ({} clause(s))", a.link_name, a.clauses.len());
+        }
+        for r in net.rules() {
+            println!(
+                "  RULE {} ({} LHS cond(s), {} alt(s))",
+                r.name,
+                r.ast.lhs.len(),
+                r.ast.alternatives.len()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_query(
+    config: NucleoConfig,
+    file: PathBuf,
+    expr: &str,
+    trace: bool,
+    open_scan: bool,
+    run_rules: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, run_rules)?;
+    let opts = QueryOptions {
+        allow_open_scan: open_scan,
+        record_trace: trace,
+        ..Default::default()
+    };
+    let result = net.query_str(expr, opts).map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", query_result_to_json(&result));
+        return Ok(());
+    }
+
+    if result.columns.is_empty() {
+        println!(
+            "{} -> {} ({} proof row(s))",
+            expr,
+            if result.is_true() { "TRUE" } else { "FALSE" },
+            result.rows.len()
+        );
+    } else {
+        println!("Query: {} ({} row(s))", expr, result.rows.len());
+        for (idx, row) in result.rows.iter().enumerate() {
+            let cols: Vec<String> = result
+                .columns
+                .iter()
+                .map(|c| {
+                    let v = row.bindings.get(c).map(String::as_str).unwrap_or("?");
+                    format!("{c} = {v}")
+                })
+                .collect();
+            println!("  [{}] {}", idx + 1, cols.join(", "));
+            if let Some(ref tr) = row.trace {
+                print_derivation(tr, 4);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_run(config: NucleoConfig, file: PathBuf, export: bool, json: bool) -> Result<(), String> {
+    let (net, report) = load_file_into_network(config, &file, true)?;
+    let stats = net.stats();
+    if json {
+        let ddl_field = if export {
+            json_str(&export_ddl(&net))
+        } else {
+            "null".to_string()
+        };
+        println!(
+            "{{\"ok\":true,\"load_report\":{},\"stats\":{},\"ddl\":{}}}",
+            load_report_to_json(&report),
+            stats_to_json(&stats),
+            ddl_field
+        );
+    } else {
+        println!(
+            "Committed '{}' with rules active ({} facts, {} rules).",
+            file.display(),
+            stats.user_facts,
+            stats.rules
+        );
+        if export {
+            println!("\n{}", export_ddl(&net));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_export(config: NucleoConfig, file: PathBuf) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    print!("{}", export_ddl(&net));
+    Ok(())
+}
+
+fn cmd_repl(config: NucleoConfig, initial_file: Option<PathBuf>) -> Result<(), String> {
+    let mut net = Network::with_config(config).map_err(|e| e.to_string())?;
+    if let Some(ref path) = initial_file {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        load_ddl(&mut net, &source, true).map_err(|e| e.to_string())?;
+        println!("Loaded '{}'.", path.display());
+    }
+
+    println!("Abrial Semantic Active Database REPL (type :help for commands, :quit to exit)");
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("abrial> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == ":quit" || trimmed == ":q" || trimmed == ":exit" {
+            break;
+        }
+        if trimmed == ":help" {
+            println!("Commands:");
+            println!("  :stats              Show network statistics");
+            println!("  :classes            List user classes");
+            println!("  :links              List user n-ary links");
+            println!("  :nucleo             List immutable Nucleo classes");
+            println!("  :dump               Export current user DB as canonical .AB DDL");
+            println!("  :load <path>        Load a .AB file (with rules active)");
+            println!("  :query <Rel(...)>   Evaluate REAL/VIRT query");
+            println!("  :trace <Rel(...)>   Evaluate query with derivation provenance trace");
+            println!("  :nav <Obj:Class>    Show non-empty aspects of an object");
+            println!("  :quit               Exit REPL");
+            println!("Or type any .AB DDL statement (CLASS, LINK, Obj:Class, Fact, VR, RULE).");
+            continue;
+        }
+        if trimmed == ":stats" {
+            let s = net.stats();
+            println!("{s:?}");
+            continue;
+        }
+        if trimmed == ":classes" {
+            for c in net.classes().filter(|c| !c.is_nucleo) {
+                println!("  {} ({})", c.name, c.categ);
+            }
+            continue;
+        }
+        if trimmed == ":links" {
+            for l in net.links().filter(|l| !l.is_nucleo) {
+                let aspects: Vec<String> = l
+                    .aspects
+                    .iter()
+                    .map(|a| format!("{}:{}", a.name, a.form.format_ddl()))
+                    .collect();
+                println!("  {} [{}] ({})", l.name, l.ltype, aspects.join(", "));
+            }
+            continue;
+        }
+        if trimmed == ":nucleo" {
+            for c in net.classes().filter(|c| c.is_nucleo) {
+                println!("  {} ({})", c.name, c.categ);
+            }
+            continue;
+        }
+        if trimmed == ":dump" {
+            print!("{}", export_ddl(&net));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(":load ") {
+            let path = PathBuf::from(rest.trim());
+            match fs::read_to_string(&path) {
+                Ok(src) => match load_ddl(&mut net, &src, true) {
+                    Ok(rep) => println!("Loaded '{}': {rep:?}", path.display()),
+                    Err(e) => eprintln!("load error: {e}"),
+                },
+                Err(e) => eprintln!("read error: {e}"),
+            }
+            continue;
+        }
+        if let Some(expr) = trimmed.strip_prefix(":query ") {
+            run_repl_query(&net, expr.trim(), false);
+            continue;
+        }
+        if let Some(expr) = trimmed.strip_prefix(":trace ") {
+            run_repl_query(&net, expr.trim(), true);
+            continue;
+        }
+        if let Some(target) = trimmed.strip_prefix(":nav ") {
+            let parts: Vec<&str> = target.trim().splitn(2, ':').collect();
+            if parts.len() != 2 {
+                eprintln!("usage: :nav ObjName:ClassName");
+                continue;
+            }
+            match net
+                .class_id(parts[1])
+                .and_then(|cid| net.find_item(cid, parts[0]))
+            {
+                Some(oid) => match net.nav_non_empty_aspects(oid, false) {
+                    Ok(asps) => {
+                        for a in asps {
+                            println!(
+                                "  {}\\{} [{}] ({} fact(s))",
+                                a.link_name, a.aspect_name, a.aspect_type, a.count
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("nav error: {e}"),
+                },
+                None => eprintln!("object '{}' not found", target.trim()),
+            }
+            continue;
+        }
+
+        match parse_ddl(trimmed) {
+            Ok(stmts) => {
+                if stmts.len() == 1 {
+                    if let Statement::Fact(ref f) = stmts[0] {
+                        if f.rel_name != "CATEG" && f.rel_name != "ISA" {
+                            let mut smap = HashMap::new();
+                            match resolve_fact_args(&mut net, f, &mut smap)
+                                .and_then(|(lid, args)| net.assert_fact_tx(lid, args))
+                            {
+                                Ok(rep) => {
+                                    println!("committed ({} step(s))", rep.steps);
+                                    for step in &rep.trace {
+                                        println!("  {step}");
+                                    }
+                                }
+                                Err(e) => eprintln!("transaction failed: {e}"),
+                            }
+                            continue;
+                        }
+                    }
+                }
+                match load_statements(&mut net, &stmts, true) {
+                    Ok(rep) => println!("ok: {rep:?}"),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            Err(e) => eprintln!("parse error: {e}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn run_repl_query(net: &Network, expr: &str, trace: bool) {
+    let opts = QueryOptions {
+        record_trace: trace,
+        ..Default::default()
+    };
+    match net.query_str(expr, opts) {
+        Ok(res) => {
+            if res.columns.is_empty() {
+                println!(
+                    "{} ({} proof row(s))",
+                    if res.is_true() { "TRUE" } else { "FALSE" },
+                    res.rows.len()
+                );
+            } else {
+                for (i, row) in res.rows.iter().enumerate() {
+                    let cols: Vec<String> = res
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{c}={}",
+                                row.bindings.get(c).map(String::as_str).unwrap_or("?")
+                            )
+                        })
+                        .collect();
+                    println!("  [{}] {}", i + 1, cols.join(", "));
+                    if let Some(ref tr) = row.trace {
+                        print_derivation(tr, 4);
+                    }
+                }
+            }
+        }
+        Err(e) => eprintln!("query error: {e}"),
+    }
+}
+
+fn print_derivation(node: &DerivationNode, indent: usize) {
+    let pad = " ".repeat(indent);
+    println!("{pad}├─ [{}] {}", node.kind, node.atom);
+    for child in &node.children {
+        print_derivation(child, indent + 3);
+    }
+}

@@ -1,0 +1,202 @@
+use crate::error::{AbrialError, AbrialResult};
+use crate::ids::{ObjectId, Value};
+use crate::storage::Network;
+use std::cmp::Ordering;
+
+/// All 19 built-in Abrial primitive operations (`vr.htm:276-429`, `ddl.htm:584-659`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Cat,
+    Int,
+    Num,
+    Str,
+    ToInt,
+    ToNum,
+    ToStr,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Let,
+    Set,
+}
+
+impl PrimitiveOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ADD" => Some(Self::Add),
+            "SUB" => Some(Self::Sub),
+            "MUL" => Some(Self::Mul),
+            "DIV" => Some(Self::Div),
+            "CAT" => Some(Self::Cat),
+            "INT" => Some(Self::Int),
+            "NUM" => Some(Self::Num),
+            "STR" => Some(Self::Str),
+            "TOINT" => Some(Self::ToInt),
+            "TONUM" => Some(Self::ToNum),
+            "TOSTR" => Some(Self::ToStr),
+            "EQ" => Some(Self::Eq),
+            "NE" => Some(Self::Ne),
+            "GT" => Some(Self::Gt),
+            "GE" => Some(Self::Ge),
+            "LT" => Some(Self::Lt),
+            "LE" => Some(Self::Le),
+            "LET" => Some(Self::Let),
+            "SET" => Some(Self::Set),
+            _ => None,
+        }
+    }
+
+    pub fn is_constructor_or_converter(self) -> bool {
+        matches!(
+            self,
+            Self::Int | Self::Num | Self::Str | Self::ToInt | Self::ToNum | Self::ToStr
+        )
+    }
+
+    pub fn is_mutating_arith_or_cat(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Cat
+        )
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Gt | Self::Ge | Self::Lt | Self::Le
+        )
+    }
+}
+
+/// Evaluates numeric/string binary operation `op(lhs, rhs)` returning the updated `Value`.
+pub fn apply_mutating_op(op: PrimitiveOp, lhs: &Value, rhs: &Value) -> AbrialResult<Option<Value>> {
+    match op {
+        PrimitiveOp::Add => match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(a.checked_add(*b).map(Value::Int)),
+            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a + b))),
+            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a + *b as f64))),
+            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 + b))),
+            _ => Ok(None),
+        },
+        PrimitiveOp::Sub => match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(a.checked_sub(*b).map(Value::Int)),
+            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a - b))),
+            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a - *b as f64))),
+            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 - b))),
+            _ => Ok(None),
+        },
+        PrimitiveOp::Mul => match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(a.checked_mul(*b).map(Value::Int)),
+            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a * b))),
+            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a * *b as f64))),
+            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 * b))),
+            _ => Ok(None),
+        },
+        PrimitiveOp::Div => match (lhs, rhs) {
+            (Value::Int(_), Value::Int(0)) => Ok(None),
+            (Value::Int(a), Value::Int(b)) => Ok(a.checked_div(*b).map(Value::Int)),
+            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(a / b))),
+            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(Some(Value::num(a / *b as f64))),
+            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(*a as f64 / b))),
+            _ => Ok(None),
+        },
+        PrimitiveOp::Cat => match lhs {
+            Value::Str(s) => Ok(Some(Value::Str(format!("{s}{}", rhs.to_abrial_string())))),
+            _ => Ok(None),
+        },
+        _ => Err(AbrialError::Query(format!(
+            "internal error: {op:?} is not a mutating arithmetic/string op"
+        ))),
+    }
+}
+
+/// Evaluates constructor / converter `INT`, `NUM`, `STR`, `TOINT`, `TONUM`, `TOSTR`.
+pub fn apply_construct_or_convert(op: PrimitiveOp, src: &Value) -> Option<Value> {
+    match op {
+        PrimitiveOp::Int | PrimitiveOp::ToInt => src.as_i64().map(Value::Int),
+        PrimitiveOp::Num | PrimitiveOp::ToNum => src.as_f64().map(Value::num),
+        PrimitiveOp::Str | PrimitiveOp::ToStr => Some(Value::Str(src.to_abrial_string())),
+        _ => None,
+    }
+}
+
+/// Checks `LET` type compatibility (`vr.htm:418-429`): `INT` accepts `INT`, `NUM` accepts `NUM`/`INT`, `STR` accepts `STR`.
+pub fn coerce_for_let(target_current: &Value, rhs: &Value) -> Option<Value> {
+    match (target_current, rhs) {
+        (Value::Int(_), Value::Int(b)) => Some(Value::Int(*b)),
+        (Value::Num(_), Value::Num(b)) => Some(Value::num(*b)),
+        (Value::Num(_), Value::Int(b)) => Some(Value::num(*b as f64)),
+        (Value::Str(_), Value::Str(b)) => Some(Value::Str(b.clone())),
+        _ => None,
+    }
+}
+
+/// Semantic equality between two `Value`s (with numeric equality `Int(5) == Num(5.0)`).
+pub fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Int(x), Value::Num(y)) => (*x as f64) == *y,
+        (Value::Num(x), Value::Int(y)) => *x == (*y as f64),
+        (Value::Str(x), Value::Str(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Ordering comparison between two `Value`s (`GT`, `GE`, `LT`, `LE`).
+pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Num(x), Value::Num(y)) => x.partial_cmp(y),
+        (Value::Int(x), Value::Num(y)) => (*x as f64).partial_cmp(y),
+        (Value::Num(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// Evaluates `EQ`/`NE`/`GT`/`GE`/`LT`/`LE` across either `ObjectId`s or scalar `Value`s.
+pub fn eval_comparison(
+    net: &Network,
+    op: PrimitiveOp,
+    a_obj: Option<ObjectId>,
+    a_val: Option<&Value>,
+    b_obj: Option<ObjectId>,
+    b_val: Option<&Value>,
+) -> bool {
+    let va = a_val.or_else(|| a_obj.and_then(|id| net.object(id).and_then(|o| o.value.as_ref())));
+    let vb = b_val.or_else(|| b_obj.and_then(|id| net.object(id).and_then(|o| o.value.as_ref())));
+
+    match op {
+        PrimitiveOp::Eq => match (va, vb) {
+            (Some(x), Some(y)) => values_equal(x, y),
+            (None, None) => a_obj.is_some() && a_obj == b_obj,
+            _ => false,
+        },
+        PrimitiveOp::Ne => !eval_comparison(net, PrimitiveOp::Eq, a_obj, a_val, b_obj, b_val),
+        PrimitiveOp::Gt => matches!(
+            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
+            Some(Ordering::Greater)
+        ),
+        PrimitiveOp::Ge => matches!(
+            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
+            Some(Ordering::Greater | Ordering::Equal)
+        ),
+        PrimitiveOp::Lt => matches!(
+            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
+            Some(Ordering::Less)
+        ),
+        PrimitiveOp::Le => matches!(
+            va.zip(vb).and_then(|(x, y)| compare_values(x, y)),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        _ => false,
+    }
+}

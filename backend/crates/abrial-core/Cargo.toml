@@ -1,0 +1,9 @@
+[package]
+name = "abrial-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency Rust semantic active database engine implementing the Abrial data model: n-ary multi-aspect links, reflexive Nucleo metamodel, DDL (.AB), bidirectional virtual associations (VR), and backtracking production rules."
+
+[dependencies]

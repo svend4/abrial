@@ -1,0 +1,1811 @@
+use crate::ddl::ast::{AssociationClause, RuleAst};
+use crate::error::{AbrialError, AbrialResult};
+use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
+use crate::nucleo::{bootstrap_nucleo, NucleoIds};
+use crate::schema::{
+    AspectDef, AspectForm, AssociationDef, ClassColumnSpec, ClassDef, FactRecord, LinkDef,
+    ObjectRecord, RuleDef,
+};
+use crate::tx::{Savepoint, UndoEntry, UndoLog};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Input specification for defining one aspect of a `LINK`.
+#[derive(Debug, Clone)]
+pub struct AspectInput {
+    pub name: String,
+    pub param_names: Vec<String>,
+    pub aspect_type: AspectType,
+    pub hold: bool,
+    pub is_ref: bool,
+    pub is_source: bool,
+    pub domain_class: ObjectId,
+}
+
+/// Summary statistics of the semantic network (distinguishing Nucleo vs user elements).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkStats {
+    pub total_classes: usize,
+    pub user_classes: usize,
+    pub total_links: usize,
+    pub user_links: usize,
+    pub total_objects: usize,
+    pub user_objects: usize,
+    pub total_facts: usize,
+    pub user_facts: usize,
+    pub associations: usize,
+    pub rules: usize,
+}
+
+/// Core semantic active database implementing the Abrial object-aspect network.
+#[derive(Debug, Clone)]
+pub struct Network {
+    pub(crate) config: NucleoConfig,
+    pub(crate) nucleo: Option<NucleoIds>,
+    next_obj_id: u64,
+    next_fact_id: u64,
+
+    pub(crate) objects: BTreeMap<ObjectId, ObjectRecord>,
+    pub(crate) classes: BTreeMap<ObjectId, ClassDef>,
+    pub(crate) class_by_name: BTreeMap<String, ObjectId>,
+    pub(crate) links: BTreeMap<ObjectId, LinkDef>,
+    pub(crate) link_by_name: BTreeMap<String, ObjectId>,
+
+    /// Global class dictionaries: `(class_id, name) -> ObjectId`.
+    pub(crate) global_dict: BTreeMap<(ObjectId, String), ObjectId>,
+    /// Local `GENLK` dictionaries: `(parent_obj, class_id, local_name) -> ObjectId`.
+    pub(crate) local_dict: BTreeMap<(ObjectId, ObjectId, String), ObjectId>,
+
+    pub(crate) facts: BTreeMap<FactId, FactRecord>,
+    pub(crate) facts_by_link: BTreeMap<ObjectId, Vec<FactId>>,
+    /// Symmetric inverted index: `(link_id, aspect_idx, obj_id) -> Vec<FactId>`.
+    pub(crate) aspect_obj_index: HashMap<(ObjectId, usize, ObjectId), Vec<FactId>>,
+    /// Symmetric value index for scalar `Value` objects: `(link_id, aspect_idx, Value) -> Vec<FactId>`.
+    pub(crate) aspect_val_index: HashMap<(ObjectId, usize, Value), Vec<FactId>>,
+    /// Reverse adjacency: `obj_id -> Vec<(FactId, aspect_idx)>`.
+    pub(crate) obj_facts: HashMap<ObjectId, Vec<(FactId, usize)>>,
+
+    /// Virtual relation definitions keyed by `link_id`.
+    pub(crate) associations: BTreeMap<ObjectId, AssociationDef>,
+    /// Production rule definitions keyed by rule descriptor `ObjectId`.
+    pub(crate) rules: BTreeMap<ObjectId, RuleDef>,
+    /// Predicate trigger index: `link_id -> Vec<rule_id>`.
+    pub(crate) rules_by_predicate: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Rule lookup by name.
+    pub(crate) rule_by_name: BTreeMap<String, ObjectId>,
+
+    pub(crate) undo_log: UndoLog,
+    pub(crate) tx_active: bool,
+    pub(crate) active_events: Vec<FactId>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Network {
+    /// Creates a new semantic network pre-populated with the immutable `Nucleo` metamodel (v3.0 mode).
+    pub fn new() -> Self {
+        Self::with_config(NucleoConfig::default()).expect("Nucleo bootstrap must never fail")
+    }
+
+    /// Creates a new semantic network with explicit `NucleoConfig`.
+    pub fn with_config(config: NucleoConfig) -> AbrialResult<Self> {
+        let mut net = Self {
+            config,
+            nucleo: None,
+            next_obj_id: 1,
+            next_fact_id: 1,
+            objects: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            class_by_name: BTreeMap::new(),
+            links: BTreeMap::new(),
+            link_by_name: BTreeMap::new(),
+            global_dict: BTreeMap::new(),
+            local_dict: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            facts_by_link: BTreeMap::new(),
+            aspect_obj_index: HashMap::new(),
+            aspect_val_index: HashMap::new(),
+            obj_facts: HashMap::new(),
+            associations: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            rules_by_predicate: HashMap::new(),
+            rule_by_name: BTreeMap::new(),
+            undo_log: UndoLog::new(),
+            tx_active: false,
+            active_events: Vec::new(),
+        };
+        let ids = bootstrap_nucleo(&mut net)?;
+        net.nucleo = Some(ids);
+        Ok(net)
+    }
+
+    pub fn config(&self) -> NucleoConfig {
+        self.config
+    }
+
+    pub fn nucleo(&self) -> &NucleoIds {
+        self.nucleo
+            .as_ref()
+            .expect("Nucleo is always initialized after construction")
+    }
+
+    pub fn stats(&self) -> NetworkStats {
+        NetworkStats {
+            total_classes: self.classes.len(),
+            user_classes: self.classes.values().filter(|c| !c.is_nucleo).count(),
+            total_links: self.links.len(),
+            user_links: self.links.values().filter(|l| !l.is_nucleo).count(),
+            total_objects: self.objects.len(),
+            user_objects: self.objects.values().filter(|o| !o.is_nucleo).count(),
+            total_facts: self.facts.len(),
+            user_facts: self.facts.values().filter(|f| !f.is_nucleo).count(),
+            associations: self.associations.len(),
+            rules: self.rules.len(),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // ID Allocation & Bootstrap helpers
+    // -------------------------------------------------------------------------
+
+    fn alloc_obj_id(&mut self) -> ObjectId {
+        let id = ObjectId::new(self.next_obj_id).expect("ObjectId overflow");
+        self.next_obj_id += 1;
+        id
+    }
+
+    fn alloc_fact_id(&mut self) -> FactId {
+        let id = FactId::new(self.next_fact_id).expect("FactId overflow");
+        self.next_fact_id += 1;
+        id
+    }
+
+    pub(crate) fn register_bootstrap_class(&mut self, name: &str, categ: Categ) -> ObjectId {
+        let id = self.alloc_obj_id();
+        let placeholder_class = id;
+        let rec = ObjectRecord {
+            id,
+            class_id: placeholder_class,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: true,
+        };
+        self.objects.insert(id, rec);
+        self.classes.insert(
+            id,
+            ClassDef {
+                id,
+                name: name.to_string(),
+                categ,
+                columns: Vec::new(),
+                genlk_name: None,
+                genlk_id: None,
+                parents: Vec::new(),
+                is_nucleo: true,
+            },
+        );
+        self.class_by_name.insert(name.to_string(), id);
+        id
+    }
+
+    pub(crate) fn fix_bootstrap_class_descriptors(&mut self, class_meta_id: ObjectId) {
+        let class_ids: Vec<ObjectId> = self.classes.keys().copied().collect();
+        for cid in class_ids {
+            if let Some(obj) = self.objects.get_mut(&cid) {
+                obj.class_id = class_meta_id;
+                if let Some(name) = obj.name.clone() {
+                    self.global_dict.insert((class_meta_id, name), cid);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn register_bootstrap_item(&mut self, class_id: ObjectId, name: &str) -> ObjectId {
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: true,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((class_id, name.to_string()), id);
+        id
+    }
+
+    pub(crate) fn add_bootstrap_isa(&mut self, sub: ObjectId, sup: ObjectId) {
+        if let Some(c) = self.classes.get_mut(&sub) {
+            if !c.parents.contains(&sup) {
+                c.parents.push(sup);
+            }
+        }
+    }
+
+    pub(crate) fn register_bootstrap_link(
+        &mut self,
+        link_meta_id: ObjectId,
+        slot_meta_id: ObjectId,
+        name: &str,
+        ltype: LinkType,
+        aspects_in: Vec<AspectInput>,
+    ) -> ObjectId {
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id: link_meta_id,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: true,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((link_meta_id, name.to_string()), id);
+
+        let mut aspects = Vec::with_capacity(aspects_in.len());
+        for (idx, a) in aspects_in.into_iter().enumerate() {
+            let slot_id = self.alloc_obj_id();
+            let domain_name = self
+                .classes
+                .get(&a.domain_class)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "TOBJ".to_string());
+            let is_poly = self
+                .classes
+                .get(&a.domain_class)
+                .map(|c| c.categ == Categ::Super)
+                .unwrap_or(false);
+            let slot_name = format!("{name}\\{}", a.name);
+            let slot_rec = ObjectRecord {
+                id: slot_id,
+                class_id: slot_meta_id,
+                name: Some(slot_name.clone()),
+                parent_scope: Some(id),
+                value: None,
+                is_nucleo: true,
+            };
+            self.objects.insert(slot_id, slot_rec);
+            self.local_dict.insert((id, slot_meta_id, a.name.clone()), slot_id);
+            self.global_dict.insert((slot_meta_id, slot_name), slot_id);
+            aspects.push(AspectDef {
+                id: slot_id,
+                name: a.name,
+                index: idx,
+                form: AspectForm {
+                    aspect_type: a.aspect_type,
+                    hold: a.hold,
+                    is_ref: a.is_ref,
+                    is_source: a.is_source,
+                    domain_class: a.domain_class,
+                    domain_name,
+                    is_poly,
+                    is_local: false,
+                },
+                param_names: a.param_names,
+            });
+        }
+
+        self.links.insert(
+            id,
+            LinkDef {
+                id,
+                name: name.to_string(),
+                ltype,
+                aspects,
+                keys: Vec::new(),
+                is_nucleo: true,
+            },
+        );
+        self.link_by_name.insert(name.to_string(), id);
+        id
+    }
+
+    pub(crate) fn emit_nucleo_reflexive_facts(&mut self, ids: &NucleoIds) -> AbrialResult<()> {
+        // Emit CATEG and ISA facts for all core classes.
+        let class_snapshots: Vec<(ObjectId, Categ, Vec<ObjectId>)> = self
+            .classes
+            .values()
+            .map(|c| (c.id, c.categ, c.parents.clone()))
+            .collect();
+        for (cid, categ, parents) in class_snapshots {
+            self.insert_fact_raw(ids.rel_categ, vec![cid, ids.categ_obj(categ)], true, false)?;
+            for p in parents {
+                self.insert_fact_raw(ids.rel_isa, vec![cid, p], true, false)?;
+            }
+        }
+
+        // Emit LTYPE, SL_LK, DOMAIN, ATYPE, HOLD, SOUR, POLY facts for all core links.
+        let link_snapshots: Vec<LinkDef> = self.links.values().cloned().collect();
+        for ldef in link_snapshots {
+            self.insert_fact_raw(
+                ids.rel_ltype,
+                vec![ldef.id, ids.ltype_obj(ldef.ltype)],
+                true,
+                false,
+            )?;
+            for asp in &ldef.aspects {
+                self.insert_fact_raw(ids.rel_sl_lk, vec![asp.id, ldef.id], true, false)?;
+                self.insert_fact_raw(
+                    ids.rel_domain,
+                    vec![asp.id, asp.form.domain_class],
+                    true,
+                    false,
+                )?;
+                self.insert_fact_raw(
+                    ids.rel_atype,
+                    vec![asp.id, ids.atype_obj(asp.form.aspect_type)],
+                    true,
+                    false,
+                )?;
+                if asp.form.hold {
+                    self.insert_fact_raw(ids.rel_hold, vec![asp.id], true, false)?;
+                }
+                if asp.form.is_source {
+                    self.insert_fact_raw(ids.rel_sour, vec![asp.id], true, false)?;
+                }
+                if asp.form.is_poly {
+                    self.insert_fact_raw(ids.rel_poly, vec![asp.id], true, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Schema & Reflexive Metamodel API
+    // -------------------------------------------------------------------------
+
+    pub fn class_id(&self, name: &str) -> Option<ObjectId> {
+        self.class_by_name.get(name).copied()
+    }
+
+    pub fn class_def(&self, id: ObjectId) -> Option<&ClassDef> {
+        self.classes.get(&id)
+    }
+
+    pub fn link_id(&self, name: &str) -> Option<ObjectId> {
+        self.link_by_name.get(name).copied()
+    }
+
+    pub fn link_def(&self, id: ObjectId) -> Option<&LinkDef> {
+        self.links.get(&id)
+    }
+
+    pub fn object(&self, id: ObjectId) -> Option<&ObjectRecord> {
+        self.objects.get(&id)
+    }
+
+    pub fn fact(&self, id: FactId) -> Option<&FactRecord> {
+        self.facts.get(&id)
+    }
+
+    pub fn classes(&self) -> impl Iterator<Item = &ClassDef> {
+        self.classes.values()
+    }
+
+    pub fn links(&self) -> impl Iterator<Item = &LinkDef> {
+        self.links.values()
+    }
+
+    pub fn facts(&self) -> impl Iterator<Item = &FactRecord> {
+        self.facts.values()
+    }
+
+    pub fn associations(&self) -> impl Iterator<Item = &AssociationDef> {
+        self.associations.values()
+    }
+
+    pub fn rules(&self) -> impl Iterator<Item = &RuleDef> {
+        self.rules.values()
+    }
+
+    /// Checks whether `sub` is equal to `sup`, or `sup` is `TOBJ`, or `sub` inherits from `sup` via `ISA`.
+    pub fn is_subclass_of(&self, sub: ObjectId, sup: ObjectId) -> bool {
+        if sub == sup {
+            return true;
+        }
+        if let Some(nuc) = &self.nucleo {
+            if sup == nuc.tobj {
+                return true;
+            }
+        }
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(sub);
+        visited.insert(sub);
+        while let Some(curr) = queue.pop_front() {
+            if let Some(cdef) = self.classes.get(&curr) {
+                for &parent in &cdef.parents {
+                    if parent == sup {
+                        return true;
+                    }
+                    if visited.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns all transitive superclasses of `class_id` (excluding `TOBJ` unless directly listed).
+    pub fn superclasses(&self, class_id: ObjectId) -> Vec<ObjectId> {
+        let mut result = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(cdef) = self.classes.get(&class_id) {
+            for &p in &cdef.parents {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            result.push(curr);
+            if let Some(cdef) = self.classes.get(&curr) {
+                for &p in &cdef.parents {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Defines or updates a user `CLASS` and registers its reflexive descriptor facts.
+    pub fn define_class(
+        &mut self,
+        name: &str,
+        columns: Vec<ClassColumnSpec>,
+        genlk_name: Option<String>,
+    ) -> AbrialResult<ObjectId> {
+        if let Some(&existing_id) = self.class_by_name.get(name) {
+            let is_nuc = self.classes[&existing_id].is_nucleo;
+            if is_nuc {
+                return Err(AbrialError::ImmutableNucleo(format!(
+                    "cannot redefine Nucleo class '{name}'"
+                )));
+            }
+            if let Some(cdef) = self.classes.get_mut(&existing_id) {
+                if !columns.is_empty() {
+                    cdef.columns = columns;
+                }
+                if genlk_name.is_some() {
+                    cdef.genlk_name = genlk_name;
+                }
+            }
+            return Ok(existing_id);
+        }
+
+        let class_meta = self.nucleo().class;
+        let rel_categ = self.nucleo().rel_categ;
+        let categ_item = self.nucleo().categ_item;
+
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id: class_meta,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((class_meta, name.to_string()), id);
+        self.classes.insert(
+            id,
+            ClassDef {
+                id,
+                name: name.to_string(),
+                categ: Categ::Item,
+                columns,
+                genlk_name,
+                genlk_id: None,
+                parents: Vec::new(),
+                is_nucleo: false,
+            },
+        );
+        self.class_by_name.insert(name.to_string(), id);
+
+        // Reflexive CATEG fact (default ITEM).
+        self.insert_fact_raw(rel_categ, vec![id, categ_item], false, false)?;
+        Ok(id)
+    }
+
+    /// Ensures a class exists (implicit creation on first reference in a `LINK` or `ISA`/`CATEG`).
+    pub fn ensure_class(&mut self, name: &str) -> AbrialResult<ObjectId> {
+        if let Some(id) = self.class_id(name) {
+            Ok(id)
+        } else {
+            self.define_class(name, Vec::new(), None)
+        }
+    }
+
+    /// Sets a class's category (`CATEG(Class, SUPER|ITEM|DATA|VALUE)`) and syncs reflexive `CATEG` fact.
+    pub fn set_class_categ(&mut self, class_id: ObjectId, categ: Categ) -> AbrialResult<()> {
+        let Some(cdef) = self.classes.get(&class_id) else {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        };
+        if cdef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot alter category of Nucleo class '{}'",
+                cdef.name
+            )));
+        }
+        let rel_categ = self.nucleo().rel_categ;
+        let new_cat_obj = self.nucleo().categ_obj(categ);
+
+        // Retract previous reflexive CATEG fact for this class (since aspect 0 is UNIQ).
+        let old_facts: Vec<FactId> = self
+            .aspect_obj_index
+            .get(&(rel_categ, 0, class_id))
+            .cloned()
+            .unwrap_or_default();
+        for fid in old_facts {
+            self.retract_fact_internal(fid, false)?;
+        }
+
+        if let Some(cdef_mut) = self.classes.get_mut(&class_id) {
+            cdef_mut.categ = categ;
+        }
+        self.insert_fact_raw(rel_categ, vec![class_id, new_cat_obj], false, false)?;
+
+        // Update `is_poly` on existing aspects referencing this class.
+        let is_poly = categ == Categ::Super;
+        let mut poly_slots = Vec::new();
+        for ldef in self.links.values_mut() {
+            for asp in &mut ldef.aspects {
+                if asp.form.domain_class == class_id {
+                    asp.form.is_poly = is_poly;
+                    if is_poly {
+                        poly_slots.push(asp.id);
+                    }
+                }
+            }
+        }
+        let rel_poly = self.nucleo().rel_poly;
+        for sid in poly_slots {
+            self.insert_fact_raw(rel_poly, vec![sid], false, false)?;
+        }
+        Ok(())
+    }
+
+    /// Adds an `ISA(sub, sup)` inheritance edge with cycle checking and emits the reflexive `ISA` fact.
+    pub fn add_isa(&mut self, sub_id: ObjectId, sup_id: ObjectId) -> AbrialResult<()> {
+        let Some(sub_def) = self.classes.get(&sub_id) else {
+            return Err(AbrialError::Schema(format!("unknown subclass {sub_id}")));
+        };
+        if !self.classes.contains_key(&sup_id) {
+            return Err(AbrialError::Schema(format!("unknown superclass {sup_id}")));
+        }
+        if sub_def.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify ISA of Nucleo class '{}'",
+                sub_def.name
+            )));
+        }
+        if sub_id == sup_id || self.is_subclass_of(sup_id, sub_id) {
+            return Err(AbrialError::IsaCycle(sub_def.name.clone()));
+        }
+        if let Some(c) = self.classes.get_mut(&sub_id) {
+            if !c.parents.contains(&sup_id) {
+                c.parents.push(sup_id);
+            }
+        }
+        let rel_isa = self.nucleo().rel_isa;
+        self.insert_fact_raw(rel_isa, vec![sub_id, sup_id], false, false)?;
+        Ok(())
+    }
+
+    /// Defines an n-ary user relation (`LINK`) with all aspect descriptors, keys, and reflexive facts.
+    pub fn define_link(
+        &mut self,
+        name: &str,
+        ltype: LinkType,
+        aspects_in: Vec<AspectInput>,
+        key_names: Vec<Vec<String>>,
+    ) -> AbrialResult<ObjectId> {
+        if let Some(&existing) = self.link_by_name.get(name) {
+            if self.links[&existing].is_nucleo {
+                return Err(AbrialError::ImmutableNucleo(format!(
+                    "cannot redefine Nucleo relation '{name}'"
+                )));
+            }
+            return Err(AbrialError::Schema(format!(
+                "relation '{name}' is already defined"
+            )));
+        }
+        if aspects_in.is_empty() {
+            return Err(AbrialError::Schema(format!(
+                "relation '{name}' must have at least one aspect"
+            )));
+        }
+
+        let link_meta = self.nucleo().link;
+        let slot_meta = self.nucleo().slot;
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id: link_meta,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((link_meta, name.to_string()), id);
+
+        let mut aspects = Vec::with_capacity(aspects_in.len());
+        for (idx, a) in aspects_in.into_iter().enumerate() {
+            let Some(dom_def) = self.classes.get(&a.domain_class) else {
+                return Err(AbrialError::Schema(format!(
+                    "unknown domain class {} for aspect '{}.{}'",
+                    a.domain_class, name, a.name
+                )));
+            };
+            let domain_name = dom_def.name.clone();
+            let is_poly = dom_def.categ == Categ::Super || a.domain_class == self.nucleo().tobj;
+            let slot_id = self.alloc_obj_id();
+            let full_slot_name = format!("{name}\\{}", a.name);
+            let slot_rec = ObjectRecord {
+                id: slot_id,
+                class_id: slot_meta,
+                name: Some(full_slot_name.clone()),
+                parent_scope: Some(id),
+                value: None,
+                is_nucleo: false,
+            };
+            self.objects.insert(slot_id, slot_rec);
+            self.local_dict
+                .insert((id, slot_meta, a.name.clone()), slot_id);
+            self.global_dict.insert((slot_meta, full_slot_name), slot_id);
+            aspects.push(AspectDef {
+                id: slot_id,
+                name: a.name,
+                index: idx,
+                form: AspectForm {
+                    aspect_type: a.aspect_type,
+                    hold: a.hold,
+                    is_ref: a.is_ref,
+                    is_source: a.is_source,
+                    domain_class: a.domain_class,
+                    domain_name,
+                    is_poly,
+                    is_local: false,
+                },
+                param_names: a.param_names,
+            });
+        }
+
+        // Resolve composite KEY(aspect1, aspect2, ...) specifications.
+        let mut keys = Vec::with_capacity(key_names.len());
+        for key_group in key_names {
+            let mut key_indices = Vec::with_capacity(key_group.len());
+            for kname in key_group {
+                let idx = aspects
+                    .iter()
+                    .position(|a| a.name == kname)
+                    .ok_or_else(|| {
+                        AbrialError::Schema(format!(
+                            "KEY references unknown aspect '{kname}' in relation '{name}'"
+                        ))
+                    })?;
+                key_indices.push(idx);
+            }
+            if !key_indices.is_empty() {
+                keys.push(key_indices);
+            }
+        }
+
+        let ldef = LinkDef {
+            id,
+            name: name.to_string(),
+            ltype,
+            aspects: aspects.clone(),
+            keys,
+            is_nucleo: false,
+        };
+        self.links.insert(id, ldef);
+        self.link_by_name.insert(name.to_string(), id);
+
+        // Emit reflexive metamodel facts for the newly defined LINK and its SLOTs.
+        let nuc = self.nucleo().clone();
+        self.insert_fact_raw(nuc.rel_ltype, vec![id, nuc.ltype_obj(ltype)], false, false)?;
+        for asp in &aspects {
+            self.insert_fact_raw(nuc.rel_sl_lk, vec![asp.id, id], false, false)?;
+            self.insert_fact_raw(
+                nuc.rel_domain,
+                vec![asp.id, asp.form.domain_class],
+                false,
+                false,
+            )?;
+            self.insert_fact_raw(
+                nuc.rel_atype,
+                vec![asp.id, nuc.atype_obj(asp.form.aspect_type)],
+                false,
+                false,
+            )?;
+            if asp.form.hold {
+                self.insert_fact_raw(nuc.rel_hold, vec![asp.id], false, false)?;
+            }
+            if asp.form.is_source {
+                self.insert_fact_raw(nuc.rel_sour, vec![asp.id], false, false)?;
+            }
+            if asp.form.is_poly {
+                self.insert_fact_raw(nuc.rel_poly, vec![asp.id], false, false)?;
+            }
+        }
+
+        Ok(id)
+    }
+
+    /// Resolves forward `GENLK=RelName` references on classes and marks corresponding local aspects.
+    pub fn resolve_genlk_links(&mut self) -> AbrialResult<()> {
+        let pending: Vec<(ObjectId, String)> = self
+            .classes
+            .values()
+            .filter_map(|c| {
+                if c.genlk_id.is_none() {
+                    c.genlk_name.as_ref().map(|g| (c.id, g.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let rel_genlk = self.nucleo().rel_genlk;
+        let rel_local = self.nucleo().rel_local;
+
+        for (cid, gname) in pending {
+            let link_id = self.link_id(&gname).ok_or_else(|| {
+                AbrialError::Schema(format!(
+                    "CLASS '{}' references unknown GENLK relation '{gname}'",
+                    self.classes[&cid].name
+                ))
+            })?;
+            if let Some(cdef) = self.classes.get_mut(&cid) {
+                cdef.genlk_id = Some(link_id);
+            }
+            self.insert_fact_raw(rel_genlk, vec![cid, link_id], false, false)?;
+
+            // Mark the aspect whose domain is `cid` as `is_local = true`.
+            let mut local_slots = Vec::new();
+            if let Some(ldef) = self.links.get_mut(&link_id) {
+                for asp in &mut ldef.aspects {
+                    if asp.form.domain_class == cid {
+                        asp.form.is_local = true;
+                        local_slots.push(asp.id);
+                    }
+                }
+            }
+            for sid in local_slots {
+                self.insert_fact_raw(rel_local, vec![sid], false, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a virtual association clause (`VR`), upgrading the link's `ltype` to `Virt`.
+    pub fn add_association_clause(&mut self, clause: AssociationClause) -> AbrialResult<()> {
+        let link_id = self.link_id(&clause.rel_name).ok_or_else(|| {
+            AbrialError::Schema(format!(
+                "association references undeclared relation '{}'",
+                clause.rel_name
+            ))
+        })?;
+        let arity = self.links[&link_id].arity();
+        if clause.head_args.len() != arity {
+            return Err(AbrialError::ArityMismatch {
+                relation: clause.rel_name.clone(),
+                expected: arity,
+                actual: clause.head_args.len(),
+            });
+        }
+        if self.links[&link_id].is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot attach association clause to Nucleo relation '{}'",
+                clause.rel_name
+            )));
+        }
+
+        // Update link type to `Virt` and sync reflexive `LTYPE`.
+        if self.links[&link_id].ltype != LinkType::Virt {
+            self.links.get_mut(&link_id).unwrap().ltype = LinkType::Virt;
+            let rel_ltype = self.nucleo().rel_ltype;
+            let old: Vec<FactId> = self
+                .aspect_obj_index
+                .get(&(rel_ltype, 0, link_id))
+                .cloned()
+                .unwrap_or_default();
+            for fid in old {
+                self.retract_fact_internal(fid, false)?;
+            }
+            let virt_obj = self.nucleo().ltype_virt;
+            self.insert_fact_raw(rel_ltype, vec![link_id, virt_obj], false, false)?;
+        }
+
+        let entry = self
+            .associations
+            .entry(link_id)
+            .or_insert_with(|| AssociationDef {
+                link_id,
+                link_name: clause.rel_name.clone(),
+                clauses: Vec::new(),
+            });
+        entry.clauses.push(clause);
+        Ok(())
+    }
+
+    /// Registers a production rule (`RULE`), creates its reflexive descriptor, and indexes LHS predicates.
+    pub fn add_rule(&mut self, ast: RuleAst) -> AbrialResult<ObjectId> {
+        if self.rule_by_name.contains_key(&ast.name) {
+            return Err(AbrialError::Schema(format!(
+                "rule '{}' is already defined",
+                ast.name
+            )));
+        }
+        let rule_cls = self.nucleo().rule;
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id: rule_cls,
+            name: Some(ast.name.clone()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((rule_cls, ast.name.clone()), id);
+
+        // Index rule under its triggering LHS predicates:
+        // if a rule handles transient Event(s) (e.g. `IsLen`, `DoLess`, `Transfer`), trigger ONLY
+        // on those Event predicates so mutating helper REAL facts inside the handler does not re-fire
+        // the same in-flight event (`rules.htm:92-93, 115-130`).
+        let mut real_pred_ids = Vec::new();
+        let mut event_pred_ids = Vec::new();
+        for atom in &ast.lhs {
+            let pid = if let Some(lid) = self.link_id(&atom.rel_name) {
+                lid
+            } else {
+                // Implicitly register transient Event relation (`rules.htm:92-93`, e.g., `IsLen`, `DoLess`).
+                let tobj = self.nucleo().tobj;
+                let aspects = (0..atom.args.len())
+                    .map(|i| AspectInput {
+                        name: format!("arg{}", i + 1),
+                        param_names: Vec::new(),
+                        aspect_type: AspectType::Set,
+                        hold: false,
+                        is_ref: true,
+                        is_source: false,
+                        domain_class: tobj,
+                    })
+                    .collect();
+                self.define_link(&atom.rel_name, LinkType::Event, aspects, Vec::new())?
+            };
+            match self.links[&pid].ltype {
+                LinkType::Event => {
+                    if !event_pred_ids.contains(&pid) {
+                        event_pred_ids.push(pid);
+                    }
+                }
+                LinkType::Real | LinkType::Virt => {
+                    if !real_pred_ids.contains(&pid) {
+                        real_pred_ids.push(pid);
+                    }
+                }
+                LinkType::Prim => {}
+            }
+        }
+        let pred_ids = if event_pred_ids.is_empty() {
+            real_pred_ids
+        } else {
+            event_pred_ids
+        };
+        // Also ensure any transient Event relations referenced in RHS actions exist.
+        for alt in &ast.alternatives {
+            for act in alt {
+                if self.link_id(&act.rel_name).is_none() {
+                    let tobj = self.nucleo().tobj;
+                    let aspects = (0..act.args.len())
+                        .map(|i| AspectInput {
+                            name: format!("arg{}", i + 1),
+                            param_names: Vec::new(),
+                            aspect_type: AspectType::Set,
+                            hold: false,
+                            is_ref: true,
+                            is_source: false,
+                            domain_class: tobj,
+                        })
+                        .collect();
+                    self.define_link(&act.rel_name, LinkType::Event, aspects, Vec::new())?;
+                }
+            }
+        }
+
+        for pid in pred_ids {
+            self.rules_by_predicate.entry(pid).or_default().push(id);
+        }
+
+        let rname = ast.name.clone();
+        self.rules.insert(
+            id,
+            RuleDef {
+                id,
+                name: rname.clone(),
+                ast,
+                is_nucleo: false,
+            },
+        );
+        self.rule_by_name.insert(rname, id);
+        Ok(id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Object Management (Global, Local GENLK, Structural DATA, Scalar VALUE)
+    // -------------------------------------------------------------------------
+
+    /// Looks up a named object in `class_id` (or its subclasses if `class_id` is a `SUPER` class).
+    pub fn find_item(&self, class_id: ObjectId, name: &str) -> Option<ObjectId> {
+        if let Some(&id) = self.global_dict.get(&(class_id, name.to_string())) {
+            return Some(id);
+        }
+        // If `class_id` is polymorphic (`SUPER` or `TOBJ`), search subclasses deterministically.
+        let is_poly = self
+            .classes
+            .get(&class_id)
+            .map(|c| c.categ == Categ::Super)
+            .unwrap_or(false)
+            || self.nucleo.as_ref().is_some_and(|n| class_id == n.tobj);
+        if is_poly {
+            for (&cid, _) in &self.classes {
+                if cid != class_id && self.is_subclass_of(cid, class_id) {
+                    if let Some(&id) = self.global_dict.get(&(cid, name.to_string())) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Creates or retrieves a named `ITEM` object in `class_id`.
+    pub fn get_or_create_item(&mut self, class_id: ObjectId, name: &str) -> AbrialResult<ObjectId> {
+        if let Some(existing) = self.find_item(class_id, name) {
+            return Ok(existing);
+        }
+        if !self.classes.contains_key(&class_id) {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        }
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id,
+            name: Some(name.to_string()),
+            parent_scope: None,
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        self.global_dict.insert((class_id, name.to_string()), id);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RemoveObject { id });
+        }
+        Ok(id)
+    }
+
+    /// Creates or retrieves a local object scoped to `parent_obj` (for `GENLK` local classes).
+    pub fn get_or_create_local_item(
+        &mut self,
+        parent_obj: ObjectId,
+        class_id: ObjectId,
+        local_name: &str,
+    ) -> AbrialResult<ObjectId> {
+        if let Some(&id) = self
+            .local_dict
+            .get(&(parent_obj, class_id, local_name.to_string()))
+        {
+            return Ok(id);
+        }
+        if !self.classes.contains_key(&class_id) {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        }
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id,
+            name: Some(local_name.to_string()),
+            parent_scope: Some(parent_obj),
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        self.local_dict
+            .insert((parent_obj, class_id, local_name.to_string()), id);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RemoveObject { id });
+        }
+        Ok(id)
+    }
+
+    /// Resolves a compound local path `A\B\C` for target `class_id` via `GENLK` chain (creating intermediates if needed).
+    pub fn resolve_or_create_path(
+        &mut self,
+        path: &[String],
+        class_id: ObjectId,
+    ) -> AbrialResult<ObjectId> {
+        if path.is_empty() {
+            return Err(AbrialError::Schema("empty object path".to_string()));
+        }
+        if path.len() == 1 {
+            return self.get_or_create_item(class_id, &path[0]);
+        }
+
+        // Walk GENLK parent classes backwards to determine the class of each prefix segment.
+        let mut class_chain = vec![class_id];
+        let mut curr_cls = class_id;
+        for _ in 0..(path.len() - 1) {
+            let parent_cls = self
+                .classes
+                .get(&curr_cls)
+                .and_then(|c| c.genlk_id)
+                .and_then(|lid| self.links.get(&lid))
+                .and_then(|ldef| {
+                    ldef.aspects
+                        .iter()
+                        .find(|a| {
+                            a.form.domain_class != curr_cls
+                                && a.form.domain_class != self.nucleo().str_cls
+                        })
+                        .map(|a| a.form.domain_class)
+                })
+                .unwrap_or(self.nucleo().tobj);
+            class_chain.push(parent_cls);
+            curr_cls = parent_cls;
+        }
+        class_chain.reverse();
+
+        let mut scope_obj = self.get_or_create_item(class_chain[0], &path[0])?;
+        for idx in 1..path.len() {
+            let seg_cls = class_chain[idx];
+            scope_obj = self.get_or_create_local_item(scope_obj, seg_cls, &path[idx])?;
+        }
+        Ok(scope_obj)
+    }
+
+    /// Creates an unnamed structural `DATA` object (`#id`).
+    pub fn create_data_object(&mut self, class_id: ObjectId) -> AbrialResult<ObjectId> {
+        if !self.classes.contains_key(&class_id) {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        }
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id,
+            name: None,
+            parent_scope: None,
+            value: None,
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RemoveObject { id });
+        }
+        Ok(id)
+    }
+
+    /// Creates a distinct scalar `Value` object (`INT`, `NUM`, or `STR`).
+    /// Each scalar object is distinct so rules can mutate a specific fact's value object in place (`rules.htm:154-158`).
+    pub fn create_value_object(&mut self, value: Value) -> ObjectId {
+        let class_id = match &value {
+            Value::Int(_) => self.nucleo().int,
+            Value::Num(_) => self.nucleo().num,
+            Value::Str(_) => self.nucleo().str_cls,
+        };
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id,
+            name: None,
+            parent_scope: None,
+            value: Some(value),
+            is_nucleo: false,
+        };
+        self.objects.insert(id, rec);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RemoveObject { id });
+        }
+        id
+    }
+
+    /// Mutates a `Value` object in place, updating `aspect_val_index` and recording undo history.
+    pub fn set_object_value(&mut self, id: ObjectId, new_val: Value) -> AbrialResult<Vec<FactId>> {
+        let old_val = {
+            let obj = self
+                .objects
+                .get(&id)
+                .ok_or_else(|| AbrialError::Schema(format!("unknown object {id}")))?;
+            if obj.is_nucleo {
+                return Err(AbrialError::ImmutableNucleo(format!(
+                    "cannot mutate Nucleo object {id}"
+                )));
+            }
+            obj.value.clone()
+        };
+
+        if old_val.as_ref() == Some(&new_val) {
+            return Ok(Vec::new());
+        }
+
+        let affected: Vec<(FactId, usize)> = self.obj_facts.get(&id).cloned().unwrap_or_default();
+
+        // Remove old entries from aspect_val_index.
+        if let Some(ref ov) = old_val {
+            for &(fid, asp_idx) in &affected {
+                if let Some(f) = self.facts.get(&fid) {
+                    if let Some(vec) = self.aspect_val_index.get_mut(&(f.link_id, asp_idx, ov.clone()))
+                    {
+                        vec.retain(|&x| x != fid);
+                    }
+                }
+            }
+        }
+
+        // Update record + class_id if value variant changed (for untyped `SET`).
+        let new_class_id = match &new_val {
+            Value::Int(_) => self.nucleo().int,
+            Value::Num(_) => self.nucleo().num,
+            Value::Str(_) => self.nucleo().str_cls,
+        };
+        if let Some(obj) = self.objects.get_mut(&id) {
+            obj.value = Some(new_val.clone());
+            obj.class_id = new_class_id;
+        }
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RestoreObjectValue {
+                id,
+                old_value: old_val,
+            });
+        }
+
+        // Insert updated entries into aspect_val_index.
+        let mut affected_facts = Vec::with_capacity(affected.len());
+        for (fid, asp_idx) in affected {
+            if let Some(f) = self.facts.get(&fid) {
+                self.aspect_val_index
+                    .entry((f.link_id, asp_idx, new_val.clone()))
+                    .or_default()
+                    .push(fid);
+                if !affected_facts.contains(&fid) {
+                    affected_facts.push(fid);
+                }
+            }
+        }
+        Ok(affected_facts)
+    }
+
+    /// Deletes a user object and all facts referencing it (rejecting immutable Nucleo objects).
+    pub fn delete_object(&mut self, id: ObjectId) -> AbrialResult<()> {
+        let Some(rec) = self.objects.get(&id).cloned() else {
+            return Ok(());
+        };
+        if rec.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot delete Nucleo object {}",
+                self.display_object(id)
+            )));
+        }
+        // Retract all incident facts first.
+        let incident: Vec<FactId> = self
+            .obj_facts
+            .get(&id)
+            .map(|v| v.iter().map(|(fid, _)| *fid).collect())
+            .unwrap_or_default();
+        for fid in incident {
+            if self.facts.contains_key(&fid) {
+                self.retract_fact_internal(fid, false)?;
+            }
+        }
+        self.remove_object_raw(id);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RestoreObject { record: rec });
+        }
+        Ok(())
+    }
+
+    fn remove_object_raw(&mut self, id: ObjectId) {
+        if let Some(rec) = self.objects.remove(&id) {
+            if let Some(name) = rec.name {
+                if let Some(parent) = rec.parent_scope {
+                    self.local_dict.remove(&(parent, rec.class_id, name));
+                } else {
+                    self.global_dict.remove(&(rec.class_id, name));
+                }
+            }
+            self.obj_facts.remove(&id);
+        }
+    }
+
+    fn restore_object_raw(&mut self, rec: ObjectRecord) {
+        let id = rec.id;
+        if let Some(ref name) = rec.name {
+            if let Some(parent) = rec.parent_scope {
+                self.local_dict
+                    .insert((parent, rec.class_id, name.clone()), id);
+            } else {
+                self.global_dict.insert((rec.class_id, name.clone()), id);
+            }
+        }
+        self.objects.insert(id, rec);
+    }
+
+    /// Formats an object for human-readable display (respecting local `GENLK` paths and values).
+    pub fn display_object(&self, id: ObjectId) -> String {
+        let Some(rec) = self.objects.get(&id) else {
+            return format!("{id}");
+        };
+        if let Some(ref val) = rec.value {
+            return val.format_ddl();
+        }
+        if let Some(ref name) = rec.name {
+            if let Some(parent) = rec.parent_scope {
+                return format!("{}\\{name}", self.display_object(parent));
+            }
+            return name.clone();
+        }
+        format!("#{}", id.get())
+    }
+
+    /// Semantic equality of two object IDs: compares scalar `Value`s by content and entities by `ObjectId`.
+    pub fn objects_equal(&self, a: ObjectId, b: ObjectId) -> bool {
+        if a == b {
+            return true;
+        }
+        match (
+            self.objects.get(&a).and_then(|o| o.value.as_ref()),
+            self.objects.get(&b).and_then(|o| o.value.as_ref()),
+        ) {
+            (Some(va), Some(vb)) => va == vb,
+            _ => false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fact Assertion, Symmetric Indexing, UNIQ/KEY/HOLD Constraints & MOVE
+    // -------------------------------------------------------------------------
+
+    /// Asserts a ground n-ary fact directly (without triggering rules; use `assert_fact_tx` for active rules).
+    pub fn assert_fact(&mut self, link_id: ObjectId, args: Vec<ObjectId>) -> AbrialResult<FactId> {
+        self.insert_fact_raw(link_id, args, false, false)
+    }
+
+    /// Asserts a transient transactional event fact (automatically retracted when root transaction commits).
+    pub fn assert_event(&mut self, link_id: ObjectId, args: Vec<ObjectId>) -> AbrialResult<FactId> {
+        let fid = self.insert_fact_raw(link_id, args, false, true)?;
+        self.active_events.push(fid);
+        Ok(fid)
+    }
+
+    pub(crate) fn insert_fact_raw(
+        &mut self,
+        link_id: ObjectId,
+        args: Vec<ObjectId>,
+        is_nucleo: bool,
+        is_event: bool,
+    ) -> AbrialResult<FactId> {
+        let ldef = self
+            .links
+            .get(&link_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
+            .clone();
+
+        if args.len() != ldef.arity() {
+            return Err(AbrialError::ArityMismatch {
+                relation: ldef.name.clone(),
+                expected: ldef.arity(),
+                actual: args.len(),
+            });
+        }
+
+        // Domain validation with ISA inheritance.
+        for (idx, (&arg_id, asp)) in args.iter().zip(ldef.aspects.iter()).enumerate() {
+            let arg_rec = self.objects.get(&arg_id).ok_or_else(|| {
+                AbrialError::Schema(format!(
+                    "unknown object {arg_id} for '{}.{}' (pos {idx})",
+                    ldef.name, asp.name
+                ))
+            })?;
+            if !self.is_subclass_of(arg_rec.class_id, asp.form.domain_class) {
+                let actual_cls = self
+                    .classes
+                    .get(&arg_rec.class_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| arg_rec.class_id.to_string());
+                return Err(AbrialError::DomainMismatch {
+                    link: ldef.name.clone(),
+                    aspect: asp.name.clone(),
+                    expected: asp.form.domain_name.clone(),
+                    actual: actual_cls,
+                });
+            }
+        }
+
+        // Idempotent deduplication for identical non-event tuples (comparing Values semantically).
+        if !is_event {
+            if let Some(existing_fid) = self.find_matching_fact(link_id, &args) {
+                return Ok(existing_fid);
+            }
+        }
+
+        // Enforce UNIQ aspect cardinality (`ddl.htm:153-276`):
+        // an object in a `Uniq` slot may appear in at most one fact of this relation at that slot.
+        if !is_event {
+            for (idx, (&arg_id, asp)) in args.iter().zip(ldef.aspects.iter()).enumerate() {
+                if asp.form.aspect_type == AspectType::Uniq {
+                    let is_value_obj = self
+                        .objects
+                        .get(&arg_id)
+                        .and_then(|o| o.value.as_ref())
+                        .is_some();
+                    if !is_value_obj {
+                        if let Some(existing) = self.aspect_obj_index.get(&(link_id, idx, arg_id)) {
+                            if !existing.is_empty() {
+                                return Err(AbrialError::UniqViolation {
+                                    link: ldef.name.clone(),
+                                    aspect: asp.name.clone(),
+                                    object: self.display_object(arg_id),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Enforce composite KEY(...) uniqueness (`ddl.htm:304-324`).
+            for key_indices in &ldef.keys {
+                if let Some(first_idx) = key_indices.first().copied() {
+                    let candidates = self.facts_for_slot_arg(link_id, first_idx, args[first_idx]);
+                    for cand_fid in candidates {
+                        if let Some(cand) = self.facts.get(&cand_fid) {
+                            let all_match = key_indices
+                                .iter()
+                                .all(|&ki| self.objects_equal(cand.args[ki], args[ki]));
+                            if all_match {
+                                return Err(AbrialError::KeyViolation {
+                                    link: ldef.name.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let fid = self.alloc_fact_id();
+        let record = FactRecord {
+            id: fid,
+            link_id,
+            args: args.clone(),
+            is_nucleo,
+            is_event,
+        };
+        self.index_fact_insert(record, &ldef, None);
+
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RemoveFact { id: fid });
+        }
+        Ok(fid)
+    }
+
+    fn index_fact_insert(
+        &mut self,
+        record: FactRecord,
+        ldef: &LinkDef,
+        restore_positions: Option<&[usize]>,
+    ) {
+        let fid = record.id;
+        let link_id = record.link_id;
+        let args = record.args.clone();
+        self.facts.insert(fid, record);
+        self.facts_by_link.entry(link_id).or_default().push(fid);
+
+        for (idx, (&arg_id, asp)) in args.iter().zip(ldef.aspects.iter()).enumerate() {
+            if let Some(positions) = restore_positions {
+                let bucket = self
+                    .aspect_obj_index
+                    .entry((link_id, idx, arg_id))
+                    .or_default();
+                let pos = positions[idx].min(bucket.len());
+                bucket.insert(pos, fid);
+            } else if asp.form.aspect_type == AspectType::Set {
+                // Maintain deterministic sorted order for SET aspects (`ddl.htm:478-481`).
+                let key_new = self.fact_sort_key(fid);
+                let insert_at = self
+                    .aspect_obj_index
+                    .get(&(link_id, idx, arg_id))
+                    .map(|existing| {
+                        existing
+                            .iter()
+                            .position(|&existing_fid| self.fact_sort_key(existing_fid) > key_new)
+                            .unwrap_or(existing.len())
+                    })
+                    .unwrap_or(0);
+                self.aspect_obj_index
+                    .entry((link_id, idx, arg_id))
+                    .or_default()
+                    .insert(insert_at, fid);
+            } else {
+                self.aspect_obj_index
+                    .entry((link_id, idx, arg_id))
+                    .or_default()
+                    .push(fid);
+            }
+
+            if let Some(val) = self.objects.get(&arg_id).and_then(|o| o.value.clone()) {
+                self.aspect_val_index
+                    .entry((link_id, idx, val))
+                    .or_default()
+                    .push(fid);
+            }
+            self.obj_facts.entry(arg_id).or_default().push((fid, idx));
+        }
+    }
+
+    fn fact_sort_key(&self, fid: FactId) -> Vec<String> {
+        self.facts
+            .get(&fid)
+            .map(|f| {
+                f.args
+                    .iter()
+                    .map(|&oid| self.display_object(oid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Finds an existing fact matching `link_id` and all `args` (with semantic `Value` comparison).
+    pub fn find_matching_fact(&self, link_id: ObjectId, args: &[ObjectId]) -> Option<FactId> {
+        if args.is_empty() {
+            return None;
+        }
+        let candidates = self.facts_for_slot_arg(link_id, 0, args[0]);
+        for fid in candidates {
+            if let Some(f) = self.facts.get(&fid) {
+                if f.args.len() == args.len()
+                    && f.args
+                        .iter()
+                        .zip(args.iter())
+                        .all(|(&a, &b)| self.objects_equal(a, b))
+                {
+                    return Some(fid);
+                }
+            }
+        }
+        None
+    }
+
+    /// O(1) symmetric aspect lookup: returns all `FactId`s matching `(link_id, aspect_idx, arg)`.
+    /// If `arg` is a `Value` object, searches via `aspect_val_index` so value literals match semantically.
+    pub fn facts_for_slot_arg(
+        &self,
+        link_id: ObjectId,
+        aspect_idx: usize,
+        arg_id: ObjectId,
+    ) -> Vec<FactId> {
+        if let Some(val) = self.objects.get(&arg_id).and_then(|o| o.value.as_ref()) {
+            return self
+                .aspect_val_index
+                .get(&(link_id, aspect_idx, val.clone()))
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.aspect_obj_index
+            .get(&(link_id, aspect_idx, arg_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// O(1) symmetric lookup by literal scalar `Value`.
+    pub fn facts_for_slot_value(
+        &self,
+        link_id: ObjectId,
+        aspect_idx: usize,
+        val: &Value,
+    ) -> Vec<FactId> {
+        self.aspect_val_index
+            .get(&(link_id, aspect_idx, val.clone()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns all materialized facts of a relation `link_id`.
+    pub fn facts_of_link(&self, link_id: ObjectId) -> Vec<FactId> {
+        self.facts_by_link.get(&link_id).cloned().unwrap_or_default()
+    }
+
+    /// Retracts a fact, enforcing `Nucleo` immutability and cascading `HOLD` aspect ownership (`ddl.htm:267-271`).
+    pub fn retract_fact(&mut self, fid: FactId) -> AbrialResult<()> {
+        self.retract_fact_internal(fid, true)
+    }
+
+    /// Deletes all non-holding facts on an object's aspect (`_DELA`), rejecting holding aspects (`abrisref.htm:6932`).
+    pub fn delete_aspect_links(
+        &mut self,
+        obj_id: ObjectId,
+        link_id: ObjectId,
+        aspect_idx: usize,
+    ) -> AbrialResult<usize> {
+        let ldef = self
+            .links
+            .get(&link_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
+            .clone();
+        let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
+            AbrialError::Schema(format!("invalid aspect index {aspect_idx} on {}", ldef.name))
+        })?;
+        if asp.form.hold {
+            return Err(AbrialError::HoldingAspectProtected {
+                link: ldef.name,
+                aspect: asp.name.clone(),
+            });
+        }
+        let fids = self.facts_for_slot_arg(link_id, aspect_idx, obj_id);
+        let count = fids.len();
+        for fid in fids {
+            self.retract_fact_internal(fid, true)?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn retract_fact_internal(
+        &mut self,
+        fid: FactId,
+        cascade_hold: bool,
+    ) -> AbrialResult<()> {
+        let Some(rec) = self.facts.get(&fid).cloned() else {
+            return Ok(());
+        };
+        if rec.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot retract Nucleo fact {fid}"
+            )));
+        }
+
+        let ldef = self.links[&rec.link_id].clone();
+        let mut aspect_positions = Vec::with_capacity(rec.args.len());
+        let mut owned_to_cascade = Vec::new();
+
+        self.facts.remove(&fid);
+        if let Some(list) = self.facts_by_link.get_mut(&rec.link_id) {
+            list.retain(|&x| x != fid);
+        }
+
+        for (idx, (&arg_id, asp)) in rec.args.iter().zip(ldef.aspects.iter()).enumerate() {
+            let pos = self
+                .aspect_obj_index
+                .get_mut(&(rec.link_id, idx, arg_id))
+                .and_then(|bucket| {
+                    let p = bucket.iter().position(|&x| x == fid)?;
+                    bucket.remove(p);
+                    Some(p)
+                })
+                .unwrap_or(0);
+            aspect_positions.push(pos);
+
+            if let Some(val) = self.objects.get(&arg_id).and_then(|o| o.value.as_ref()) {
+                if let Some(vbucket) =
+                    self.aspect_val_index
+                        .get_mut(&(rec.link_id, idx, val.clone()))
+                {
+                    vbucket.retain(|&x| x != fid);
+                }
+            }
+            if let Some(of) = self.obj_facts.get_mut(&arg_id) {
+                of.retain(|&(f, a)| !(f == fid && a == idx));
+            }
+
+            if cascade_hold && asp.form.hold && !self.objects.get(&arg_id).is_some_and(|o| o.is_nucleo)
+            {
+                owned_to_cascade.push(arg_id);
+            }
+        }
+
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RestoreFact {
+                record: rec,
+                aspect_positions,
+            });
+        }
+
+        // Cascade deletion of owned objects that have no other remaining holding link.
+        for owned_id in owned_to_cascade {
+            if self.objects.contains_key(&owned_id) && !self.has_holding_link(owned_id) {
+                self.delete_object(owned_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn has_holding_link(&self, obj_id: ObjectId) -> bool {
+        self.obj_facts
+            .get(&obj_id)
+            .map(|links| {
+                links.iter().any(|&(fid, asp_idx)| {
+                    self.facts
+                        .get(&fid)
+                        .and_then(|f| self.links.get(&f.link_id))
+                        .and_then(|l| l.aspects.get(asp_idx))
+                        .is_some_and(|a| a.form.hold)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Reorders a fact inside a `LIST` aspect (`MOVE` primitive in `abrisref.htm:4772-4854`).
+    /// `new_pos` is 0-based (clamped to valid range).
+    pub fn move_list_fact(
+        &mut self,
+        link_id: ObjectId,
+        aspect_idx: usize,
+        obj_id: ObjectId,
+        fid: FactId,
+        new_pos: usize,
+    ) -> AbrialResult<()> {
+        let ldef = self
+            .links
+            .get(&link_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?;
+        let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
+            AbrialError::Schema(format!("invalid aspect index {aspect_idx} on {}", ldef.name))
+        })?;
+        if asp.form.aspect_type != AspectType::List {
+            return Err(AbrialError::Schema(format!(
+                "MOVE requires a LIST aspect, but '{}.{}' is {}",
+                ldef.name, asp.name, asp.form.aspect_type
+            )));
+        }
+
+        let bucket = self
+            .aspect_obj_index
+            .get_mut(&(link_id, aspect_idx, obj_id))
+            .ok_or_else(|| AbrialError::Schema("fact not found in aspect bucket".to_string()))?;
+        let old_idx = bucket
+            .iter()
+            .position(|&x| x == fid)
+            .ok_or_else(|| AbrialError::Schema(format!("fact {fid} not found in list")))?;
+        let old_order = bucket.clone();
+        bucket.remove(old_idx);
+        let target = new_pos.min(bucket.len());
+        bucket.insert(target, fid);
+
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RestoreListOrder {
+                link_id,
+                aspect_idx,
+                obj_id,
+                old_order,
+            });
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Transaction Savepoint & Rollback
+    // -------------------------------------------------------------------------
+
+    pub fn begin_transaction(&mut self) -> Savepoint {
+        self.tx_active = true;
+        self.undo_log.savepoint()
+    }
+
+    pub fn savepoint(&self) -> Savepoint {
+        self.undo_log.savepoint()
+    }
+
+    /// Rolls back all network mutations recorded since `sp` in exact reverse order.
+    pub fn rollback_to(&mut self, sp: Savepoint) {
+        let entries = self.undo_log.pop_since(sp);
+        let was_active = self.tx_active;
+        self.tx_active = false;
+
+        for entry in entries {
+            match entry {
+                UndoEntry::RemoveObject { id } => {
+                    self.remove_object_raw(id);
+                }
+                UndoEntry::RestoreObject { record } => {
+                    self.restore_object_raw(record);
+                }
+                UndoEntry::RestoreObjectValue { id, old_value } => {
+                    let current_val = self.objects.get(&id).and_then(|o| o.value.clone());
+                    let affected: Vec<(FactId, usize)> =
+                        self.obj_facts.get(&id).cloned().unwrap_or_default();
+                    if let Some(ref cv) = current_val {
+                        for &(fid, asp_idx) in &affected {
+                            if let Some(f) = self.facts.get(&fid) {
+                                if let Some(v) = self
+                                    .aspect_val_index
+                                    .get_mut(&(f.link_id, asp_idx, cv.clone()))
+                                {
+                                    v.retain(|&x| x != fid);
+                                }
+                            }
+                        }
+                    }
+                    let restored_cls = old_value.as_ref().map(|ov| match ov {
+                        Value::Int(_) => self.nucleo().int,
+                        Value::Num(_) => self.nucleo().num,
+                        Value::Str(_) => self.nucleo().str_cls,
+                    });
+                    if let Some(obj) = self.objects.get_mut(&id) {
+                        obj.value = old_value.clone();
+                        if let Some(cid) = restored_cls {
+                            obj.class_id = cid;
+                        }
+                    }
+                    if let Some(ref ov) = old_value {
+                        for &(fid, asp_idx) in &affected {
+                            if let Some(f) = self.facts.get(&fid) {
+                                self.aspect_val_index
+                                    .entry((f.link_id, asp_idx, ov.clone()))
+                                    .or_default()
+                                    .push(fid);
+                            }
+                        }
+                    }
+                }
+                UndoEntry::RemoveFact { id } => {
+                    self.active_events.retain(|&e| e != id);
+                    let _ = self.retract_fact_internal(id, false);
+                }
+                UndoEntry::RestoreFact {
+                    record,
+                    aspect_positions,
+                } => {
+                    let ldef = self.links[&record.link_id].clone();
+                    if record.is_event {
+                        self.active_events.push(record.id);
+                    }
+                    self.index_fact_insert(record, &ldef, Some(&aspect_positions));
+                }
+                UndoEntry::RestoreListOrder {
+                    link_id,
+                    aspect_idx,
+                    obj_id,
+                    old_order,
+                } => {
+                    self.aspect_obj_index
+                        .insert((link_id, aspect_idx, obj_id), old_order);
+                }
+            }
+        }
+
+        self.tx_active = was_active;
+    }
+
+    /// Commits the root transaction, automatically retracting all transient events (`rules.htm:92-93`).
+    pub fn commit_transaction(&mut self) -> AbrialResult<()> {
+        self.tx_active = false;
+        let events: Vec<FactId> = self.active_events.drain(..).collect();
+        for ev in events {
+            if self.facts.contains_key(&ev) {
+                self.retract_fact_internal(ev, false)?;
+            }
+        }
+        self.undo_log.clear();
+        Ok(())
+    }
+
+    /// Aborts the root transaction, rolling back everything since `sp` and clearing event state.
+    pub fn abort_transaction(&mut self, sp: Savepoint) {
+        self.rollback_to(sp);
+        self.tx_active = false;
+        self.active_events.clear();
+        self.undo_log.clear();
+    }
+}

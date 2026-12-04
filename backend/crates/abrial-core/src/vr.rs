@@ -1,0 +1,1190 @@
+use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, TermAst};
+use crate::ddl::parse_query_atom;
+use crate::error::{AbrialError, AbrialResult};
+use crate::ids::{AspectType, LinkType, ObjectId, Value};
+use crate::primitives::{
+    apply_construct_or_convert, apply_mutating_op, coerce_for_let, eval_comparison, values_equal,
+    PrimitiveOp,
+};
+use crate::storage::Network;
+use std::collections::{BTreeMap, HashSet};
+
+/// One argument in a query against a `REAL`, `VIRT`, `EVENT`, or `PRIM` relation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryArg {
+    BoundObj(ObjectId),
+    BoundVal(Value),
+    Var(String),
+    Wildcard,
+}
+
+/// Evaluation options for virtual association & relational queries.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryOptions {
+    /// When `false` (classic Abrial default, `vr.htm:430-463`), rejects unbound scans of virtual associations.
+    pub allow_open_scan: bool,
+    /// When `true`, attaches a full derivation/provenance tree to every returned row.
+    pub record_trace: bool,
+    pub max_depth: usize,
+    pub max_steps: usize,
+}
+
+impl Default for QueryOptions {
+    fn default() -> Self {
+        Self {
+            allow_open_scan: false,
+            record_trace: false,
+            max_depth: 64,
+            max_steps: 100_000,
+        }
+    }
+}
+
+/// Provenance derivation node showing how a query tuple was proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivationNode {
+    pub atom: String,
+    pub kind: String,
+    pub bindings: BTreeMap<String, String>,
+    pub children: Vec<DerivationNode>,
+}
+
+/// One resolved answer row (may have 0 columns when all query arguments are ground, per `vr.htm:474-481`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryRow {
+    pub bindings: BTreeMap<String, String>,
+    pub object_ids: BTreeMap<String, ObjectId>,
+    pub values: BTreeMap<String, Value>,
+    pub trace: Option<DerivationNode>,
+}
+
+/// Query result table returned by `Network::query`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryResult {
+    pub relation: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<QueryRow>,
+}
+
+impl QueryResult {
+    pub fn is_true(&self) -> bool {
+        !self.rows.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Binding {
+    Obj(ObjectId),
+    Temp(usize),
+}
+
+#[derive(Debug, Clone)]
+struct EvalFrame {
+    env: BTreeMap<String, Binding>,
+    temps: Vec<Value>,
+}
+
+impl EvalFrame {
+    fn new() -> Self {
+        Self {
+            env: BTreeMap::new(),
+            temps: Vec::new(),
+        }
+    }
+
+    fn alloc_temp(&mut self, val: Value) -> usize {
+        let idx = self.temps.len();
+        self.temps.push(val);
+        idx
+    }
+
+    fn get_obj(&self, var: &str) -> Option<ObjectId> {
+        match self.env.get(var) {
+            Some(Binding::Obj(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn get_val(&self, net: &Network, var: &str) -> Option<Value> {
+        match self.env.get(var) {
+            Some(Binding::Temp(idx)) => self.temps.get(*idx).cloned(),
+            Some(Binding::Obj(id)) => net.object(*id).and_then(|o| o.value.clone()),
+            None => None,
+        }
+    }
+
+    fn display_binding(&self, net: &Network, b: &Binding) -> String {
+        match b {
+            Binding::Obj(id) => net.display_object(*id),
+            Binding::Temp(idx) => self
+                .temps
+                .get(*idx)
+                .map(|v| v.format_ddl())
+                .unwrap_or_else(|| "<unset>".to_string()),
+        }
+    }
+}
+
+struct VrEvaluator<'a> {
+    net: &'a Network,
+    options: QueryOptions,
+    steps: usize,
+}
+
+impl<'a> VrEvaluator<'a> {
+    fn tick(&mut self) -> AbrialResult<()> {
+        self.steps += 1;
+        if self.steps > self.options.max_steps {
+            return Err(AbrialError::StepLimitExceeded(self.options.max_steps));
+        }
+        Ok(())
+    }
+
+    fn eval_call(
+        &mut self,
+        rel_name: &str,
+        args: &[QueryArg],
+        depth: usize,
+    ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
+        self.tick()?;
+        if depth > self.options.max_depth {
+            return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
+        }
+
+        // Check built-in primitive first.
+        if let Some(op) = PrimitiveOp::from_name(rel_name) {
+            let mut frame = EvalFrame::new();
+            let atom_terms: Vec<TermAst> = args.iter().map(query_arg_to_term).collect();
+            let atom = CondAtomAst {
+                quantifier: Quantifier::None,
+                rel_name: rel_name.to_string(),
+                args: atom_terms,
+                span: Default::default(),
+            };
+            let ok = self.eval_primitive(op, &atom, &mut frame)?;
+            if ok {
+                let trace = self.make_trace(&atom, "PRIM", &frame, Vec::new());
+                return Ok(vec![(frame, trace)]);
+            }
+            return Ok(Vec::new());
+        }
+
+        let link_id = self
+            .net
+            .link_id(rel_name)
+            .ok_or_else(|| AbrialError::Query(format!("unknown relation '{rel_name}'")))?;
+        let ldef = &self.net.links[&link_id];
+        if args.len() != ldef.arity() {
+            return Err(AbrialError::ArityMismatch {
+                relation: rel_name.to_string(),
+                expected: ldef.arity(),
+                actual: args.len(),
+            });
+        }
+
+        match ldef.ltype {
+            LinkType::Real | LinkType::Event => self.eval_real_call(link_id, args),
+            LinkType::Virt => self.eval_virt_call(link_id, args, depth),
+            LinkType::Prim => unreachable!("handled above"),
+        }
+    }
+
+    fn eval_real_call(
+        &mut self,
+        link_id: ObjectId,
+        args: &[QueryArg],
+    ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
+        self.tick()?;
+        let ldef = &self.net.links[&link_id];
+
+        // Choose the most selective bound slot for symmetric O(1) index lookup.
+        let mut best_candidates: Option<Vec<crate::ids::FactId>> = None;
+        for (idx, arg) in args.iter().enumerate() {
+            let cands = match arg {
+                QueryArg::BoundObj(oid) => Some(self.net.facts_for_slot_arg(link_id, idx, *oid)),
+                QueryArg::BoundVal(val) => Some(self.net.facts_for_slot_value(link_id, idx, val)),
+                QueryArg::Var(_) | QueryArg::Wildcard => None,
+            };
+            if let Some(list) = cands {
+                let replace = match &best_candidates {
+                    None => true,
+                    Some(prev) => list.len() < prev.len(),
+                };
+                if replace {
+                    best_candidates = Some(list);
+                }
+            }
+        }
+
+        let candidates = best_candidates.unwrap_or_else(|| self.net.facts_of_link(link_id));
+        let mut results = Vec::new();
+
+        for fid in candidates {
+            let Some(fact) = self.net.fact(fid) else {
+                continue;
+            };
+            let mut frame = EvalFrame::new();
+            let mut matched = true;
+            for (arg, &fact_oid) in args.iter().zip(fact.args.iter()) {
+                match arg {
+                    QueryArg::Wildcard => {}
+                    QueryArg::BoundObj(expected) => {
+                        if !self.net.objects_equal(*expected, fact_oid) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    QueryArg::BoundVal(expected_val) => {
+                        let actual = self.net.object(fact_oid).and_then(|o| o.value.as_ref());
+                        if !actual.is_some_and(|v| values_equal(v, expected_val)) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    QueryArg::Var(vname) => {
+                        if let Some(prev) = frame.env.get(vname) {
+                            match prev {
+                                Binding::Obj(prev_oid) => {
+                                    if !self.net.objects_equal(*prev_oid, fact_oid) {
+                                        matched = false;
+                                        break;
+                                    }
+                                }
+                                Binding::Temp(tidx) => {
+                                    let pv = &frame.temps[*tidx];
+                                    let av =
+                                        self.net.object(fact_oid).and_then(|o| o.value.as_ref());
+                                    if !av.is_some_and(|v| values_equal(v, pv)) {
+                                        matched = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            frame.env.insert(vname.clone(), Binding::Obj(fact_oid));
+                        }
+                    }
+                }
+            }
+            if matched {
+                let trace = if self.options.record_trace {
+                    let arg_strs: Vec<String> = fact
+                        .args
+                        .iter()
+                        .map(|&id| self.net.display_object(id))
+                        .collect();
+                    Some(DerivationNode {
+                        atom: format!("{}({})", ldef.name, arg_strs.join(", ")),
+                        kind: ldef.ltype.as_str().to_string(),
+                        bindings: frame
+                            .env
+                            .iter()
+                            .map(|(k, b)| (k.clone(), frame.display_binding(self.net, b)))
+                            .collect(),
+                        children: Vec::new(),
+                    })
+                } else {
+                    None
+                };
+                results.push((frame, trace));
+            }
+        }
+        Ok(results)
+    }
+
+    fn eval_virt_call(
+        &mut self,
+        link_id: ObjectId,
+        args: &[QueryArg],
+        depth: usize,
+    ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
+        let ldef = &self.net.links[&link_id];
+
+        // Check Abrial computability rule (`ddl.htm:273-276`, `vr.htm:430-463`):
+        // all `*` source aspects MUST be bound AND at least one non-target aspect MUST be bound.
+        if !self.options.allow_open_scan {
+            let mut has_bound_non_target = false;
+            for (asp, arg) in ldef.aspects.iter().zip(args.iter()) {
+                let is_bound = matches!(arg, QueryArg::BoundObj(_) | QueryArg::BoundVal(_));
+                if asp.form.is_source && !is_bound {
+                    return Err(AbrialError::UnboundAssociation(ldef.name.clone()));
+                }
+                if asp.form.aspect_type != AspectType::Target && is_bound {
+                    has_bound_non_target = true;
+                }
+            }
+            if !has_bound_non_target {
+                return Err(AbrialError::UnboundAssociation(ldef.name.clone()));
+            }
+        }
+
+        let Some(assoc) = self.net.associations.get(&link_id) else {
+            return Ok(Vec::new());
+        };
+        let clauses: Vec<AssociationClause> = assoc.clauses.clone();
+        let mut all_results = Vec::new();
+
+        for clause in &clauses {
+            // Build local clause frame by unifying head args with caller's `args`.
+            let mut local_frame = EvalFrame::new();
+            let mut head_vars = HashSet::new();
+            let mut unify_ok = true;
+
+            for (idx, (head_term, call_arg)) in
+                clause.head_args.iter().zip(args.iter()).enumerate()
+            {
+                let dom_cls = ldef.aspects[idx].form.domain_class;
+                if let Some(hvar) = head_term.simple_ident() {
+                    head_vars.insert(hvar.to_string());
+                    match call_arg {
+                        QueryArg::BoundObj(oid) => {
+                            if let Some(prev) = local_frame.get_obj(hvar) {
+                                if !self.net.objects_equal(prev, *oid) {
+                                    unify_ok = false;
+                                    break;
+                                }
+                            } else {
+                                local_frame.env.insert(hvar.to_string(), Binding::Obj(*oid));
+                            }
+                        }
+                        QueryArg::BoundVal(val) => {
+                            if let Some(prev) = local_frame.get_val(self.net, hvar) {
+                                if !values_equal(&prev, val) {
+                                    unify_ok = false;
+                                    break;
+                                }
+                            } else {
+                                let tidx = local_frame.alloc_temp(val.clone());
+                                local_frame
+                                    .env
+                                    .insert(hvar.to_string(), Binding::Temp(tidx));
+                            }
+                        }
+                        QueryArg::Var(_) | QueryArg::Wildcard => {}
+                    }
+                } else {
+                    // Constant in association head
+                    let expected = self.resolve_constant_term(head_term, dom_cls)?;
+                    match (expected, call_arg) {
+                        (Some(QueryArg::BoundObj(eoid)), QueryArg::BoundObj(coid)) => {
+                            if !self.net.objects_equal(eoid, *coid) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundVal(ev)), QueryArg::BoundVal(cv)) => {
+                            if !values_equal(&ev, cv) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundVal(ev)), QueryArg::BoundObj(coid)) => {
+                            let av = self.net.object(*coid).and_then(|o| o.value.as_ref());
+                            if !av.is_some_and(|v| values_equal(v, &ev)) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (None, _) => {
+                            unify_ok = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !unify_ok {
+                continue;
+            }
+
+            // Evaluate body conjunction with backtracking.
+            let body_solutions =
+                self.eval_body(&clause.body, 0, local_frame, &head_vars, depth + 1)?;
+
+            // Project clause head bindings back onto caller's `QueryArg::Var`s.
+            for (sol_frame, child_traces) in body_solutions {
+                let mut caller_frame = EvalFrame::new();
+                let mut proj_ok = true;
+
+                for (idx, (head_term, call_arg)) in
+                    clause.head_args.iter().zip(args.iter()).enumerate()
+                {
+                    let dom_cls = ldef.aspects[idx].form.domain_class;
+                    let resolved_head = if let Some(hvar) = head_term.simple_ident() {
+                        match sol_frame.env.get(hvar) {
+                            Some(Binding::Obj(oid)) => Some(QueryArg::BoundObj(*oid)),
+                            Some(Binding::Temp(tidx)) => {
+                                Some(QueryArg::BoundVal(sol_frame.temps[*tidx].clone()))
+                            }
+                            None => None,
+                        }
+                    } else {
+                        self.resolve_constant_term(head_term, dom_cls)?
+                    };
+
+                    match call_arg {
+                        QueryArg::Wildcard => {}
+                        QueryArg::BoundObj(expected) => match resolved_head {
+                            Some(QueryArg::BoundObj(actual))
+                                if self.net.objects_equal(*expected, actual) => {}
+                            Some(QueryArg::BoundVal(actual_v))
+                                if self
+                                    .net
+                                    .object(*expected)
+                                    .and_then(|o| o.value.as_ref())
+                                    .is_some_and(|ev| values_equal(ev, &actual_v)) => {}
+                            _ => {
+                                proj_ok = false;
+                                break;
+                            }
+                        },
+                        QueryArg::BoundVal(expected_v) => match resolved_head {
+                            Some(QueryArg::BoundVal(actual_v))
+                                if values_equal(expected_v, &actual_v) => {}
+                            Some(QueryArg::BoundObj(actual_o))
+                                if self
+                                    .net
+                                    .object(actual_o)
+                                    .and_then(|o| o.value.as_ref())
+                                    .is_some_and(|av| values_equal(expected_v, av)) => {}
+                            _ => {
+                                proj_ok = false;
+                                break;
+                            }
+                        },
+                        QueryArg::Var(cvar) => match resolved_head {
+                            Some(QueryArg::BoundObj(oid)) => {
+                                if let Some(prev) = caller_frame.get_obj(cvar) {
+                                    if !self.net.objects_equal(prev, oid) {
+                                        proj_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    caller_frame.env.insert(cvar.clone(), Binding::Obj(oid));
+                                }
+                            }
+                            Some(QueryArg::BoundVal(val)) => {
+                                if let Some(prev) = caller_frame.get_val(self.net, cvar) {
+                                    if !values_equal(&prev, &val) {
+                                        proj_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    let tidx = caller_frame.alloc_temp(val);
+                                    caller_frame.env.insert(cvar.clone(), Binding::Temp(tidx));
+                                }
+                            }
+                            _ => {
+                                proj_ok = false;
+                                break;
+                            }
+                        },
+                    }
+                }
+
+                if proj_ok {
+                    let trace = if self.options.record_trace {
+                        let rendered_head: Vec<String> = clause
+                            .head_args
+                            .iter()
+                            .map(|t| match t.simple_ident() {
+                                Some(v) => sol_frame
+                                    .env
+                                    .get(v)
+                                    .map(|b| sol_frame.display_binding(self.net, b))
+                                    .unwrap_or_else(|| v.to_string()),
+                                None => format!("{t:?}"),
+                            })
+                            .collect();
+                        Some(DerivationNode {
+                            atom: format!("{}({})", ldef.name, rendered_head.join(", ")),
+                            kind: "VIRT".to_string(),
+                            bindings: caller_frame
+                                .env
+                                .iter()
+                                .map(|(k, b)| {
+                                    (k.clone(), caller_frame.display_binding(self.net, b))
+                                })
+                                .collect(),
+                            children: child_traces,
+                        })
+                    } else {
+                        None
+                    };
+                    all_results.push((caller_frame, trace));
+                }
+            }
+        }
+
+        Ok(all_results)
+    }
+
+    fn eval_body(
+        &mut self,
+        body: &[CondAtomAst],
+        idx: usize,
+        frame: EvalFrame,
+        head_vars: &HashSet<String>,
+        depth: usize,
+    ) -> AbrialResult<Vec<(EvalFrame, Vec<DerivationNode>)>> {
+        self.tick()?;
+        if idx >= body.len() {
+            return Ok(vec![(frame, Vec::new())]);
+        }
+
+        let atom = &body[idx];
+        match atom.quantifier {
+            Quantifier::Neg => {
+                // Negation as failure (`~Cond`): succeeds iff `Cond` yields 0 solutions.
+                let mut plain = atom.clone();
+                plain.quantifier = Quantifier::None;
+                let sub = self.eval_single_atom(&plain, &frame, head_vars, depth)?;
+                if sub.is_empty() {
+                    let mut rest = self.eval_body(body, idx + 1, frame.clone(), head_vars, depth)?;
+                    if self.options.record_trace {
+                        let node = self.make_trace(atom, "NEG", &frame, Vec::new());
+                        if let Some(n) = node {
+                            for (_, traces) in &mut rest {
+                                traces.insert(0, n.clone());
+                            }
+                        }
+                    }
+                    Ok(rest)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Quantifier::Once => {
+                // Existential cut (`^Cond`): keep at most the first solution (`ddl.htm:541-545`).
+                let mut plain = atom.clone();
+                plain.quantifier = Quantifier::None;
+                let sub = self.eval_single_atom(&plain, &frame, head_vars, depth)?;
+                if let Some((next_frame, sub_trace)) = sub.into_iter().next() {
+                    let mut rest = self.eval_body(body, idx + 1, next_frame, head_vars, depth)?;
+                    if self.options.record_trace {
+                        let node = self.make_trace(
+                            atom,
+                            "ONCE",
+                            &frame,
+                            sub_trace.into_iter().collect(),
+                        );
+                        if let Some(n) = node {
+                            for (_, traces) in &mut rest {
+                                traces.insert(0, n.clone());
+                            }
+                        }
+                    }
+                    Ok(rest)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Quantifier::Rep => {
+                // Side-effect loop (`@Cond`, `ddl.htm:533-536`): runs `Cond` for all matches; always succeeds.
+                // Note: if the remainder of the clause mutates an outer temp variable (e.g., `@Item(X,V), ADD(S,V)`),
+                // executing each solution sequentially accumulates into the outer frame's temp cells.
+                let mut plain = atom.clone();
+                plain.quantifier = Quantifier::None;
+                let sub = self.eval_single_atom(&plain, &frame, head_vars, depth)?;
+
+                // Look ahead: if subsequent atoms are mutating primitives (`ADD`/`SUB`/`MUL`/`DIV`/`CAT`)
+                // acting on outer variables (accumulator pattern from `vr.htm:667-671`), fold them per iteration!
+                let mut accum_end = idx + 1;
+                while accum_end < body.len() {
+                    let next_atom = &body[accum_end];
+                    if next_atom.quantifier == Quantifier::None
+                        && PrimitiveOp::from_name(&next_atom.rel_name)
+                            .is_some_and(|op| op.is_mutating_arith_or_cat())
+                        && next_atom
+                            .args
+                            .first()
+                            .and_then(|t| t.simple_ident())
+                            .is_some_and(|v| frame.env.contains_key(v))
+                    {
+                        accum_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let mut acc_frame = frame.clone();
+                let mut loop_children = Vec::new();
+                for (mut iter_frame, sub_trace) in sub {
+                    // Synchronize updated outer temp values into `iter_frame`.
+                    for (k, b) in &acc_frame.env {
+                        if let Binding::Temp(tidx) = b {
+                            if let Some(val) = acc_frame.temps.get(*tidx) {
+                                if let Some(Binding::Temp(itidx)) = iter_frame.env.get(k) {
+                                    if *itidx < iter_frame.temps.len() {
+                                        iter_frame.temps[*itidx] = val.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(st) = sub_trace {
+                        loop_children.push(st);
+                    }
+                    // Run folded accumulator steps on `iter_frame`, copying updated outer temps back to `acc_frame`.
+                    for step_atom in &body[(idx + 1)..accum_end] {
+                        if let Some(op) = PrimitiveOp::from_name(&step_atom.rel_name) {
+                            let _ = self.eval_primitive(op, step_atom, &mut iter_frame)?;
+                        }
+                    }
+                    for (k, b) in &acc_frame.env {
+                        if let Binding::Temp(tidx) = b {
+                            if let Some(Binding::Temp(itidx)) = iter_frame.env.get(k) {
+                                if let Some(v) = iter_frame.temps.get(*itidx).cloned() {
+                                    acc_frame.temps[*tidx] = v;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut rest = self.eval_body(body, accum_end, acc_frame.clone(), head_vars, depth)?;
+                if self.options.record_trace {
+                    let node = self.make_trace(atom, "REP", &acc_frame, loop_children);
+                    if let Some(n) = node {
+                        for (_, traces) in &mut rest {
+                            traces.insert(0, n.clone());
+                        }
+                    }
+                }
+                Ok(rest)
+            }
+            Quantifier::None => {
+                let sub = self.eval_single_atom(atom, &frame, head_vars, depth)?;
+                let mut out = Vec::new();
+                for (next_frame, sub_trace) in sub {
+                    let mut rest = self.eval_body(body, idx + 1, next_frame, head_vars, depth)?;
+                    if let Some(st) = sub_trace {
+                        for (_, traces) in &mut rest {
+                            traces.insert(0, st.clone());
+                        }
+                    }
+                    out.extend(rest);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn eval_single_atom(
+        &mut self,
+        atom: &CondAtomAst,
+        frame: &EvalFrame,
+        head_vars: &HashSet<String>,
+        depth: usize,
+    ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
+        if let Some(op) = PrimitiveOp::from_name(&atom.rel_name) {
+            let mut next = frame.clone();
+            if self.eval_primitive(op, atom, &mut next)? {
+                let trace = self.make_trace(atom, "PRIM", &next, Vec::new());
+                return Ok(vec![(next, trace)]);
+            }
+            return Ok(Vec::new());
+        }
+
+        let link_id = self.net.link_id(&atom.rel_name).ok_or_else(|| {
+            AbrialError::Query(format!("unknown relation '{}' in clause", atom.rel_name))
+        })?;
+        let ldef = &self.net.links[&link_id];
+        if atom.args.len() != ldef.arity() {
+            return Err(AbrialError::ArityMismatch {
+                relation: atom.rel_name.clone(),
+                expected: ldef.arity(),
+                actual: atom.args.len(),
+            });
+        }
+
+        // Convert AST terms into QueryArgs using current `frame` bindings & domain constant lookup.
+        let mut call_args = Vec::with_capacity(atom.args.len());
+        for (idx, term) in atom.args.iter().enumerate() {
+            let dom_cls = ldef.aspects[idx].form.domain_class;
+            match self.term_to_query_arg(term, dom_cls, frame, head_vars)? {
+                Some(qa) => call_args.push(qa),
+                None => return Ok(Vec::new()), // constant doesn't exist in DB -> 0 matches
+            }
+        }
+
+        let matches = self.eval_call(&atom.rel_name, &call_args, depth)?;
+        let mut merged = Vec::with_capacity(matches.len());
+        for (sub_frame, trace) in matches {
+            let mut next = frame.clone();
+            let mut ok = true;
+            for (var, binding) in sub_frame.env {
+                match binding {
+                    Binding::Obj(oid) => {
+                        if let Some(prev) = next.get_obj(&var) {
+                            if !self.net.objects_equal(prev, oid) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            next.env.insert(var, Binding::Obj(oid));
+                        }
+                    }
+                    Binding::Temp(tidx) => {
+                        let val = sub_frame.temps[tidx].clone();
+                        if let Some(prev) = next.get_val(self.net, &var) {
+                            if !values_equal(&prev, &val) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            let nt = next.alloc_temp(val);
+                            next.env.insert(var, Binding::Temp(nt));
+                        }
+                    }
+                }
+            }
+            if ok {
+                merged.push((next, trace));
+            }
+        }
+        Ok(merged)
+    }
+
+    fn term_to_query_arg(
+        &self,
+        term: &TermAst,
+        domain_cls: ObjectId,
+        frame: &EvalFrame,
+        head_vars: &HashSet<String>,
+    ) -> AbrialResult<Option<QueryArg>> {
+        match term {
+            TermAst::Int(i) => Ok(Some(QueryArg::BoundVal(Value::Int(*i)))),
+            TermAst::Num(n) => Ok(Some(QueryArg::BoundVal(Value::num(*n)))),
+            TermAst::Str(s) => Ok(Some(QueryArg::BoundVal(Value::Str(s.clone())))),
+            TermAst::StructId(raw) => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
+            TermAst::Ident {
+                path,
+                class_qualifier,
+            } => {
+                // Qualified `Obj:Class` or compound path `A\B`: always a constant lookup.
+                if class_qualifier.is_some() || path.len() > 1 {
+                    return self.resolve_constant_term(term, domain_cls);
+                }
+                let ident = &path[0];
+                if ident == "_" {
+                    return Ok(Some(QueryArg::Wildcard));
+                }
+                // Already bound in current frame -> pass bound value/object.
+                if let Some(binding) = frame.env.get(ident) {
+                    return Ok(Some(match binding {
+                        Binding::Obj(oid) => QueryArg::BoundObj(*oid),
+                        Binding::Temp(tidx) => QueryArg::BoundVal(frame.temps[*tidx].clone()),
+                    }));
+                }
+                // Per `ddl.htm:507-516`, unqualified identifiers inside association clauses
+                // are ALWAYS variables (constant objects must be qualified as `Obj:Class`).
+                let _ = (domain_cls, head_vars);
+                Ok(Some(QueryArg::Var(ident.clone())))
+            }
+        }
+    }
+
+    fn resolve_constant_term(
+        &self,
+        term: &TermAst,
+        default_domain: ObjectId,
+    ) -> AbrialResult<Option<QueryArg>> {
+        match term {
+            TermAst::Int(i) => Ok(Some(QueryArg::BoundVal(Value::Int(*i)))),
+            TermAst::Num(n) => Ok(Some(QueryArg::BoundVal(Value::num(*n)))),
+            TermAst::Str(s) => Ok(Some(QueryArg::BoundVal(Value::Str(s.clone())))),
+            TermAst::StructId(raw) => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
+            TermAst::Ident {
+                path,
+                class_qualifier,
+            } => {
+                let cls_id = if let Some(q) = class_qualifier {
+                    match self.net.class_id(q) {
+                        Some(id) => id,
+                        None => return Ok(None),
+                    }
+                } else {
+                    default_domain
+                };
+                if path.len() == 1 {
+                    if cls_id == self.net.nucleo().class {
+                        return Ok(self.net.class_id(&path[0]).map(QueryArg::BoundObj));
+                    }
+                    if cls_id == self.net.nucleo().link {
+                        return Ok(self.net.link_id(&path[0]).map(QueryArg::BoundObj));
+                    }
+                    return Ok(self.net.find_item(cls_id, &path[0]).map(QueryArg::BoundObj));
+                }
+                // Resolve local compound path `A\B\C` read-only.
+                let mut curr: Option<ObjectId> = None;
+                for (i, seg) in path.iter().enumerate() {
+                    if i == 0 {
+                        // Search any class in global_dict matching first segment.
+                        curr = self
+                            .net
+                            .global_dict
+                            .iter()
+                            .find(|((_, name), _)| name == seg)
+                            .map(|(_, &id)| id);
+                    } else if let Some(parent) = curr {
+                        curr = self
+                            .net
+                            .local_dict
+                            .iter()
+                            .find(|((p, _, name), _)| *p == parent && name == seg)
+                            .map(|(_, &id)| id);
+                    }
+                }
+                Ok(curr.map(QueryArg::BoundObj))
+            }
+        }
+    }
+
+    fn eval_primitive(
+        &self,
+        op: PrimitiveOp,
+        atom: &CondAtomAst,
+        frame: &mut EvalFrame,
+    ) -> AbrialResult<bool> {
+        if atom.args.len() != 2 {
+            return Err(AbrialError::ArityMismatch {
+                relation: atom.rel_name.clone(),
+                expected: 2,
+                actual: atom.args.len(),
+            });
+        }
+        let lhs = &atom.args[0];
+        let rhs = &atom.args[1];
+
+        if op.is_comparison() {
+            let (a_obj, a_val) = self.eval_term_readonly(lhs, frame);
+            let (b_obj, b_val) = self.eval_term_readonly(rhs, frame);
+            return Ok(eval_comparison(
+                self.net,
+                op,
+                a_obj,
+                a_val.as_ref(),
+                b_obj,
+                b_val.as_ref(),
+            ));
+        }
+
+        if op.is_constructor_or_converter() {
+            let (_, rhs_val) = self.eval_term_readonly(rhs, frame);
+            let Some(rv) = rhs_val else {
+                return Ok(false);
+            };
+            let Some(constructed) = apply_construct_or_convert(op, &rv) else {
+                return Ok(false);
+            };
+            let Some(var) = lhs.simple_ident() else {
+                let (_, lv) = self.eval_term_readonly(lhs, frame);
+                return Ok(lv.is_some_and(|v| values_equal(&v, &constructed)));
+            };
+            if let Some(existing) = frame.get_val(self.net, var) {
+                return Ok(values_equal(&existing, &constructed));
+            }
+            let tidx = frame.alloc_temp(constructed);
+            frame.env.insert(var.to_string(), Binding::Temp(tidx));
+            return Ok(true);
+        }
+
+        if op.is_mutating_arith_or_cat() {
+            let Some(var) = lhs.simple_ident() else {
+                return Ok(false);
+            };
+            let Some(lv) = frame.get_val(self.net, var) else {
+                return Ok(false);
+            };
+            let (_, rhs_val) = self.eval_term_readonly(rhs, frame);
+            let Some(rv) = rhs_val else {
+                return Ok(false);
+            };
+            let Some(updated) = apply_mutating_op(op, &lv, &rv)? else {
+                return Ok(false);
+            };
+            match frame.env.get(var).cloned() {
+                Some(Binding::Temp(tidx)) => {
+                    frame.temps[tidx] = updated;
+                    Ok(true)
+                }
+                Some(Binding::Obj(_)) => {
+                    let tidx = frame.alloc_temp(updated);
+                    frame.env.insert(var.to_string(), Binding::Temp(tidx));
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        } else if matches!(op, PrimitiveOp::Let | PrimitiveOp::Set) {
+            let Some(var) = lhs.simple_ident() else {
+                return Ok(false);
+            };
+            let (_, rhs_val) = self.eval_term_readonly(rhs, frame);
+            let Some(rv) = rhs_val else {
+                return Ok(false);
+            };
+            let new_val = if op == PrimitiveOp::Let {
+                match frame.get_val(self.net, var) {
+                    Some(cur) => match coerce_for_let(&cur, &rv) {
+                        Some(v) => v,
+                        None => return Ok(false),
+                    },
+                    None => rv,
+                }
+            } else {
+                rv
+            };
+            match frame.env.get(var).cloned() {
+                Some(Binding::Temp(tidx)) => {
+                    frame.temps[tidx] = new_val;
+                }
+                _ => {
+                    let tidx = frame.alloc_temp(new_val);
+                    frame.env.insert(var.to_string(), Binding::Temp(tidx));
+                }
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn eval_term_readonly(
+        &self,
+        term: &TermAst,
+        frame: &EvalFrame,
+    ) -> (Option<ObjectId>, Option<Value>) {
+        match term {
+            TermAst::Int(i) => (None, Some(Value::Int(*i))),
+            TermAst::Num(n) => (None, Some(Value::num(*n))),
+            TermAst::Str(s) => (None, Some(Value::Str(s.clone()))),
+            TermAst::StructId(raw) => (ObjectId::new(*raw), None),
+            TermAst::Ident {
+                path,
+                class_qualifier,
+            } => {
+                if class_qualifier.is_none() && path.len() == 1 {
+                    let name = &path[0];
+                    if let Some(binding) = frame.env.get(name) {
+                        return match binding {
+                            Binding::Obj(id) => (
+                                Some(*id),
+                                self.net.object(*id).and_then(|o| o.value.clone()),
+                            ),
+                            Binding::Temp(tidx) => (None, frame.temps.get(*tidx).cloned()),
+                        };
+                    }
+                }
+                match self.resolve_constant_term(term, self.net.nucleo().tobj) {
+                    Ok(Some(QueryArg::BoundObj(id))) => (
+                        Some(id),
+                        self.net.object(id).and_then(|o| o.value.clone()),
+                    ),
+                    Ok(Some(QueryArg::BoundVal(v))) => (None, Some(v)),
+                    _ => (None, None),
+                }
+            }
+        }
+    }
+
+    fn make_trace(
+        &self,
+        atom: &CondAtomAst,
+        kind: &str,
+        frame: &EvalFrame,
+        children: Vec<DerivationNode>,
+    ) -> Option<DerivationNode> {
+        if !self.options.record_trace {
+            return None;
+        }
+        Some(DerivationNode {
+            atom: format!("{}({} args)", atom.rel_name, atom.args.len()),
+            kind: kind.to_string(),
+            bindings: frame
+                .env
+                .iter()
+                .map(|(k, b)| (k.clone(), frame.display_binding(self.net, b)))
+                .collect(),
+            children,
+        })
+    }
+}
+
+fn query_arg_to_term(arg: &QueryArg) -> TermAst {
+    match arg {
+        QueryArg::BoundVal(Value::Int(i)) => TermAst::Int(*i),
+        QueryArg::BoundVal(Value::Num(n)) => TermAst::Num(*n),
+        QueryArg::BoundVal(Value::Str(s)) => TermAst::Str(s.clone()),
+        QueryArg::BoundObj(id) => TermAst::StructId(id.get()),
+        QueryArg::Var(v) => TermAst::Ident {
+            path: vec![v.clone()],
+            class_qualifier: None,
+        },
+        QueryArg::Wildcard => TermAst::Ident {
+            path: vec!["_".to_string()],
+            class_qualifier: None,
+        },
+    }
+}
+
+impl Network {
+    /// Evaluates a programmatic query against any `REAL`, `VIRT`, `EVENT`, or `PRIM` relation.
+    pub fn query(
+        &self,
+        rel_name: &str,
+        args: &[QueryArg],
+        options: QueryOptions,
+    ) -> AbrialResult<QueryResult> {
+        let mut columns = Vec::new();
+        for arg in args {
+            if let QueryArg::Var(v) = arg {
+                if !columns.contains(v) {
+                    columns.push(v.clone());
+                }
+            }
+        }
+
+        let mut evaluator = VrEvaluator {
+            net: self,
+            options,
+            steps: 0,
+        };
+        let raw_rows = evaluator.eval_call(rel_name, args, 0)?;
+
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for (frame, trace) in raw_rows {
+            let mut bindings = BTreeMap::new();
+            let mut object_ids = BTreeMap::new();
+            let mut values = BTreeMap::new();
+            for col in &columns {
+                if let Some(b) = frame.env.get(col) {
+                    bindings.insert(col.clone(), frame.display_binding(self, b));
+                    match b {
+                        Binding::Obj(oid) => {
+                            object_ids.insert(col.clone(), *oid);
+                            if let Some(val) = self.object(*oid).and_then(|o| o.value.clone()) {
+                                values.insert(col.clone(), val);
+                            }
+                        }
+                        Binding::Temp(tidx) => {
+                            if let Some(val) = frame.temps.get(*tidx).cloned() {
+                                values.insert(col.clone(), val);
+                            }
+                        }
+                    }
+                }
+            }
+            rows.push(QueryRow {
+                bindings,
+                object_ids,
+                values,
+                trace,
+            });
+        }
+
+        Ok(QueryResult {
+            relation: rel_name.to_string(),
+            columns,
+            rows,
+        })
+    }
+
+    /// Parses and evaluates a textual Abrial query like `"Брат(Иван, X)"` or `"Beg(W1, B)"`.
+    /// Qualified identifiers (`Obj:Class`) or existing domain objects become bound arguments;
+    /// unbound identifiers become query variables.
+    pub fn query_str(&self, expr: &str, options: QueryOptions) -> AbrialResult<QueryResult> {
+        let atom = parse_query_atom(expr)?;
+        let ldef = self.link_id(&atom.rel_name).map(|id| &self.links[&id]);
+        let mut args = Vec::with_capacity(atom.args.len());
+
+        for (idx, term) in atom.args.iter().enumerate() {
+            let dom_cls = ldef
+                .and_then(|l| l.aspects.get(idx))
+                .map(|a| a.form.domain_class)
+                .unwrap_or(self.nucleo().tobj);
+            match term {
+                TermAst::Int(i) => args.push(QueryArg::BoundVal(Value::Int(*i))),
+                TermAst::Num(n) => args.push(QueryArg::BoundVal(Value::num(*n))),
+                TermAst::Str(s) => args.push(QueryArg::BoundVal(Value::Str(s.clone()))),
+                TermAst::StructId(raw) => {
+                    let oid = ObjectId::new(*raw).ok_or_else(|| {
+                        AbrialError::Query(format!("invalid object id '#{raw}'"))
+                    })?;
+                    args.push(QueryArg::BoundObj(oid));
+                }
+                TermAst::Ident {
+                    path,
+                    class_qualifier,
+                } => {
+                    if let Some(qname) = class_qualifier {
+                        let cid = self.class_id(qname).ok_or_else(|| {
+                            AbrialError::Query(format!("unknown qualifier class '{qname}'"))
+                        })?;
+                        let oid = if cid == self.nucleo().class && path.len() == 1 {
+                            self.class_id(&path[0])
+                        } else if cid == self.nucleo().link && path.len() == 1 {
+                            self.link_id(&path[0])
+                        } else if path.len() == 1 {
+                            self.find_item(cid, &path[0])
+                        } else {
+                            None
+                        }
+                        .ok_or_else(|| {
+                            AbrialError::Query(format!(
+                                "object '{}:{qname}' not found",
+                                path.join("\\")
+                            ))
+                        })?;
+                        args.push(QueryArg::BoundObj(oid));
+                    } else if path.len() == 1 {
+                        let ident = &path[0];
+                        if ident == "_" {
+                            args.push(QueryArg::Wildcard);
+                        } else if dom_cls == self.nucleo().class {
+                            if let Some(cid) = self.class_id(ident) {
+                                args.push(QueryArg::BoundObj(cid));
+                            } else {
+                                args.push(QueryArg::Var(ident.clone()));
+                            }
+                        } else if dom_cls == self.nucleo().link {
+                            if let Some(lid) = self.link_id(ident) {
+                                args.push(QueryArg::BoundObj(lid));
+                            } else {
+                                args.push(QueryArg::Var(ident.clone()));
+                            }
+                        } else if let Some(oid) = self.find_item(dom_cls, ident) {
+                            args.push(QueryArg::BoundObj(oid));
+                        } else {
+                            args.push(QueryArg::Var(ident.clone()));
+                        }
+                    } else {
+                        // Local path constant lookup
+                        let mut curr: Option<ObjectId> = None;
+                        for (i, seg) in path.iter().enumerate() {
+                            if i == 0 {
+                                curr = self
+                                    .global_dict
+                                    .iter()
+                                    .find(|((_, n), _)| n == seg)
+                                    .map(|(_, &id)| id);
+                            } else if let Some(p) = curr {
+                                curr = self
+                                    .local_dict
+                                    .iter()
+                                    .find(|((par, _, n), _)| *par == p && n == seg)
+                                    .map(|(_, &id)| id);
+                            }
+                        }
+                        let oid = curr.ok_or_else(|| {
+                            AbrialError::Query(format!("local object '{}' not found", path.join("\\")))
+                        })?;
+                        args.push(QueryArg::BoundObj(oid));
+                    }
+                }
+            }
+        }
+
+        self.query(&atom.rel_name, &args, options)
+    }
+}

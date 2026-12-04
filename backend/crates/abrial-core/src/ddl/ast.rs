@@ -1,0 +1,130 @@
+use crate::ids::AspectType;
+
+/// 1-based source position in a `.AB` DDL file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Top-level statement in a `.AB` DDL source.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    ClassDecl(ClassDeclAst),
+    LinkDecl(LinkDeclAst),
+    ObjectDecl(ObjectDeclAst),
+    Fact(FactAst),
+    Association(AssociationClause),
+    Rule(RuleAst),
+}
+
+/// `Name:CLASS(Rel\Aspect, ..., GENLK=RelName)`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDeclAst {
+    pub name: String,
+    pub columns: Vec<(String, String)>,
+    pub genlk: Option<String>,
+    pub span: Span,
+}
+
+/// One aspect entry inside `Name:LINK(...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AspectSpecAst {
+    pub name: String,
+    pub param_names: Vec<String>,
+    pub aspect_type: AspectType,
+    pub hold: bool,
+    pub is_ref: bool,
+    pub is_source: bool,
+    pub domain_name: String,
+}
+
+/// `Name:LINK(Aspect1:Form1, ..., KEY(A, B))`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkDeclAst {
+    pub name: String,
+    pub aspects: Vec<AspectSpecAst>,
+    pub keys: Vec<Vec<String>>,
+    pub span: Span,
+}
+
+/// `ObjName:ClassName` or `Parent\Child:ClassName`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectDeclAst {
+    pub path: Vec<String>,
+    pub class_name: String,
+    pub span: Span,
+}
+
+/// Ground fact `Rel(arg1, arg2, ...)`
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactAst {
+    pub rel_name: String,
+    pub args: Vec<TermAst>,
+    pub span: Span,
+}
+
+/// Quantifier prefix on a condition or action atom (`ddl.htm:532-545`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Quantifier {
+    #[default]
+    None,
+    /// `~` Negation as failure.
+    Neg,
+    /// `^` Existential / once (cut after first solution).
+    Once,
+    /// `@` Universal side-effect loop (always succeeds).
+    Rep,
+}
+
+/// Single condition or action atom inside an association or rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CondAtomAst {
+    pub quantifier: Quantifier,
+    pub rel_name: String,
+    pub args: Vec<TermAst>,
+    pub span: Span,
+}
+
+/// Virtual relation clause: `Rel(P1, P2) :- Cond1, Cond2.`
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssociationClause {
+    pub rel_name: String,
+    pub head_args: Vec<TermAst>,
+    pub body: Vec<CondAtomAst>,
+    pub span: Span,
+}
+
+/// Production rule: `Name:RULE(Lhs1, Lhs2 => Alt1Act1, Alt1Act2 | Alt2Act1)`
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleAst {
+    pub name: String,
+    pub lhs: Vec<CondAtomAst>,
+    pub alternatives: Vec<Vec<CondAtomAst>>,
+    pub span: Span,
+}
+
+/// Term inside a fact, association head/body, or rule condition/action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TermAst {
+    Int(i64),
+    Num(f64),
+    Str(String),
+    StructId(u64),
+    Ident {
+        path: Vec<String>,
+        class_qualifier: Option<String>,
+    },
+}
+
+impl TermAst {
+    pub fn simple_ident(&self) -> Option<&str> {
+        match self {
+            TermAst::Ident {
+                path,
+                class_qualifier: None,
+            } if path.len() == 1 => Some(path[0].as_str()),
+            _ => None,
+        }
+    }
+}

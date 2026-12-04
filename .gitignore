@@ -1,0 +1,28 @@
+# Rust build artifacts
+/backend/target/
+target/
+**/*.rs.bk
+
+# Node / Frontend artifacts
+node_modules/
+frontend/dist/
+frontend/build/
+.vite/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Abrial binary memory snapshots
+*.am
+*.AM
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
