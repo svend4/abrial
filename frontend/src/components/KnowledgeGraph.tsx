@@ -10,6 +10,7 @@ import {
 
 interface KnowledgeGraphProps {
   kbId: string;
+  refreshKey?: number;
 }
 
 interface SimNode extends d3.SimulationNodeDatum {
@@ -55,7 +56,7 @@ function nodeColor(kind: string): string {
 const SVG_WIDTH = 780;
 const SVG_HEIGHT = 540;
 
-const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId }) => {
+const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [mode, setMode] = useState<GraphMode>('data');
   const [includeNucleo, setIncludeNucleo] = useState(false);
@@ -113,7 +114,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId }) => {
     setNavDetail(null);
     setNavError(null);
     void fetchGraph();
-  }, [fetchGraph]);
+  }, [fetchGraph, refreshKey]);
 
   useEffect(() => {
     if (!svgRef.current || !graphData) return;

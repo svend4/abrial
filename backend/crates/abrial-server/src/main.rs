@@ -24,6 +24,7 @@ OPTIONS:
   --cors <ORIGIN>         CORS Allow-Origin (env: CORS_ALLOW_ORIGIN, default: *)
   --static-dir <PATH>     Optional directory for built frontend SPA files
   --roget-path <PATH>     Optional path to class1.AB for the roget preset
+  --data-dir <PATH>       Optional directory for persistent workspace snapshots/WAL (env: DATA_DIR)
   --no-demos              Start with empty workspace registry
   --healthcheck [ADDR]    Probe GET /api/v1/health and exit 0 on HTTP 200",
             env!("CARGO_PKG_VERSION")
@@ -55,6 +56,10 @@ OPTIONS:
             .ok()
             .map(PathBuf::from)
             .or_else(discover_roget_path),
+        data_dir: env::var("DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
     };
 
     let mut i = 0;
@@ -84,6 +89,10 @@ OPTIONS:
             }
             "--roget-path" if i + 1 < args.len() => {
                 cfg.roget_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                cfg.data_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--no-demos" => {

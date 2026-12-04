@@ -11,7 +11,9 @@ RUN cargo build --release --workspace
 # Runtime stage
 FROM debian:bookworm-slim
 
-RUN useradd --create-home --shell /usr/sbin/nologin abrial
+RUN useradd --create-home --shell /usr/sbin/nologin abrial \
+    && mkdir -p /data/workspaces \
+    && chown -R abrial:abrial /data/workspaces
 
 WORKDIR /home/abrial
 COPY --from=builder /app/target/release/abrial /usr/local/bin/abrial
@@ -21,6 +23,7 @@ USER abrial
 
 ENV API_HOST=0.0.0.0
 ENV API_PORT=8000
+ENV DATA_DIR=/data/workspaces
 
 EXPOSE 8000
 

@@ -880,6 +880,247 @@ code {
   margin-top: 8px;
 }
 
+.history-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rev-pill {
+  background: rgba(15, 23, 42, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #e2e8f0;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-family: 'JetBrains Mono', 'Consolas', monospace;
+}
+
+.file-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.file-upload-btn:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+
+.file-upload-btn input[type='file'] {
+  display: none;
+}
+
+/* Step-by-step Rule Debugger */
+.rule-debugger {
+  margin-top: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.debugger-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.debugger-title,
+.debugger-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.debugger-slider {
+  width: 100%;
+  accent-color: var(--primary);
+}
+
+.debugger-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(240px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.debugger-timeline {
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  padding: 4px 0;
+}
+
+.timeline-item {
+  padding-right: 8px;
+}
+
+.timeline-item.active {
+  background: #dbeafe;
+}
+
+.timeline-btn {
+  width: 100%;
+  background: transparent;
+  color: var(--text);
+  border: none;
+  border-radius: 4px;
+  padding: 5px 6px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.timeline-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.timeline-step {
+  font-family: 'JetBrains Mono', 'Consolas', monospace;
+  color: var(--text-light);
+  min-width: 24px;
+}
+
+.timeline-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-backtrack .timeline-detail,
+.timeline-rollback .timeline-detail {
+  color: #b91c1c;
+}
+
+.debugger-inspector {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inspector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.inspector-meta {
+  font-size: 12.5px;
+}
+
+.inspector-detail {
+  word-break: break-word;
+}
+
+.inspector-bindings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.compact-table th,
+.compact-table td {
+  padding: 5px 8px;
+}
+
+.raw-trace-details {
+  font-size: 12.5px;
+  color: var(--text-light);
+}
+
+.trace-kind-root,
+.trace-kind-root_event,
+.trace-kind-root_update {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.trace-kind-try_rule {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.trace-kind-assert_fact,
+.trace-kind-update_fact,
+.trace-kind-replace_fact,
+.trace-kind-event {
+  background: #ccfbf1;
+  color: #0f766e;
+}
+
+.trace-kind-backtrack {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.trace-kind-commit {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.trace-kind-rollback,
+.trace-kind-retract_fact {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.op-tag-create,
+.op-tag-load_ddl {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.op-tag-assert_fact,
+.op-tag-assert_event {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.op-tag-undo,
+.op-tag-redo,
+.op-tag-reset {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.op-tag-retract_fact {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+@media (max-width: 960px) {
+  .debugger-body {
+    grid-template-columns: 1fr;
+  }
+}
+
 .inline-alert {
   margin-bottom: 12px;
 }

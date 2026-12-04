@@ -6,6 +6,7 @@ use crate::primitives::{
     PrimitiveOp,
 };
 use crate::storage::Network;
+use crate::tx::TxTraceEvent;
 use crate::vr::{QueryArg, QueryOptions};
 use std::collections::{BTreeMap, HashSet};
 
@@ -32,6 +33,7 @@ pub struct TxReport {
     pub committed: bool,
     pub steps: usize,
     pub trace: Vec<String>,
+    pub events: Vec<TxTraceEvent>,
 }
 
 type RuleEnv = BTreeMap<String, ObjectId>;
@@ -64,6 +66,7 @@ struct RuleRunner {
     options: RuleExecOptions,
     steps: usize,
     trace: Vec<String>,
+    events: Vec<TxTraceEvent>,
     last_failure: String,
 }
 
@@ -73,8 +76,36 @@ impl RuleRunner {
             options,
             steps: 0,
             trace: Vec::new(),
+            events: Vec::new(),
             last_failure: String::new(),
         }
+    }
+
+    fn push_event(
+        &mut self,
+        depth: usize,
+        kind: &str,
+        rule_name: Option<String>,
+        alt_index: Option<usize>,
+        alt_total: Option<usize>,
+        bindings: BTreeMap<String, String>,
+        detail: String,
+        trace_line: Option<String>,
+    ) {
+        let step = self.events.len() + 1;
+        if let Some(line) = trace_line {
+            self.trace.push(line);
+        }
+        self.events.push(TxTraceEvent {
+            step,
+            depth,
+            kind: kind.to_string(),
+            rule_name,
+            alt_index,
+            alt_total,
+            bindings,
+            detail,
+        });
     }
 
     fn tick(&mut self) -> AbrialResult<()> {
@@ -186,13 +217,33 @@ impl RuleRunner {
         for (alt_idx, alt_actions) in rdef.ast.alternatives.iter().enumerate() {
             let sp = net.savepoint();
             let branch_guards = guards.clone();
-            self.trace.push(format!(
+            let env_map: BTreeMap<String, String> = act
+                .env
+                .iter()
+                .map(|(k, &oid)| (k.clone(), net.display_object(oid)))
+                .collect();
+            let line = format!(
                 "[d={depth}] try {} alt #{}/{} ({})",
                 act.rule_name,
                 alt_idx + 1,
                 rdef.ast.alternatives.len(),
                 format_env(net, &act.env)
-            ));
+            );
+            self.push_event(
+                depth,
+                "try_rule",
+                Some(act.rule_name.clone()),
+                Some(alt_idx + 1),
+                Some(rdef.ast.alternatives.len()),
+                env_map.clone(),
+                format!(
+                    "Try {} branch #{}/{}",
+                    act.rule_name,
+                    alt_idx + 1,
+                    rdef.ast.alternatives.len()
+                ),
+                Some(line),
+            );
 
             if let Some(after_alt_guards) = self.exec_actions(
                 net,
@@ -211,11 +262,37 @@ impl RuleRunner {
             }
 
             net.rollback_to(sp);
-            self.trace.push(format!(
+            let bt_line = format!(
                 "[d={depth}] backtrack {} alt #{}",
                 act.rule_name,
                 alt_idx + 1
-            ));
+            );
+            let detail = if self.last_failure.is_empty() {
+                format!(
+                    "Backtrack {} branch #{}/{}",
+                    act.rule_name,
+                    alt_idx + 1,
+                    rdef.ast.alternatives.len()
+                )
+            } else {
+                format!(
+                    "Backtrack {} branch #{}/{}: {}",
+                    act.rule_name,
+                    alt_idx + 1,
+                    rdef.ast.alternatives.len(),
+                    self.last_failure
+                )
+            };
+            self.push_event(
+                depth,
+                "backtrack",
+                Some(act.rule_name.clone()),
+                Some(alt_idx + 1),
+                Some(rdef.ast.alternatives.len()),
+                env_map,
+                detail,
+                Some(bt_line),
+            );
         }
 
         self.last_failure = format!(
@@ -291,7 +368,18 @@ impl RuleRunner {
         // Negated action `~Rel(...)`: retract matching fact.
         if atom.quantifier == Quantifier::Neg {
             if let Some(fid) = net.find_matching_fact(link_id, &resolved_args) {
+                let fact_text = format_fact_str(net, fid);
                 net.retract_fact(fid)?;
+                self.push_event(
+                    depth,
+                    "retract_fact",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    fact_text.clone(),
+                    Some(format!("[d={depth}] retract {fact_text}")),
+                );
             }
             return self.exec_actions(net, actions, idx + 1, env, guards, depth);
         }
@@ -299,10 +387,17 @@ impl RuleRunner {
         // Transient Event action (`rules.htm:92-93`, e.g., `IsLen`, `DoLess`):
         if ldef.ltype == LinkType::Event {
             let ev_fid = net.assert_event(link_id, resolved_args)?;
-            self.trace.push(format!(
-                "[d={depth}] event {}",
-                format_fact_str(net, ev_fid)
-            ));
+            let fact_text = format_fact_str(net, ev_fid);
+            self.push_event(
+                depth,
+                "event",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                fact_text.clone(),
+                Some(format!("[d={depth}] event {fact_text}")),
+            );
             let Some(after_ev) = self.trigger_fact(net, ev_fid, guards, depth + 1)? else {
                 return Ok(None);
             };
@@ -365,10 +460,17 @@ impl RuleRunner {
                 }
             }
             if updated_in_place {
-                self.trace.push(format!(
-                    "[d={depth}] update {}",
-                    format_fact_str(net, old_fid)
-                ));
+                let fact_text = format_fact_str(net, old_fid);
+                self.push_event(
+                    depth,
+                    "update_fact",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    fact_text.clone(),
+                    Some(format!("[d={depth}] update {fact_text}")),
+                );
                 old_fid
             } else {
                 net.retract_fact_internal(old_fid, false)?;
@@ -380,10 +482,17 @@ impl RuleRunner {
                     }
                 };
                 mark_fact_uniq_slots(net, new_fid, &mut cur_guards);
-                self.trace.push(format!(
-                    "[d={depth}] replace -> {}",
-                    format_fact_str(net, new_fid)
-                ));
+                let fact_text = format_fact_str(net, new_fid);
+                self.push_event(
+                    depth,
+                    "replace_fact",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    fact_text.clone(),
+                    Some(format!("[d={depth}] replace -> {fact_text}")),
+                );
                 new_fid
             }
         } else {
@@ -395,10 +504,17 @@ impl RuleRunner {
                 }
             };
             mark_fact_uniq_slots(net, new_fid, &mut cur_guards);
-            self.trace.push(format!(
-                "[d={depth}] assert {}",
-                format_fact_str(net, new_fid)
-            ));
+            let fact_text = format_fact_str(net, new_fid);
+            self.push_event(
+                depth,
+                "assert_fact",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                fact_text.clone(),
+                Some(format!("[d={depth}] assert {fact_text}")),
+            );
             new_fid
         };
 
@@ -940,29 +1056,60 @@ impl Network {
         };
 
         mark_fact_uniq_slots(self, fid, &mut guards);
-        runner
-            .trace
-            .push(format!("[root] {}", format_fact_str(self, fid)));
+        let root_text = format_fact_str(self, fid);
+        runner.push_event(
+            0,
+            "root",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            root_text.clone(),
+            Some(format!("[root] {root_text}")),
+        );
 
         match runner.trigger_fact(self, fid, &guards, 0) {
             Ok(Some(_)) => {
                 self.commit_transaction()?;
+                runner.push_event(
+                    0,
+                    "commit",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    format!("Transaction committed ({} rule steps)", runner.steps),
+                    None,
+                );
                 Ok(TxReport {
                     root_fact: Some(fid),
                     committed: true,
                     steps: runner.steps,
                     trace: runner.trace,
+                    events: runner.events,
                 })
             }
             Ok(None) => {
                 self.abort_transaction(root_sp);
+                let reason = if runner.last_failure.is_empty() {
+                    "rule constraints could not be satisfied".to_string()
+                } else {
+                    runner.last_failure.clone()
+                };
+                runner.push_event(
+                    0,
+                    "rollback",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    reason.clone(),
+                    None,
+                );
                 Err(AbrialError::TransactionRollback {
-                    reason: if runner.last_failure.is_empty() {
-                        "rule constraints could not be satisfied".to_string()
-                    } else {
-                        runner.last_failure
-                    },
+                    reason,
                     trace: runner.trace,
+                    events: runner.events,
                 })
             }
             Err(e) => {
@@ -989,29 +1136,60 @@ impl Network {
                 return Err(e);
             }
         };
-        runner
-            .trace
-            .push(format!("[root event] {}", format_fact_str(self, ev_fid)));
+        let ev_text = format_fact_str(self, ev_fid);
+        runner.push_event(
+            0,
+            "root_event",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            ev_text.clone(),
+            Some(format!("[root event] {ev_text}")),
+        );
 
         match runner.trigger_fact(self, ev_fid, &guards, 0) {
             Ok(Some(_)) => {
                 self.commit_transaction()?;
+                runner.push_event(
+                    0,
+                    "commit",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    format!("Transient event committed and cleaned up ({} steps)", runner.steps),
+                    None,
+                );
                 Ok(TxReport {
                     root_fact: None,
                     committed: true,
                     steps: runner.steps,
                     trace: runner.trace,
+                    events: runner.events,
                 })
             }
             Ok(None) => {
                 self.abort_transaction(root_sp);
+                let reason = if runner.last_failure.is_empty() {
+                    "event rule constraints could not be satisfied".to_string()
+                } else {
+                    runner.last_failure.clone()
+                };
+                runner.push_event(
+                    0,
+                    "rollback",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    reason.clone(),
+                    None,
+                );
                 Err(AbrialError::TransactionRollback {
-                    reason: if runner.last_failure.is_empty() {
-                        "event rule constraints could not be satisfied".to_string()
-                    } else {
-                        runner.last_failure
-                    },
+                    reason,
                     trace: runner.trace,
+                    events: runner.events,
                 })
             }
             Err(e) => {
@@ -1037,9 +1215,17 @@ impl Network {
         guards.touched_values.insert(obj_id);
         for &fid in &affected {
             mark_fact_uniq_slots(self, fid, &mut guards);
-            runner
-                .trace
-                .push(format!("[root update] {}", format_fact_str(self, fid)));
+            let upd_text = format_fact_str(self, fid);
+            runner.push_event(
+                0,
+                "root_update",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                upd_text.clone(),
+                Some(format!("[root update] {upd_text}")),
+            );
         }
 
         let mut cur_guards = guards;
@@ -1048,13 +1234,25 @@ impl Network {
                 Ok(Some(g)) => cur_guards = g,
                 Ok(None) => {
                     self.abort_transaction(root_sp);
+                    let reason = if runner.last_failure.is_empty() {
+                        "rule constraints could not be satisfied".to_string()
+                    } else {
+                        runner.last_failure.clone()
+                    };
+                    runner.push_event(
+                        0,
+                        "rollback",
+                        None,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        reason.clone(),
+                        None,
+                    );
                     return Err(AbrialError::TransactionRollback {
-                        reason: if runner.last_failure.is_empty() {
-                            "rule constraints could not be satisfied".to_string()
-                        } else {
-                            runner.last_failure
-                        },
+                        reason,
                         trace: runner.trace,
+                        events: runner.events,
                     });
                 }
                 Err(e) => {
@@ -1065,11 +1263,22 @@ impl Network {
         }
 
         self.commit_transaction()?;
+        runner.push_event(
+            0,
+            "commit",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            format!("Value update committed ({} steps)", runner.steps),
+            None,
+        );
         Ok(TxReport {
             root_fact: None,
             committed: true,
             steps: runner.steps,
             trace: runner.trace,
+            events: runner.events,
         })
     }
 }

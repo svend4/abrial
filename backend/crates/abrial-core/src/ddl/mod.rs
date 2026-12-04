@@ -109,13 +109,23 @@ pub fn load_statements(
     }
 
     // -----------------------------------------------------------------
-    // Pass 2A: Explicit Object declarations (`Obj:Class` or `A\B:Class`)
+    // Pass 2A: Explicit Object declarations (`Obj:Class`, `A\B:Class`, `#id:Class`)
     // -----------------------------------------------------------------
+    let mut struct_id_map: HashMap<u64, ObjectId> = HashMap::new();
     for stmt in stmts {
-        if let Statement::ObjectDecl(o) = stmt {
-            let cid = net.ensure_class(&o.class_name)?;
-            net.resolve_or_create_path(&o.path, cid)?;
-            report.objects_loaded += 1;
+        match stmt {
+            Statement::ObjectDecl(o) => {
+                let cid = net.ensure_class(&o.class_name)?;
+                net.resolve_or_create_path(&o.path, cid)?;
+                report.objects_loaded += 1;
+            }
+            Statement::StructDecl(s) => {
+                let cid = net.ensure_class(&s.class_name)?;
+                let oid = net.create_data_object(cid)?;
+                struct_id_map.insert(s.id, oid);
+                report.objects_loaded += 1;
+            }
+            _ => {}
         }
     }
 
@@ -139,7 +149,6 @@ pub fn load_statements(
     // -----------------------------------------------------------------
     // Pass 2C: Domain Facts (direct or via transactional rule engine)
     // -----------------------------------------------------------------
-    let mut struct_id_map: HashMap<u64, ObjectId> = HashMap::new();
     for f in data_facts {
         let (link_id, args) = resolve_fact_args(net, f, &mut struct_id_map)?;
         if run_rules && !net.rules.is_empty() {

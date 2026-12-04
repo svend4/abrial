@@ -13,9 +13,18 @@ pub enum Statement {
     ClassDecl(ClassDeclAst),
     LinkDecl(LinkDeclAst),
     ObjectDecl(ObjectDeclAst),
+    StructDecl(StructDeclAst),
     Fact(FactAst),
     Association(AssociationClause),
     Rule(RuleAst),
+}
+
+/// Anonymous DATA/STRUCT declaration: `#42:ClassName`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDeclAst {
+    pub id: u64,
+    pub class_name: String,
+    pub span: Span,
 }
 
 /// `Name:CLASS(Rel\Aspect, ..., GENLK=RelName)`

@@ -1,6 +1,6 @@
 use crate::ddl::ast::{
     AspectSpecAst, AssociationClause, ClassDeclAst, CondAtomAst, FactAst, LinkDeclAst,
-    ObjectDeclAst, Quantifier, RuleAst, Span, Statement, TermAst,
+    ObjectDeclAst, Quantifier, RuleAst, Span, Statement, StructDeclAst, TermAst,
 };
 use crate::ddl::lexer::{tokenize, Token, TokenKind};
 use crate::error::{AbrialError, AbrialResult};
@@ -90,6 +90,19 @@ impl Parser {
 
     fn parse_statement(&mut self) -> AbrialResult<Statement> {
         let start_span = self.peek().span;
+
+        // Anonymous DATA/STRUCT declaration: `#42:ClassName`
+        if let TokenKind::StructId(id) = self.peek().kind {
+            self.advance();
+            self.expect(TokenKind::Colon, "':' after anonymous object '#id'")?;
+            let class_name = self.parse_name(false)?;
+            return Ok(Statement::StructDecl(StructDeclAst {
+                id,
+                class_name,
+                span: start_span,
+            }));
+        }
+
         let path = self.parse_path(false)?;
 
         match &self.peek().kind {

@@ -8,10 +8,12 @@ services:
       API_HOST: "0.0.0.0"
       API_PORT: "8000"
       ROGET_DDL_PATH: "/data/class1.AB"
+      DATA_DIR: "/data/workspaces"
     ports:
-      - "8000:8000"
+      - "${ABRIAL_API_PORT:-8000}:8000"
     volumes:
       - ./class1.AB:/data/class1.AB:ro
+      - abrial_data:/data/workspaces
     healthcheck:
       test: ["CMD", "/usr/local/bin/abrial-server", "--healthcheck", "127.0.0.1:8000"]
       interval: 10s
@@ -26,12 +28,15 @@ services:
       dockerfile: Dockerfile
     container_name: abrial_frontend
     ports:
-      - "3000:80"
+      - "${ABRIAL_UI_PORT:-3000}:80"
     depends_on:
       backend:
         condition: service_healthy
     networks:
       - abrial_network
+
+volumes:
+  abrial_data:
 
 networks:
   abrial_network:

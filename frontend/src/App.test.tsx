@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
 import FactList from './components/FactList';
 import KnowledgeGraph from './components/KnowledgeGraph';
+import RuleDebugger from './components/RuleDebugger';
 import SemanticSearch from './components/SemanticSearch';
 import WorkspaceOverview from './components/WorkspaceOverview';
 
@@ -475,5 +476,201 @@ describe('Abrial Frontend UI', () => {
 
     expect(await screen.findByText('Supply.S')).toBeInTheDocument();
     expect(screen.getByText(/OID #50/)).toBeInTheDocument();
+  });
+
+  it('triggers Undo with If-Match revision header and displays Disk persistence badge', async () => {
+    let undoHeaders: HeadersInit | undefined;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/health')) {
+        return jsonResponse({
+          status: 'healthy',
+          version: '0.1.0',
+          engine: 'abrial-core',
+          workspaces: 1,
+          persistent: true,
+          timestamp: 1700000000,
+        });
+      }
+      if (url.endsWith('/api/v1/kb')) {
+        return jsonResponse({
+          knowledge_bases: [
+            {
+              ...sampleWorkspaces.knowledge_bases[0],
+              revision: 2,
+              can_undo: true,
+              can_redo: false,
+              undo_label: 'Assert Пол(Папа, Муж)',
+              redo_label: null,
+            },
+          ],
+          count: 1,
+        });
+      }
+      if (url.includes('/undo') && init?.method === 'POST') {
+        undoHeaders = init.headers;
+        return jsonResponse({
+          ok: true,
+          workspace: {
+            ...sampleWorkspaces.knowledge_bases[0],
+            revision: 3,
+            can_undo: false,
+            can_redo: true,
+          },
+        });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 2,
+          can_undo: true,
+          can_redo: false,
+          undo_label: 'Assert Пол(Папа, Муж)',
+          redo_label: null,
+          total: 1,
+          entries: [],
+        });
+      }
+      return jsonResponse(sampleWorkspaceDetail);
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={['/']}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <AppShell />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/API healthy · v0.1.0 · Disk/)).toBeInTheDocument();
+    expect((await screen.findAllByText('rev #2')).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(undoHeaders).toBeDefined();
+    });
+    expect((undoHeaders as Record<string, string>)['If-Match']).toBe('"2"');
+  });
+
+  it('shows persisted journal entries in History tab and imports .AB file into DDL editor', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 3,
+          can_undo: true,
+          can_redo: false,
+          undo_label: 'Assert Пол(Папа, Муж)',
+          redo_label: null,
+          total: 2,
+          entries: [
+            {
+              seq: 2,
+              revision: 3,
+              timestamp: 1700000100,
+              op: 'assert_fact',
+              summary: 'Assert Пол(Папа, Муж)',
+              steps: 4,
+              events_count: 3,
+            },
+            {
+              seq: 1,
+              revision: 1,
+              timestamp: 1700000000,
+              op: 'create',
+              summary: 'Created workspace',
+              steps: 0,
+              events_count: 0,
+            },
+          ],
+        });
+      }
+      return jsonResponse({ ...sampleWorkspaceDetail, revision: 3 });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={vi.fn()} />);
+
+    const historyTab = await screen.findByRole('tab', { name: /History \(2\)/ });
+    fireEvent.click(historyTab);
+    expect(await screen.findByText('Assert Пол(Папа, Муж)')).toBeInTheDocument();
+
+    const fileInput = screen.getByLabelText('Import .AB file into DDL editor');
+    const mockFile = {
+      name: 'demo.ab',
+      text: vi.fn().mockResolvedValue('City:CLASS()\nParis:City\n'),
+    };
+    fireEvent.change(fileInput, { target: { files: [mockFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Abrial DDL source')).toHaveValue('City:CLASS()\nParis:City\n');
+    });
+  });
+
+  it('steps through structured RuleDebugger events including bindings and backtracking', () => {
+    render(
+      <RuleDebugger
+        events={[
+          {
+            step: 1,
+            depth: 0,
+            kind: 'root_event',
+            rule_name: null,
+            alt_index: null,
+            alt_total: null,
+            bindings: {},
+            detail: 'Transfer(Alice, Bob, 999)',
+          },
+          {
+            step: 2,
+            depth: 0,
+            kind: 'try_rule',
+            rule_name: 'RuleTransfer',
+            alt_index: 1,
+            alt_total: 1,
+            bindings: { From: 'Alice', To: 'Bob', Amt: '999' },
+            detail: 'Try RuleTransfer branch #1/1',
+          },
+          {
+            step: 3,
+            depth: 2,
+            kind: 'backtrack',
+            rule_name: 'RuleNonNeg',
+            alt_index: 1,
+            alt_total: 1,
+            bindings: { A: 'Alice', V: '-899' },
+            detail: 'Backtrack RuleNonNeg branch #1/1: GE(-899, 0) failed',
+          },
+          {
+            step: 4,
+            depth: 0,
+            kind: 'rollback',
+            rule_name: null,
+            alt_index: null,
+            alt_total: null,
+            bindings: {},
+            detail: 'rule RuleTransfer failed',
+          },
+        ]}
+        rawTrace={['[root event] Transfer(Alice, Bob, 999)']}
+      />,
+    );
+
+    expect(screen.getByText('Step 1 / 4')).toBeInTheDocument();
+    expect(screen.getByText('1 backtrack')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Step 2 / 4')).toBeInTheDocument();
+    expect(screen.getByText('RuleTransfer')).toBeInTheDocument();
+    expect(screen.getByText('Alice')).toBeInTheDocument();
+    expect(screen.getByText('999')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Step 3 / 4')).toBeInTheDocument();
+    expect(screen.getByText('-899')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Last' }));
+    expect(screen.getByText('Step 4 / 4')).toBeInTheDocument();
   });
 });

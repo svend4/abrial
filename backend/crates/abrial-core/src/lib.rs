@@ -26,5 +26,5 @@ pub use schema::{
     ObjectRecord, RuleDef,
 };
 pub use storage::{AspectInput, Network, NetworkStats};
-pub use tx::Savepoint;
+pub use tx::{Savepoint, TxTraceEvent};
 pub use vr::{DerivationNode, QueryArg, QueryOptions, QueryResult, QueryRow};

@@ -1,5 +1,19 @@
 use crate::ids::{FactId, ObjectId, Value};
 use crate::schema::{FactRecord, ObjectRecord};
+use std::collections::BTreeMap;
+
+/// Structured step recorded during transactional production rule execution & backtracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxTraceEvent {
+    pub step: usize,
+    pub depth: usize,
+    pub kind: String,
+    pub rule_name: Option<String>,
+    pub alt_index: Option<usize>,
+    pub alt_total: Option<usize>,
+    pub bindings: BTreeMap<String, String>,
+    pub detail: String,
+}
 
 /// Transaction savepoint pointing to a position in the undo log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

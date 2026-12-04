@@ -46,6 +46,7 @@ fn end_to_end_http_api_covers_all_abrial_capabilities() {
         static_dir: None,
         load_demos: true,
         roget_path: Some(repo_root().join("class1.AB")),
+        data_dir: None,
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

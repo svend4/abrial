@@ -1,3 +1,4 @@
+use crate::tx::TxTraceEvent;
 use std::fmt;
 
 pub type AbrialResult<T> = Result<T, AbrialError>;
@@ -41,6 +42,7 @@ pub enum AbrialError {
     TransactionRollback {
         reason: String,
         trace: Vec<String>,
+        events: Vec<TxTraceEvent>,
     },
     Io(std::io::Error),
 }

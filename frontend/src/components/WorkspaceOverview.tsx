@@ -2,16 +2,20 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   abrialApi,
   ApiError,
+  HistoryResponse,
   LoadReport,
+  TxTraceEvent,
   WorkspaceDetail,
 } from '../api/client';
+import RuleDebugger from './RuleDebugger';
 
 interface WorkspaceOverviewProps {
   kbId: string;
+  refreshKey?: number;
   onWorkspaceMutated: () => void;
 }
 
-type SchemaTab = 'classes' | 'links' | 'logic';
+type SchemaTab = 'classes' | 'links' | 'logic' | 'history';
 
 const SAMPLE_DDL_SNIPPETS: Array<{ label: string; code: string }> = [
   {
@@ -43,11 +47,18 @@ const SAMPLE_DDL_SNIPPETS: Array<{ label: string; code: string }> = [
   },
 ];
 
+function formatUnixTime(ts: number): string {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleString();
+}
+
 const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   kbId,
+  refreshKey = 0,
   onWorkspaceMutated,
 }) => {
   const [detail, setDetail] = useState<WorkspaceDetail | null>(null);
+  const [history, setHistory] = useState<HistoryResponse | null>(null);
   const [includeNucleo, setIncludeNucleo] = useState(false);
   const [activeTab, setActiveTab] = useState<SchemaTab>('classes');
   const [isLoading, setIsLoading] = useState(true);
@@ -57,7 +68,11 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const [runRules, setRunRules] = useState(true);
   const [isSubmittingDdl, setIsSubmittingDdl] = useState(false);
   const [loadReport, setLoadReport] = useState<LoadReport | null>(null);
-  const [ddlError, setDdlError] = useState<{ message: string; trace: string[] } | null>(null);
+  const [ddlError, setDdlError] = useState<{
+    message: string;
+    trace: string[];
+    events: TxTraceEvent[];
+  } | null>(null);
 
   const [exportedDdl, setExportedDdl] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -77,12 +92,23 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     }
   }, [kbId, includeNucleo]);
 
+  const loadHistory = useCallback(async () => {
+    if (!kbId) return;
+    try {
+      const h = await abrialApi.getHistory(kbId, 100);
+      setHistory(h);
+    } catch {
+      setHistory(null);
+    }
+  }, [kbId]);
+
   useEffect(() => {
     setExportedDdl(null);
     setLoadReport(null);
     setDdlError(null);
     void loadWorkspace();
-  }, [loadWorkspace]);
+    void loadHistory();
+  }, [loadWorkspace, loadHistory, refreshKey]);
 
   const handleLoadDdl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,21 +118,40 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     setLoadReport(null);
     setDdlError(null);
     try {
-      const res = await abrialApi.loadDdl(kbId, ddlInput, runRules);
+      const res = await abrialApi.loadDdl(kbId, ddlInput, runRules, detail?.revision);
       setLoadReport(res.load_report);
       onWorkspaceMutated();
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), loadHistory()]);
     } catch (err) {
       if (err instanceof ApiError) {
-        setDdlError({ message: `${err.code}: ${err.message}`, trace: err.trace });
+        setDdlError({
+          message: `${err.code}: ${err.message}`,
+          trace: err.trace,
+          events: err.events,
+        });
       } else {
         setDdlError({
           message: err instanceof Error ? err.message : 'DDL load failed',
           trace: [],
+          events: [],
         });
       }
     } finally {
       setIsSubmittingDdl(false);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setDdlError(null);
+    try {
+      const text = await file.text();
+      setDdlInput(text);
+    } catch {
+      setDdlError({ message: 'Failed to read selected .AB file', trace: [], events: [] });
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -131,6 +176,34 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
       setCopyMessage('Copied canonical .AB DDL');
     } catch {
       setCopyMessage('Clipboard unavailable');
+    }
+  };
+
+  const handleDownloadExport = async () => {
+    if (!kbId) return;
+    setIsExporting(true);
+    setCopyMessage(null);
+    try {
+      let ddlText = exportedDdl;
+      if (ddlText === null) {
+        const res = await abrialApi.exportDdl(kbId);
+        ddlText = res.ddl;
+        setExportedDdl(ddlText);
+      }
+      const blob = new Blob([ddlText], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${kbId}.ab`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setCopyMessage(`Downloaded ${kbId}.ab`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -160,6 +233,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
         <div className="badge-row">
           <span className="pill">ID: {detail.id}</span>
           <span className="pill">Preset: {detail.preset}</span>
+          <span className="pill">rev #{detail.revision ?? 1}</span>
           <span className="pill">{detail.strict_v16 ? 'Strict v1.6' : 'v3.0 compatible'}</span>
         </div>
       </div>
@@ -229,15 +303,26 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             >
               VR &amp; Rules ({detail.associations.length + detail.rules.length})
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'history'}
+              className={activeTab === 'history' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('history')}
+            >
+              History ({history?.total ?? 0})
+            </button>
           </div>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={includeNucleo}
-              onChange={(e) => setIncludeNucleo(e.target.checked)}
-            />
-            Show Nucleo metamodel
-          </label>
+          {activeTab !== 'history' && (
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={includeNucleo}
+                onChange={(e) => setIncludeNucleo(e.target.checked)}
+              />
+              Show Nucleo metamodel
+            </label>
+          )}
         </div>
 
         {activeTab === 'classes' && (
@@ -277,7 +362,9 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                           <span className="muted">—</span>
                         )}
                       </td>
-                      <td>{cls.genlk ? <code>{cls.genlk}</code> : <span className="muted">—</span>}</td>
+                      <td>
+                        {cls.genlk ? <code>{cls.genlk}</code> : <span className="muted">—</span>}
+                      </td>
                       <td>
                         <span className={cls.is_nucleo ? 'tag nucleo-tag' : 'tag user-tag'}>
                           {cls.is_nucleo ? 'Nucleo' : 'User'}
@@ -383,6 +470,43 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             </div>
           </div>
         )}
+
+        {activeTab === 'history' && (
+          <div className="table-wrap">
+            {!history || history.entries.length === 0 ? (
+              <p className="empty-state">No journal entries recorded yet.</p>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Seq</th>
+                    <th>Rev</th>
+                    <th>Operation</th>
+                    <th>Summary</th>
+                    <th>Rule Steps</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.entries.map((entry) => (
+                    <tr key={entry.seq}>
+                      <td>#{entry.seq}</td>
+                      <td>
+                        <code>rev #{entry.revision}</code>
+                      </td>
+                      <td>
+                        <span className={`tag op-tag-${entry.op}`}>{entry.op}</span>
+                      </td>
+                      <td>{entry.summary}</td>
+                      <td>{entry.steps > 0 ? `${entry.steps} steps` : '—'}</td>
+                      <td className="muted">{formatUnixTime(entry.timestamp)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
       </section>
 
       <div className="two-col-grid">
@@ -390,6 +514,15 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
           <div className="section-toolbar">
             <h3>Load .AB DDL</h3>
             <div className="pill-actions">
+              <label className="file-upload-btn">
+                Import .AB file
+                <input
+                  type="file"
+                  aria-label="Import .AB file into DDL editor"
+                  accept=".ab,.AB,.txt"
+                  onChange={(e) => void handleImportFile(e)}
+                />
+              </label>
               {SAMPLE_DDL_SNIPPETS.map((snippet) => (
                 <button
                   key={snippet.label}
@@ -409,7 +542,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
               rows={8}
               value={ddlInput}
               onChange={(e) => setDdlInput(e.target.value)}
-              placeholder="Paste .AB declarations (CLASS, LINK, RULE, VR clauses, facts)..."
+              placeholder="Paste .AB declarations (CLASS, LINK, RULE, VR clauses, facts) or import a .AB file..."
               className="code-textarea"
             />
             <div className="form-footer">
@@ -439,13 +572,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
           {ddlError && (
             <div className="error-box" role="alert">
               <strong>DDL rejected (workspace unchanged):</strong> {ddlError.message}
-              {ddlError.trace.length > 0 && (
-                <ol className="trace-list">
-                  {ddlError.trace.map((step, i) => (
-                    <li key={i}>{step}</li>
-                  ))}
-                </ol>
-              )}
+              <RuleDebugger events={ddlError.events} rawTrace={ddlError.trace} />
             </div>
           )}
         </section>
@@ -456,6 +583,14 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             <div className="pill-actions">
               <button type="button" onClick={handleExport} disabled={isExporting}>
                 {isExporting ? 'Exporting...' : 'Generate .AB Export'}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={isExporting}
+                onClick={() => void handleDownloadExport()}
+              >
+                Download .ab
               </button>
               {exportedDdl !== null && (
                 <button type="button" className="btn-secondary" onClick={handleCopyExport}>
@@ -469,8 +604,9 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             <pre className="code-output">{exportedDdl}</pre>
           ) : (
             <p className="muted">
-              Click <strong>Generate .AB Export</strong> to serialize this workspace&apos;s user
-              schema, facts, VR associations, and rules back into canonical Abrial DDL.
+              Click <strong>Generate .AB Export</strong> or <strong>Download .ab</strong> to
+              serialize this workspace&apos;s user schema, facts, VR associations, and rules back
+              into canonical Abrial DDL.
             </p>
           )}
         </section>

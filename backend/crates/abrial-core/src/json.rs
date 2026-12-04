@@ -5,6 +5,7 @@ use crate::nav::AspectSummary;
 use crate::rules::TxReport;
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
+use crate::tx::TxTraceEvent;
 use crate::vr::{DerivationNode, QueryResult, QueryRow};
 use std::collections::BTreeMap;
 
@@ -493,18 +494,47 @@ pub fn fact_record_to_json(net: &Network, f: &FactRecord) -> String {
     )
 }
 
+pub fn tx_trace_event_to_json(ev: &TxTraceEvent) -> String {
+    let alt_idx = match ev.alt_index {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let alt_tot = match ev.alt_total {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let bindings: Vec<String> = ev
+        .bindings
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
+        .collect();
+    format!(
+        "{{\"step\":{},\"depth\":{},\"kind\":{},\"rule_name\":{},\"alt_index\":{},\"alt_total\":{},\"bindings\":{{{}}},\"detail\":{}}}",
+        ev.step,
+        ev.depth,
+        json_str(&ev.kind),
+        json_opt_str(ev.rule_name.as_deref()),
+        alt_idx,
+        alt_tot,
+        bindings.join(","),
+        json_str(&ev.detail)
+    )
+}
+
 pub fn tx_report_to_json(r: &TxReport) -> String {
     let rf = match r.root_fact {
         Some(fid) => fid.get().to_string(),
         None => "null".to_string(),
     };
     let trace: Vec<String> = r.trace.iter().map(|s| json_str(s)).collect();
+    let events: Vec<String> = r.events.iter().map(tx_trace_event_to_json).collect();
     format!(
-        "{{\"root_fact\":{},\"committed\":{},\"steps\":{},\"trace\":[{}]}}",
+        "{{\"root_fact\":{},\"committed\":{},\"steps\":{},\"trace\":[{}],\"events\":[{}]}}",
         rf,
         r.committed,
         r.steps,
-        trace.join(",")
+        trace.join(","),
+        events.join(",")
     )
 }
 

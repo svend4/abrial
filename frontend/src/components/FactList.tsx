@@ -5,11 +5,14 @@ import {
   FactRecord,
   LinkDef,
   TxReport,
+  TxTraceEvent,
 } from '../api/client';
+import RuleDebugger from './RuleDebugger';
 
 interface FactListProps {
   kbId: string;
   preset: string;
+  refreshKey?: number;
   onWorkspaceMutated: () => void;
 }
 
@@ -46,11 +49,17 @@ interface TxOutcome {
   message: string;
   tx?: TxReport;
   trace: string[];
+  events: TxTraceEvent[];
 }
 
 const PAGE_SIZE = 50;
 
-const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated }) => {
+const FactList: React.FC<FactListProps> = ({
+  kbId,
+  preset,
+  refreshKey = 0,
+  onWorkspaceMutated,
+}) => {
   const [facts, setFacts] = useState<FactRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -101,7 +110,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
 
   useEffect(() => {
     void fetchFactsAndLinks();
-  }, [fetchFactsAndLinks]);
+  }, [fetchFactsAndLinks, refreshKey]);
 
   const executeAssertion = async (expr: string, asEvent: boolean) => {
     const trimmed = expr.trim();
@@ -121,6 +130,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
           : `Fact committed (root_fact #${res.tx.root_fact ?? '—'}) in ${res.tx.steps} step(s).`,
         tx: res.tx,
         trace: res.tx.trace,
+        events: res.tx.events ?? [],
       });
       onWorkspaceMutated();
       await fetchFactsAndLinks();
@@ -132,6 +142,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
           isEvent: asEvent,
           message: err.message,
           trace: err.trace,
+          events: err.events,
         });
       } else if (err instanceof ApiError) {
         setTxOutcome({
@@ -140,6 +151,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
           isEvent: asEvent,
           message: `${err.code}: ${err.message}`,
           trace: err.trace,
+          events: err.events,
         });
       } else {
         setTxOutcome({
@@ -148,6 +160,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
           isEvent: asEvent,
           message: err instanceof Error ? err.message : 'Transaction failed',
           trace: [],
+          events: [],
         });
       }
     } finally {
@@ -184,7 +197,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
             <h2>Transactional Fact &amp; Event Console</h2>
             <p className="subtitle">
               Assert materialized n-ary facts or fire transient events. Active production rules run
-              atomically with full backtracking and undo-log rollback on invariant violation.
+              atomically with full backtracking, step-by-step debugging, and undo-log rollback.
             </p>
           </div>
         </div>
@@ -272,18 +285,7 @@ const FactList: React.FC<FactListProps> = ({ kbId, preset, onWorkspaceMutated })
               <code>{txOutcome.expr}</code>
             </div>
             <p>{txOutcome.message}</p>
-            {txOutcome.trace.length > 0 && (
-              <details open>
-                <summary>Execution &amp; Backtracking Trace ({txOutcome.trace.length} steps)</summary>
-                <ol className="trace-list">
-                  {txOutcome.trace.map((line, idx) => (
-                    <li key={idx}>
-                      <code>{line}</code>
-                    </li>
-                  ))}
-                </ol>
-              </details>
-            )}
+            <RuleDebugger events={txOutcome.events} rawTrace={txOutcome.trace} />
           </div>
         )}
       </section>

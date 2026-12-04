@@ -14,9 +14,10 @@ frontend/build/
 .env.local
 .env.*.local
 
-# Abrial binary memory snapshots
+# Abrial binary memory snapshots & local persistent dev data
 *.am
 *.AM
+data_local/
 
 # IDE & OS metadata
 .vscode/

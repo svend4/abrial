@@ -1,7 +1,11 @@
-use abrial_core::{load_ddl, AbrialError, AbrialResult, Network, NucleoConfig};
+use crate::persistence::{now_unix_secs, DiskStore, JournalEntry, WorkspaceMeta};
+use abrial_core::{export_ddl, load_ddl, AbrialError, AbrialResult, Network, NucleoConfig};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum number of session Undo/Redo snapshots retained per workspace in memory.
+pub const MAX_HISTORY_DEPTH: usize = 50;
 
 /// Canonical calendar scheduling preset directly from `ddl.htm:715-737`.
 pub const PRESET_CALENDAR_DDL: &str = r#"
@@ -81,6 +85,13 @@ Balance(Bob, 50)
 Balance(Charlie, 25)
 "#;
 
+/// Session undo/redo entry storing the network state and human-readable label.
+#[derive(Debug, Clone)]
+pub struct HistorySnapshot {
+    pub label: String,
+    pub network: Network,
+}
+
 /// One named semantic knowledge base hosted by `abrial-server`.
 #[derive(Debug)]
 pub struct Workspace {
@@ -88,24 +99,99 @@ pub struct Workspace {
     pub name: String,
     pub description: String,
     pub preset: String,
+    pub revision: u64,
+    pub updated_at: u64,
     pub network: Network,
+    pub undo_stack: Vec<HistorySnapshot>,
+    pub redo_stack: Vec<HistorySnapshot>,
+    pub journal: Vec<JournalEntry>,
 }
 
-/// Thread-safe registry of Abrial workspaces.
+impl Workspace {
+    pub fn meta(&self) -> WorkspaceMeta {
+        WorkspaceMeta {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            preset: self.preset.clone(),
+            strict_v16: self.network.config().strict_v16,
+            revision: self.revision,
+            updated_at: self.updated_at,
+        }
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.last().map(|s| s.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(|s| s.label.as_str())
+    }
+}
+
+/// Thread-safe registry of Abrial workspaces with optional atomic disk persistence.
 #[derive(Debug, Default)]
 pub struct WorkspaceManager {
     pub workspaces: BTreeMap<String, Workspace>,
     next_id: u64,
     roget_path: Option<PathBuf>,
+    store: Option<DiskStore>,
 }
 
 impl WorkspaceManager {
     pub fn new(load_demos: bool, roget_path: Option<PathBuf>) -> AbrialResult<Self> {
+        Self::with_persistence(load_demos, roget_path, None)
+    }
+
+    pub fn with_persistence(
+        load_demos: bool,
+        roget_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    ) -> AbrialResult<Self> {
+        let store = match data_dir {
+            Some(dir) => Some(DiskStore::open(dir)?),
+            None => None,
+        };
+
         let mut mgr = Self {
             workspaces: BTreeMap::new(),
             next_id: 1,
             roget_path,
+            store,
         };
+
+        if let Some(ref disk) = mgr.store.clone() {
+            if disk.has_manifest() {
+                let metas = disk.load_manifest()?;
+                for meta in metas {
+                    let ddl = disk.load_snapshot(&meta.id)?;
+                    let mut net = Network::with_config(NucleoConfig {
+                        strict_v16: meta.strict_v16,
+                    })?;
+                    if !ddl.trim().is_empty() {
+                        load_ddl(&mut net, &ddl, false)?;
+                    }
+                    let journal = disk.read_journal(&meta.id)?;
+                    mgr.workspaces.insert(
+                        meta.id.clone(),
+                        Workspace {
+                            id: meta.id,
+                            name: meta.name,
+                            description: meta.description,
+                            preset: meta.preset,
+                            revision: meta.revision,
+                            updated_at: meta.updated_at,
+                            network: net,
+                            undo_stack: Vec::new(),
+                            redo_stack: Vec::new(),
+                            journal,
+                        },
+                    );
+                }
+                return Ok(mgr);
+            }
+        }
+
         if load_demos {
             mgr.create_with_id(
                 "calendar",
@@ -147,6 +233,10 @@ impl WorkspaceManager {
         Ok(mgr)
     }
 
+    pub fn is_persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
     pub fn create(
         &mut self,
         name: &str,
@@ -173,6 +263,199 @@ impl WorkspaceManager {
                 "workspace '{id}' already exists"
             )));
         }
+        let mut net = self.build_preset_network(preset, config)?;
+        if let Some(ddl) = initial_ddl {
+            if !ddl.trim().is_empty() {
+                load_ddl(&mut net, ddl, true)?;
+            }
+        }
+        let normalized_preset = if preset.is_empty() {
+            "empty".to_string()
+        } else {
+            preset.to_string()
+        };
+        let now = now_unix_secs();
+        let entry = JournalEntry {
+            seq: 1,
+            revision: 1,
+            timestamp: now,
+            op: "create".to_string(),
+            summary: format!("Created workspace '{name}' (preset: {normalized_preset})"),
+            steps: 0,
+            events_count: 0,
+        };
+        let ws = Workspace {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            preset: normalized_preset,
+            revision: 1,
+            updated_at: now,
+            network: net,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            journal: vec![entry.clone()],
+        };
+        self.workspaces.insert(id.to_string(), ws);
+        self.persist_workspace_and_journal(id, Some(&entry))?;
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Records a committed mutation into session undo history, audit journal, and disk snapshot.
+    pub fn record_mutation(
+        &mut self,
+        id: &str,
+        before_network: Network,
+        op: &str,
+        summary: impl Into<String>,
+        steps: usize,
+        events_count: usize,
+    ) -> AbrialResult<u64> {
+        let summary_str = summary.into();
+        let now = now_unix_secs();
+        let (new_rev, entry) = {
+            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
+                AbrialError::Schema(format!("workspace '{id}' not found"))
+            })?;
+            ws.undo_stack.push(HistorySnapshot {
+                label: summary_str.clone(),
+                network: before_network,
+            });
+            if ws.undo_stack.len() > MAX_HISTORY_DEPTH {
+                ws.undo_stack.remove(0);
+            }
+            ws.redo_stack.clear();
+            ws.revision += 1;
+            ws.updated_at = now;
+            let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
+            let entry = JournalEntry {
+                seq: next_seq,
+                revision: ws.revision,
+                timestamp: now,
+                op: op.to_string(),
+                summary: summary_str,
+                steps,
+                events_count,
+            };
+            ws.journal.push(entry.clone());
+            (ws.revision, entry)
+        };
+        self.persist_workspace_and_journal(id, Some(&entry))?;
+        Ok(new_rev)
+    }
+
+    /// Undoes the most recent committed mutation on workspace `id`.
+    pub fn undo(&mut self, id: &str) -> AbrialResult<&Workspace> {
+        let now = now_unix_secs();
+        let entry = {
+            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
+                AbrialError::Schema(format!("workspace '{id}' not found"))
+            })?;
+            let Some(prev) = ws.undo_stack.pop() else {
+                return Err(AbrialError::Schema("nothing to undo".to_string()));
+            };
+            let current_net = std::mem::replace(&mut ws.network, prev.network);
+            ws.redo_stack.push(HistorySnapshot {
+                label: prev.label.clone(),
+                network: current_net,
+            });
+            if ws.redo_stack.len() > MAX_HISTORY_DEPTH {
+                ws.redo_stack.remove(0);
+            }
+            ws.revision += 1;
+            ws.updated_at = now;
+            let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
+            let entry = JournalEntry {
+                seq: next_seq,
+                revision: ws.revision,
+                timestamp: now,
+                op: "undo".to_string(),
+                summary: format!("Undo: {}", prev.label),
+                steps: 0,
+                events_count: 0,
+            };
+            ws.journal.push(entry.clone());
+            entry
+        };
+        self.persist_workspace_and_journal(id, Some(&entry))?;
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Re-applies the most recently undone mutation on workspace `id`.
+    pub fn redo(&mut self, id: &str) -> AbrialResult<&Workspace> {
+        let now = now_unix_secs();
+        let entry = {
+            let ws = self.workspaces.get_mut(id).ok_or_else(|| {
+                AbrialError::Schema(format!("workspace '{id}' not found"))
+            })?;
+            let Some(next) = ws.redo_stack.pop() else {
+                return Err(AbrialError::Schema("nothing to redo".to_string()));
+            };
+            let current_net = std::mem::replace(&mut ws.network, next.network);
+            ws.undo_stack.push(HistorySnapshot {
+                label: next.label.clone(),
+                network: current_net,
+            });
+            if ws.undo_stack.len() > MAX_HISTORY_DEPTH {
+                ws.undo_stack.remove(0);
+            }
+            ws.revision += 1;
+            ws.updated_at = now;
+            let next_seq = ws.journal.last().map(|e| e.seq + 1).unwrap_or(1);
+            let entry = JournalEntry {
+                seq: next_seq,
+                revision: ws.revision,
+                timestamp: now,
+                op: "redo".to_string(),
+                summary: format!("Redo: {}", next.label),
+                steps: 0,
+                events_count: 0,
+            };
+            ws.journal.push(entry.clone());
+            entry
+        };
+        self.persist_workspace_and_journal(id, Some(&entry))?;
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Resets workspace `id` back to its clean preset state (undoable via `undo`).
+    pub fn reset(&mut self, id: &str) -> AbrialResult<&Workspace> {
+        let (preset, config) = {
+            let ws = self.workspaces.get(id).ok_or_else(|| {
+                AbrialError::Schema(format!("workspace '{id}' not found"))
+            })?;
+            (ws.preset.clone(), ws.network.config())
+        };
+        let fresh_net = self.build_preset_network(&preset, config)?;
+        let before_net = {
+            let ws = self.workspaces.get_mut(id).unwrap();
+            std::mem::replace(&mut ws.network, fresh_net)
+        };
+        self.record_mutation(
+            id,
+            before_net,
+            "reset",
+            format!("Reset workspace to preset '{preset}'"),
+            0,
+            0,
+        )?;
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    pub fn delete(&mut self, id: &str) -> bool {
+        let removed = self.workspaces.remove(id).is_some();
+        if removed {
+            if let Some(ref disk) = self.store {
+                let _ = disk.delete_workspace(id);
+                let metas: Vec<WorkspaceMeta> =
+                    self.workspaces.values().map(Workspace::meta).collect();
+                let _ = disk.save_manifest(&metas);
+            }
+        }
+        removed
+    }
+
+    fn build_preset_network(&self, preset: &str, config: NucleoConfig) -> AbrialResult<Network> {
         let mut net = Network::with_config(config)?;
         match preset {
             "" | "empty" => {}
@@ -198,30 +481,27 @@ impl WorkspaceManager {
                 )));
             }
         }
-        if let Some(ddl) = initial_ddl {
-            if !ddl.trim().is_empty() {
-                load_ddl(&mut net, ddl, true)?;
-            }
-        }
-        self.workspaces.insert(
-            id.to_string(),
-            Workspace {
-                id: id.to_string(),
-                name: name.to_string(),
-                description: description.to_string(),
-                preset: if preset.is_empty() {
-                    "empty".to_string()
-                } else {
-                    preset.to_string()
-                },
-                network: net,
-            },
-        );
-        Ok(self.workspaces.get(id).unwrap())
+        Ok(net)
     }
 
-    pub fn delete(&mut self, id: &str) -> bool {
-        self.workspaces.remove(id).is_some()
+    fn persist_workspace_and_journal(
+        &self,
+        id: &str,
+        entry: Option<&JournalEntry>,
+    ) -> AbrialResult<()> {
+        let Some(ref disk) = self.store else {
+            return Ok(());
+        };
+        if let Some(ws) = self.workspaces.get(id) {
+            let ddl = export_ddl(&ws.network);
+            disk.save_snapshot(id, &ddl)?;
+            if let Some(j) = entry {
+                disk.append_journal(id, j)?;
+            }
+        }
+        let metas: Vec<WorkspaceMeta> = self.workspaces.values().map(Workspace::meta).collect();
+        disk.save_manifest(&metas)?;
+        Ok(())
     }
 
     fn make_slug_id(&mut self, name: &str) -> String {

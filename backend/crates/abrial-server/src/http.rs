@@ -33,6 +33,25 @@ impl HttpRequest {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default)
     }
+
+    /// Parses an optional `If-Match` header carrying a workspace revision (e.g. `"3"`, `W/"3"`, or `3`).
+    pub fn if_match_revision(&self) -> Result<Option<u64>, String> {
+        let Some(raw) = self.headers.get("if-match") else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            return Ok(None);
+        }
+        let stripped = trimmed
+            .strip_prefix("W/")
+            .unwrap_or(trimmed)
+            .trim_matches('"');
+        stripped
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid If-Match revision header '{raw}'"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +114,8 @@ impl HttpResponse {
              Content-Length: {}\r\n\
              Access-Control-Allow-Origin: {}\r\n\
              Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization, If-Match\r\n\
+             Access-Control-Expose-Headers: ETag\r\n\
              X-Content-Type-Options: nosniff\r\n\
              Connection: close\r\n\
              \r\n",

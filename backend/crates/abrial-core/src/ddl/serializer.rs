@@ -1,6 +1,7 @@
 use crate::ddl::ast::{CondAtomAst, Quantifier, TermAst};
-use crate::ids::{Categ, LinkType, ObjectId};
+use crate::ids::{AspectType, Categ, FactId, LinkType, ObjectId};
 use crate::storage::Network;
+use std::collections::HashSet;
 
 /// Serializes all user-defined schema, facts, virtual associations, and production rules
 /// into canonical `.AB` DDL text, automatically excluding immutable `Nucleo` descriptors (`nucleo.htm:51-55`).
@@ -72,7 +73,7 @@ pub fn export_ddl(net: &Network) -> String {
         }
     }
 
-    // 4. Explicit user named objects (excluding class/link/slot/rule descriptors and values)
+    // 4A. Explicit user named objects (excluding class/link/slot/rule descriptors and values)
     let mut user_objs: Vec<_> = net
         .objects
         .values()
@@ -93,7 +94,29 @@ pub fn export_ddl(net: &Network) -> String {
         }
     }
 
-    // 5. User facts (excluding auto-emitted reflexive Nucleo schema facts and transient events)
+    // 4B. Anonymous user DATA/STRUCT objects (`#id:Class`)
+    let mut anon_objs: Vec<_> = net
+        .objects
+        .values()
+        .filter(|o| {
+            !o.is_nucleo
+                && o.value.is_none()
+                && o.name.is_none()
+                && o.class_id != nuc.class
+                && o.class_id != nuc.link
+                && o.class_id != nuc.slot
+                && o.class_id != nuc.rule
+        })
+        .collect();
+    anon_objs.sort_by_key(|o| o.id);
+    for obj in anon_objs {
+        if let Some(cdef) = net.class_def(obj.class_id) {
+            out.push_str(&format!("#{}:{}\n", obj.id.get(), cdef.name));
+        }
+    }
+
+    // 5. User facts (excluding auto-emitted reflexive Nucleo schema facts and transient events).
+    //    For links with a `LIST` aspect, emit facts in exact bucket order so `MOVE` reordering round-trips losslessly.
     let skip_reflexive = [
         nuc.rel_categ,
         nuc.rel_isa,
@@ -107,12 +130,58 @@ pub fn export_ddl(net: &Network) -> String {
         nuc.rel_local,
         nuc.rel_genlk,
     ];
-    let mut user_facts: Vec<_> = net
+    let mut emitted_facts: HashSet<FactId> = HashSet::new();
+    let mut ordered_fact_ids: Vec<FactId> = Vec::new();
+
+    for l in &user_links {
+        if let Some(list_idx) = l
+            .aspects
+            .iter()
+            .position(|a| a.form.aspect_type == AspectType::List)
+        {
+            let mut owner_ids: Vec<ObjectId> = net
+                .aspect_obj_index
+                .keys()
+                .filter(|&&(lid, aidx, _)| lid == l.id && aidx == list_idx)
+                .map(|&(_, _, oid)| oid)
+                .collect();
+            owner_ids.sort();
+            for owner_id in owner_ids {
+                if let Some(bucket) = net.aspect_obj_index.get(&(l.id, list_idx, owner_id)) {
+                    for &fid in bucket {
+                        if let Some(f) = net.fact(fid) {
+                            if !f.is_nucleo
+                                && !f.is_event
+                                && !skip_reflexive.contains(&f.link_id)
+                                && emitted_facts.insert(fid)
+                            {
+                                ordered_fact_ids.push(fid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut remaining_facts: Vec<_> = net
         .facts()
-        .filter(|f| !f.is_nucleo && !f.is_event && !skip_reflexive.contains(&f.link_id))
+        .filter(|f| {
+            !f.is_nucleo
+                && !f.is_event
+                && !skip_reflexive.contains(&f.link_id)
+                && !emitted_facts.contains(&f.id)
+        })
         .collect();
-    user_facts.sort_by_key(|f| f.id);
-    for f in user_facts {
+    remaining_facts.sort_by_key(|f| f.id);
+    for f in remaining_facts {
+        ordered_fact_ids.push(f.id);
+    }
+
+    for fid in ordered_fact_ids {
+        let Some(f) = net.fact(fid) else {
+            continue;
+        };
         if let Some(ldef) = net.link_def(f.link_id) {
             let formatted_args: Vec<String> = f
                 .args
@@ -166,6 +235,9 @@ fn format_fact_arg(net: &Network, oid: ObjectId, is_poly: bool) -> String {
     };
     if let Some(ref val) = obj.value {
         return val.format_ddl();
+    }
+    if obj.name.is_none() {
+        return format!("#{}", oid.get());
     }
     let display = net.display_object(oid);
     if is_poly {

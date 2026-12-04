@@ -5,6 +5,7 @@ export interface HealthResponse {
   version: string;
   engine: string;
   workspaces: number;
+  persistent?: boolean;
   timestamp: number;
 }
 
@@ -27,6 +28,12 @@ export interface WorkspaceSummary {
   description: string;
   preset: string;
   strict_v16: boolean;
+  revision?: number;
+  updated_at?: number;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_label?: string | null;
+  redo_label?: string | null;
   stats: NetworkStats;
 }
 
@@ -108,12 +115,14 @@ export interface LoadReport {
 
 export interface LoadDdlResponse {
   ok: boolean;
+  revision?: number;
   load_report: LoadReport;
   stats: NetworkStats;
 }
 
 export interface ExportDdlResponse {
   id: string;
+  revision?: number;
   ddl: string;
 }
 
@@ -171,17 +180,56 @@ export interface FactListResponse {
   limit: number;
 }
 
+export interface TxTraceEvent {
+  step: number;
+  depth: number;
+  kind: string;
+  rule_name: string | null;
+  alt_index: number | null;
+  alt_total: number | null;
+  bindings: Record<string, string>;
+  detail: string;
+}
+
 export interface TxReport {
   root_fact: number | null;
   committed: boolean;
   steps: number;
   trace: string[];
+  events?: TxTraceEvent[];
 }
 
 export interface AssertTxResponse {
   ok: boolean;
+  revision?: number;
   tx: TxReport;
   stats: NetworkStats;
+}
+
+export interface JournalEntry {
+  seq: number;
+  revision: number;
+  timestamp: number;
+  op: string;
+  summary: string;
+  steps: number;
+  events_count: number;
+}
+
+export interface HistoryResponse {
+  id: string;
+  revision: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  undo_label: string | null;
+  redo_label: string | null;
+  total: number;
+  entries: JournalEntry[];
+}
+
+export interface HistoryMutationResponse {
+  ok: boolean;
+  workspace: WorkspaceSummary;
 }
 
 export interface DerivationNode {
@@ -230,6 +278,7 @@ interface ErrorEnvelope {
     code?: string;
     message?: string;
     trace?: string[];
+    events?: TxTraceEvent[];
   };
 }
 
@@ -237,13 +286,21 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly trace: string[];
+  readonly events: TxTraceEvent[];
 
-  constructor(status: number, code: string, message: string, trace: string[] = []) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    trace: string[] = [],
+    events: TxTraceEvent[] = [],
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.trace = trace;
+    this.events = events;
   }
 }
 
@@ -281,7 +338,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const code = env.error?.code ?? `HTTP_${response.status}`;
     const message = env.error?.message ?? (text || response.statusText || 'Request failed');
     const trace = Array.isArray(env.error?.trace) ? env.error.trace : [];
-    throw new ApiError(response.status, code, message, trace);
+    const events = Array.isArray(env.error?.events) ? env.error.events : [];
+    throw new ApiError(response.status, code, message, trace, events);
   }
 
   return parsed as T;
@@ -289,6 +347,13 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 function encodeId(id: string): string {
   return encodeURIComponent(id);
+}
+
+function revisionHeaders(expectedRevision?: number): Record<string, string> | undefined {
+  if (expectedRevision === undefined) {
+    return undefined;
+  }
+  return { 'If-Match': `"${expectedRevision}"` };
 }
 
 export const abrialApi = {
@@ -319,9 +384,43 @@ export const abrialApi = {
     );
   },
 
-  loadDdl(kbId: string, ddl: string, runRules = true): Promise<LoadDdlResponse> {
+  getHistory(kbId: string, limit = 50): Promise<HistoryResponse> {
+    return requestJson<HistoryResponse>(`/kb/${encodeId(kbId)}/history?limit=${limit}`);
+  },
+
+  undo(kbId: string, expectedRevision?: number): Promise<HistoryMutationResponse> {
+    return requestJson<HistoryMutationResponse>(`/kb/${encodeId(kbId)}/undo`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
+
+  redo(kbId: string, expectedRevision?: number): Promise<HistoryMutationResponse> {
+    return requestJson<HistoryMutationResponse>(`/kb/${encodeId(kbId)}/redo`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
+
+  resetWorkspace(kbId: string, expectedRevision?: number): Promise<HistoryMutationResponse> {
+    return requestJson<HistoryMutationResponse>(`/kb/${encodeId(kbId)}/reset`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
+
+  loadDdl(
+    kbId: string,
+    ddl: string,
+    runRules = true,
+    expectedRevision?: number,
+  ): Promise<LoadDdlResponse> {
     return requestJson<LoadDdlResponse>(`/kb/${encodeId(kbId)}/ddl`, {
       method: 'POST',
+      headers: revisionHeaders(expectedRevision),
       body: JSON.stringify({ ddl, run_rules: runRules }),
     });
   },
@@ -360,22 +459,25 @@ export const abrialApi = {
     return requestJson<FactListResponse>(`/kb/${encodeId(kbId)}/facts?${params.toString()}`);
   },
 
-  assertFact(kbId: string, expr: string): Promise<AssertTxResponse> {
+  assertFact(kbId: string, expr: string, expectedRevision?: number): Promise<AssertTxResponse> {
     return requestJson<AssertTxResponse>(`/kb/${encodeId(kbId)}/facts`, {
       method: 'POST',
+      headers: revisionHeaders(expectedRevision),
       body: JSON.stringify({ expr }),
     });
   },
 
-  deleteFact(kbId: string, factId: number): Promise<void> {
+  deleteFact(kbId: string, factId: number, expectedRevision?: number): Promise<void> {
     return requestJson<void>(`/kb/${encodeId(kbId)}/facts/${factId}`, {
       method: 'DELETE',
+      headers: revisionHeaders(expectedRevision),
     });
   },
 
-  assertEvent(kbId: string, expr: string): Promise<AssertTxResponse> {
+  assertEvent(kbId: string, expr: string, expectedRevision?: number): Promise<AssertTxResponse> {
     return requestJson<AssertTxResponse>(`/kb/${encodeId(kbId)}/events`, {
       method: 'POST',
+      headers: revisionHeaders(expectedRevision),
       body: JSON.stringify({ expr }),
     });
   },

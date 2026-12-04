@@ -1,0 +1,271 @@
+use abrial_core::json::json_str;
+use abrial_core::{parse_json, AbrialError, AbrialResult, JsonValue};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Current UTC Unix timestamp in seconds.
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Persisted workspace metadata stored inside `<data_dir>/workspaces.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMeta {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub preset: String,
+    pub strict_v16: bool,
+    pub revision: u64,
+    pub updated_at: u64,
+}
+
+/// Single append-only audit entry stored in `<data_dir>/<kb_id>/journal.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub seq: u64,
+    pub revision: u64,
+    pub timestamp: u64,
+    pub op: String,
+    pub summary: String,
+    pub steps: usize,
+    pub events_count: usize,
+}
+
+impl JournalEntry {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{}}}",
+            self.seq,
+            self.revision,
+            self.timestamp,
+            json_str(&self.op),
+            json_str(&self.summary),
+            self.steps,
+            self.events_count
+        )
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            seq: v.get("seq")?.as_f64()? as u64,
+            revision: v.get("revision")?.as_f64()? as u64,
+            timestamp: v.get("timestamp")?.as_f64()? as u64,
+            op: v.get("op")?.as_str()?.to_string(),
+            summary: v.get("summary")?.as_str()?.to_string(),
+            steps: v.get("steps").and_then(|x| x.as_f64()).unwrap_or(0.0) as usize,
+            events_count: v
+                .get("events_count")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as usize,
+        })
+    }
+}
+
+/// Zero-dependency atomic file-system persistence store for Abrial workspaces.
+///
+/// Layout under `root`:
+/// - `workspaces.json`          (atomically replaced registry of all workspaces)
+/// - `<kb_id>/snapshot.ab`      (atomically replaced canonical `.AB` DDL snapshot)
+/// - `<kb_id>/journal.jsonl`    (append-only committed mutation audit log)
+#[derive(Debug, Clone)]
+pub struct DiskStore {
+    root: PathBuf,
+}
+
+impl DiskStore {
+    pub fn open(root: PathBuf) -> AbrialResult<Self> {
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn has_manifest(&self) -> bool {
+        self.manifest_path().is_file()
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join("workspaces.json")
+    }
+
+    fn safe_workspace_dir(&self, kb_id: &str) -> AbrialResult<PathBuf> {
+        if kb_id.is_empty()
+            || kb_id.contains('/')
+            || kb_id.contains('\\')
+            || kb_id.contains("..")
+            || kb_id == "."
+        {
+            return Err(AbrialError::Schema(format!(
+                "invalid workspace id '{kb_id}' for disk storage"
+            )));
+        }
+        Ok(self.root.join(kb_id))
+    }
+
+    pub fn load_manifest(&self) -> AbrialResult<Vec<WorkspaceMeta>> {
+        let path = self.manifest_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let parsed = parse_json(&raw)
+            .map_err(|e| AbrialError::Schema(format!("corrupted workspaces.json: {e}")))?;
+        let arr = parsed
+            .get("workspaces")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                AbrialError::Schema("workspaces.json missing 'workspaces' array".to_string())
+            })?;
+
+        let mut metas = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let preset = item
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("empty")
+                .to_string();
+            let strict_v16 = item
+                .get("strict_v16")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let revision = item
+                .get("revision")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as u64;
+            let updated_at = item
+                .get("updated_at")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            metas.push(WorkspaceMeta {
+                id: id.to_string(),
+                name,
+                description,
+                preset,
+                strict_v16,
+                revision,
+                updated_at,
+            });
+        }
+        Ok(metas)
+    }
+
+    pub fn save_manifest(&self, metas: &[WorkspaceMeta]) -> AbrialResult<()> {
+        let items: Vec<String> = metas
+            .iter()
+            .map(|m| {
+                format!(
+                    "    {{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{}}}",
+                    json_str(&m.id),
+                    json_str(&m.name),
+                    json_str(&m.description),
+                    json_str(&m.preset),
+                    m.strict_v16,
+                    m.revision,
+                    m.updated_at
+                )
+            })
+            .collect();
+        let json = format!(
+            "{{\n  \"version\": 1,\n  \"workspaces\": [\n{}\n  ]\n}}\n",
+            items.join(",\n")
+        );
+        atomic_write(&self.manifest_path(), json.as_bytes())
+    }
+
+    pub fn save_snapshot(&self, kb_id: &str, ddl: &str) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join("snapshot.ab"), ddl.as_bytes())
+    }
+
+    pub fn load_snapshot(&self, kb_id: &str) -> AbrialResult<String> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        let path = dir.join("snapshot.ab");
+        if !path.is_file() {
+            return Ok(String::new());
+        }
+        Ok(fs::read_to_string(path)?)
+    }
+
+    pub fn append_journal(&self, kb_id: &str, entry: &JournalEntry) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("journal.jsonl");
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        writeln!(file, "{}", entry.to_json())?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    pub fn read_journal(&self, kb_id: &str) -> AbrialResult<Vec<JournalEntry>> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        let path = dir.join("journal.jsonl");
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(path)?;
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = parse_json(trimmed) {
+                if let Some(entry) = JournalEntry::from_json(&val) {
+                    entries.push(entry);
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn delete_workspace(&self, kb_id: &str) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> AbrialResult<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("abrial")
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, target)?;
+    Ok(())
+}

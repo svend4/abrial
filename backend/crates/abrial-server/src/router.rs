@@ -1,11 +1,12 @@
 use crate::http::{HttpRequest, HttpResponse};
-use crate::state::WorkspaceManager;
+use crate::state::{Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     aspect_summary_to_json, association_def_to_json, class_def_to_json, fact_record_to_json,
-    graph_payload_to_json, json_str, link_def_to_json, load_report_to_json, query_result_to_json,
-    rule_def_to_json, stats_to_json, tx_report_to_json,
+    graph_payload_to_json, json_opt_str, json_str, link_def_to_json, load_report_to_json,
+    query_result_to_json, rule_def_to_json, stats_to_json, tx_report_to_json,
+    tx_trace_event_to_json,
 };
 use abrial_core::{
     export_ddl, load_ddl, parse_ddl, parse_json, AbrialError, FactId, GraphMode, LinkType,
@@ -51,15 +52,19 @@ fn handle_api_v1(
     match (req.method.as_str(), segs) {
         // GET /api/v1/health
         ("GET", ["health"]) => {
-            let count = state.read().map(|m| m.workspaces.len()).unwrap_or(0);
+            let (count, persistent) = state
+                .read()
+                .map(|m| (m.workspaces.len(), m.is_persistent()))
+                .unwrap_or((0, false));
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             HttpResponse::ok_json(format!(
-                "{{\"status\":\"healthy\",\"version\":{},\"engine\":\"abrial-core\",\"workspaces\":{},\"timestamp\":{}}}",
+                "{{\"status\":\"healthy\",\"version\":{},\"engine\":\"abrial-core\",\"workspaces\":{},\"persistent\":{},\"timestamp\":{}}}",
                 json_str(env!("CARGO_PKG_VERSION")),
                 count,
+                persistent,
                 ts
             ))
         }
@@ -67,21 +72,7 @@ fn handle_api_v1(
         // GET /api/v1/kb
         ("GET", ["kb"]) => {
             let mgr = state.read().unwrap();
-            let items: Vec<String> = mgr
-                .workspaces
-                .values()
-                .map(|ws| {
-                    format!(
-                        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"stats\":{}}}",
-                        json_str(&ws.id),
-                        json_str(&ws.name),
-                        json_str(&ws.description),
-                        json_str(&ws.preset),
-                        ws.network.config().strict_v16,
-                        stats_to_json(&ws.network.stats())
-                    )
-                })
-                .collect();
+            let items: Vec<String> = mgr.workspaces.values().map(workspace_summary_json).collect();
             HttpResponse::ok_json(format!(
                 "{{\"knowledge_bases\":[{}],\"count\":{}}}",
                 items.join(","),
@@ -101,8 +92,22 @@ fn handle_api_v1(
             if mgr.delete(id) {
                 HttpResponse::no_content()
             } else {
-                HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"))
+                kb_not_found(id)
             }
+        }
+
+        // GET /api/v1/kb/{id}/history
+        ("GET", ["kb", id, "history"]) => handle_history(req, id, state),
+
+        // POST /api/v1/kb/{id}/undo
+        ("POST", ["kb", id, "undo"]) => handle_undo_redo_reset(req, id, state, HistoryAction::Undo),
+
+        // POST /api/v1/kb/{id}/redo
+        ("POST", ["kb", id, "redo"]) => handle_undo_redo_reset(req, id, state, HistoryAction::Redo),
+
+        // POST /api/v1/kb/{id}/reset
+        ("POST", ["kb", id, "reset"]) => {
+            handle_undo_redo_reset(req, id, state, HistoryAction::Reset)
         }
 
         // POST /api/v1/kb/{id}/ddl
@@ -112,11 +117,16 @@ fn handle_api_v1(
         ("GET", ["kb", id, "export"]) => {
             let mgr = state.read().unwrap();
             let Some(ws) = mgr.workspaces.get(*id) else {
-                return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+                return kb_not_found(id);
             };
             let ddl = export_ddl(&ws.network);
             if req.query.get("format").map(String::as_str) == Some("json") {
-                HttpResponse::ok_json(format!("{{\"id\":{},\"ddl\":{}}}", json_str(id), json_str(&ddl)))
+                HttpResponse::ok_json(format!(
+                    "{{\"id\":{},\"revision\":{},\"ddl\":{}}}",
+                    json_str(id),
+                    ws.revision,
+                    json_str(&ddl)
+                ))
             } else {
                 HttpResponse::text(200, "OK", ddl)
             }
@@ -126,7 +136,7 @@ fn handle_api_v1(
         ("GET", ["kb", id, "graph"]) => {
             let mgr = state.read().unwrap();
             let Some(ws) = mgr.workspaces.get(*id) else {
-                return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+                return kb_not_found(id);
             };
             let mode = req
                 .query
@@ -146,7 +156,7 @@ fn handle_api_v1(
         ("POST", ["kb", id, "facts"]) => handle_assert_fact(req, id, state, false),
 
         // DELETE /api/v1/kb/{id}/facts/{fact_id}
-        ("DELETE", ["kb", id, "facts", fid_str]) => handle_delete_fact(id, fid_str, state),
+        ("DELETE", ["kb", id, "facts", fid_str]) => handle_delete_fact(req, id, fid_str, state),
 
         // POST /api/v1/kb/{id}/events
         ("POST", ["kb", id, "events"]) => handle_assert_fact(req, id, state, true),
@@ -158,6 +168,64 @@ fn handle_api_v1(
         ("GET", ["kb", id, "nav", oid_str]) => handle_nav_object(req, id, oid_str, state),
 
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HistoryAction {
+    Undo,
+    Redo,
+    Reset,
+}
+
+fn kb_not_found(id: &str) -> HttpResponse {
+    HttpResponse::error_json(
+        404,
+        "Not Found",
+        "KB_NOT_FOUND",
+        &format!("Workspace '{id}' not found"),
+    )
+}
+
+fn workspace_summary_json(ws: &Workspace) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{}}}",
+        json_str(&ws.id),
+        json_str(&ws.name),
+        json_str(&ws.description),
+        json_str(&ws.preset),
+        ws.network.config().strict_v16,
+        ws.revision,
+        ws.updated_at,
+        !ws.undo_stack.is_empty(),
+        !ws.redo_stack.is_empty(),
+        json_opt_str(ws.undo_label()),
+        json_opt_str(ws.redo_label()),
+        stats_to_json(&ws.network.stats())
+    )
+}
+
+fn check_if_match(req: &HttpRequest, current_rev: u64) -> Option<HttpResponse> {
+    match req.if_match_revision() {
+        Ok(Some(expected)) if expected != current_rev => Some(HttpResponse::json(
+            409,
+            "Conflict",
+            format!(
+                "{{\"error\":{{\"code\":\"REVISION_CONFLICT\",\"message\":{},\"expected_revision\":{},\"current_revision\":{}}}}}",
+                json_str(&format!(
+                    "Workspace revision mismatch: expected {expected}, current is {current_rev}"
+                )),
+                expected,
+                current_rev
+            ),
+        )),
+        Ok(_) => None,
+        Err(msg) => Some(HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_IF_MATCH",
+            &msg,
+        )),
     }
 }
 
@@ -177,8 +245,18 @@ fn handle_create_kb(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Some(name) = body.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-        return HttpResponse::error_json(400, "Bad Request", "MISSING_NAME", "Field 'name' is required");
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_NAME",
+            "Field 'name' is required",
+        );
     };
     let description = body
         .get("description")
@@ -202,15 +280,7 @@ fn handle_create_kb(
         NucleoConfig { strict_v16 },
         initial_ddl,
     ) {
-        Ok(ws) => HttpResponse::created_json(format!(
-            "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"stats\":{}}}",
-            json_str(&ws.id),
-            json_str(&ws.name),
-            json_str(&ws.description),
-            json_str(&ws.preset),
-            ws.network.config().strict_v16,
-            stats_to_json(&ws.network.stats())
-        )),
+        Ok(ws) => HttpResponse::created_json(workspace_summary_json(ws)),
         Err(e) => map_abrial_error(e),
     }
 }
@@ -222,7 +292,7 @@ fn handle_inspect_kb(
 ) -> HttpResponse {
     let mgr = state.read().unwrap();
     let Some(ws) = mgr.workspaces.get(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+        return kb_not_found(id);
     };
     let include_nucleo = req.query_bool("include_nucleo", false);
     let net = &ws.network;
@@ -240,18 +310,82 @@ fn handle_inspect_kb(
     let rules: Vec<String> = net.rules().map(rule_def_to_json).collect();
 
     HttpResponse::ok_json(format!(
-        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}]}}",
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}]}}",
         json_str(&ws.id),
         json_str(&ws.name),
         json_str(&ws.description),
         json_str(&ws.preset),
         net.config().strict_v16,
+        ws.revision,
+        ws.updated_at,
+        !ws.undo_stack.is_empty(),
+        !ws.redo_stack.is_empty(),
+        json_opt_str(ws.undo_label()),
+        json_opt_str(ws.redo_label()),
         stats_to_json(&net.stats()),
         classes.join(","),
         links.join(","),
         associations.join(","),
         rules.join(",")
     ))
+}
+
+fn handle_history(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mgr = state.read().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let limit = req.query_usize("limit", 50).clamp(1, 500);
+    let entries: Vec<String> = ws
+        .journal
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|e| e.to_json())
+        .collect();
+
+    HttpResponse::ok_json(format!(
+        "{{\"id\":{},\"revision\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"total\":{},\"entries\":[{}]}}",
+        json_str(&ws.id),
+        ws.revision,
+        !ws.undo_stack.is_empty(),
+        !ws.redo_stack.is_empty(),
+        json_opt_str(ws.undo_label()),
+        json_opt_str(ws.redo_label()),
+        ws.journal.len(),
+        entries.join(",")
+    ))
+}
+
+fn handle_undo_redo_reset(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+    action: HistoryAction,
+) -> HttpResponse {
+    let mut mgr = state.write().unwrap();
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+    let res = match action {
+        HistoryAction::Undo => mgr.undo(id),
+        HistoryAction::Redo => mgr.redo(id),
+        HistoryAction::Reset => mgr.reset(id),
+    };
+    match res {
+        Ok(ws) => HttpResponse::ok_json(format!(
+            "{{\"ok\":true,\"workspace\":{}}}",
+            workspace_summary_json(ws)
+        )),
+        Err(e) => map_abrial_error(e),
+    }
 }
 
 fn handle_load_ddl(
@@ -264,7 +398,12 @@ fn handle_load_ddl(
         Err(resp) => return resp,
     };
     let Some(ddl) = body.get("ddl").and_then(|v| v.as_str()) else {
-        return HttpResponse::error_json(400, "Bad Request", "MISSING_DDL", "Field 'ddl' is required");
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_DDL",
+            "Field 'ddl' is required",
+        );
     };
     let run_rules = body
         .get("run_rules")
@@ -272,19 +411,39 @@ fn handle_load_ddl(
         .unwrap_or(true);
 
     let mut mgr = state.write().unwrap();
-    let Some(ws) = mgr.workspaces.get_mut(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
     };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
 
     // Clone network before applying multi-statement DDL so syntax/schema failures never half-mutate the KB!
-    let mut staged = ws.network.clone();
+    let mut staged = before_net.clone();
     match load_ddl(&mut staged, ddl, run_rules) {
         Ok(report) => {
-            ws.network = staged;
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!(
+                "Load DDL ({} classes, {} links, {} facts, {} VR, {} rules)",
+                report.classes_loaded,
+                report.links_loaded,
+                report.facts_loaded,
+                report.associations_loaded,
+                report.rules_loaded
+            );
+            let rev = match mgr.record_mutation(id, before_net, "load_ddl", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
             HttpResponse::ok_json(format!(
-                "{{\"ok\":true,\"load_report\":{},\"stats\":{}}}",
+                "{{\"ok\":true,\"revision\":{},\"load_report\":{},\"stats\":{}}}",
+                rev,
                 load_report_to_json(&report),
-                stats_to_json(&ws.network.stats())
+                stats_json
             ))
         }
         Err(e) => map_abrial_error(e),
@@ -298,7 +457,7 @@ fn handle_list_facts(
 ) -> HttpResponse {
     let mgr = state.read().unwrap();
     let Some(ws) = mgr.workspaces.get(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+        return kb_not_found(id);
     };
     let include_nucleo = req.query_bool("include_nucleo", false);
     let relation_filter = req.query.get("relation").map(String::as_str);
@@ -404,33 +563,64 @@ fn handle_assert_fact(
     };
 
     let mut mgr = state.write().unwrap();
-    let Some(ws) = mgr.workspaces.get_mut(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
     };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
 
+    let mut staged = before_net.clone();
     let mut smap = HashMap::new();
-    let (link_id, args) = match resolve_fact_args(&mut ws.network, fact_ast, &mut smap) {
+    let (link_id, args) = match resolve_fact_args(&mut staged, fact_ast, &mut smap) {
         Ok(pair) => pair,
         Err(e) => return map_abrial_error(e),
     };
 
     let tx_res = if is_event {
-        ws.network.assert_event_tx(link_id, args)
+        staged.assert_event_tx(link_id, args)
     } else {
-        ws.network.assert_fact_tx(link_id, args)
+        staged.assert_fact_tx(link_id, args)
     };
 
     match tx_res {
         Ok(report) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let op = if is_event {
+                "assert_event"
+            } else {
+                "assert_fact"
+            };
+            let summary = if is_event {
+                format!("Event {expr}")
+            } else {
+                format!("Assert {expr}")
+            };
+            let rev = match mgr.record_mutation(
+                id,
+                before_net,
+                op,
+                summary,
+                report.steps,
+                report.events.len(),
+            ) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
             let status = if is_event { 200 } else { 201 };
             let reason = if is_event { "OK" } else { "Created" };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
             HttpResponse::json(
                 status,
                 reason,
                 format!(
-                    "{{\"ok\":true,\"tx\":{},\"stats\":{}}}",
+                    "{{\"ok\":true,\"revision\":{},\"tx\":{},\"stats\":{}}}",
+                    rev,
                     tx_report_to_json(&report),
-                    stats_to_json(&ws.network.stats())
+                    stats_json
                 ),
             )
         }
@@ -439,6 +629,7 @@ fn handle_assert_fact(
 }
 
 fn handle_delete_fact(
+    req: &HttpRequest,
     id: &str,
     fid_str: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
@@ -446,18 +637,45 @@ fn handle_delete_fact(
     let raw_id = match fid_str.parse::<u64>().ok().and_then(FactId::new) {
         Some(f) => f,
         None => {
-            return HttpResponse::error_json(400, "Bad Request", "INVALID_FACT_ID", "Invalid fact ID");
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_FACT_ID",
+                "Invalid fact ID",
+            );
         }
     };
     let mut mgr = state.write().unwrap();
-    let Some(ws) = mgr.workspaces.get_mut(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+    let (before_net, current_rev, rel_label) = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            let Some(fact) = ws.network.fact(raw_id) else {
+                return HttpResponse::error_json(404, "Not Found", "FACT_NOT_FOUND", "Fact not found");
+            };
+            let rel = ws
+                .network
+                .link_def(fact.link_id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "?".to_string());
+            (ws.network.clone(), ws.revision, rel)
+        }
+        None => return kb_not_found(id),
     };
-    if ws.network.fact(raw_id).is_none() {
-        return HttpResponse::error_json(404, "Not Found", "FACT_NOT_FOUND", "Fact not found");
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
     }
-    match ws.network.retract_fact(raw_id) {
-        Ok(()) => HttpResponse::no_content(),
+
+    let mut staged = before_net.clone();
+    match staged.retract_fact(raw_id) {
+        Ok(()) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Retract fact #{raw_id} ({rel_label})");
+            if let Err(e) = mgr.record_mutation(id, before_net, "retract_fact", summary, 0, 0) {
+                return map_abrial_error(e);
+            }
+            HttpResponse::no_content()
+        }
         Err(e) => map_abrial_error(e),
     }
 }
@@ -478,7 +696,12 @@ fn handle_query(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return HttpResponse::error_json(400, "Bad Request", "MISSING_EXPR", "Field 'expr' is required");
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_EXPR",
+            "Field 'expr' is required",
+        );
     };
     let trace = body.get("trace").and_then(|v| v.as_bool()).unwrap_or(true);
     let open_scan = body
@@ -488,7 +711,7 @@ fn handle_query(
 
     let mgr = state.read().unwrap();
     let Some(ws) = mgr.workspaces.get(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+        return kb_not_found(id);
     };
 
     let opts = QueryOptions {
@@ -511,14 +734,19 @@ fn handle_nav_object(
     let oid = match oid_str.parse::<u64>().ok().and_then(ObjectId::new) {
         Some(o) => o,
         None => {
-            return HttpResponse::error_json(400, "Bad Request", "INVALID_OBJECT_ID", "Invalid object ID");
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_OBJECT_ID",
+                "Invalid object ID",
+            );
         }
     };
     let include_nucleo = req.query_bool("include_nucleo", false);
 
     let mgr = state.read().unwrap();
     let Some(ws) = mgr.workspaces.get(id) else {
-        return HttpResponse::error_json(404, "Not Found", "KB_NOT_FOUND", &format!("Workspace '{id}' not found"));
+        return kb_not_found(id);
     };
     let net = &ws.network;
     let Some(obj) = net.object(oid) else {
@@ -574,12 +802,18 @@ fn map_abrial_error(err: AbrialError) -> HttpResponse {
             "UNBOUND_ASSOCIATION",
             &err.to_string(),
         ),
-        AbrialError::TransactionRollback { reason, trace } => {
+        AbrialError::TransactionRollback {
+            reason,
+            trace,
+            events,
+        } => {
             let trace_json: Vec<String> = trace.iter().map(|s| json_str(s)).collect();
+            let events_json: Vec<String> = events.iter().map(tx_trace_event_to_json).collect();
             let payload = format!(
-                "{{\"error\":{{\"code\":\"TRANSACTION_ROLLBACK\",\"message\":{},\"trace\":[{}]}}}}",
+                "{{\"error\":{{\"code\":\"TRANSACTION_ROLLBACK\",\"message\":{},\"trace\":[{}],\"events\":[{}]}}}}",
                 json_str(&reason),
-                trace_json.join(",")
+                trace_json.join(","),
+                events_json.join(",")
             );
             HttpResponse::json(409, "Conflict", payload)
         }

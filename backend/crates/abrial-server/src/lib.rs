@@ -1,4 +1,5 @@
 pub mod http;
+pub mod persistence;
 pub mod router;
 pub mod state;
 
@@ -20,6 +21,7 @@ pub struct ServerConfig {
     pub static_dir: Option<PathBuf>,
     pub load_demos: bool,
     pub roget_path: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -31,6 +33,7 @@ impl Default for ServerConfig {
             static_dir: None,
             load_demos: true,
             roget_path: state::discover_roget_path(),
+            data_dir: None,
         }
     }
 }
@@ -64,8 +67,12 @@ impl Drop for RunningServer {
 
 /// Starts `abrial-server` in a background thread (bind port `0` for an ephemeral test port).
 pub fn spawn_server(config: ServerConfig) -> Result<RunningServer, String> {
-    let mgr = WorkspaceManager::new(config.load_demos, config.roget_path.clone())
-        .map_err(|e| e.to_string())?;
+    let mgr = WorkspaceManager::with_persistence(
+        config.load_demos,
+        config.roget_path.clone(),
+        config.data_dir.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     let state = Arc::new(RwLock::new(mgr));
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -89,15 +96,25 @@ pub fn spawn_server(config: ServerConfig) -> Result<RunningServer, String> {
 
 /// Runs `abrial-server` synchronously in the foreground until terminated.
 pub fn run_blocking(config: ServerConfig) -> Result<(), String> {
-    let mgr = WorkspaceManager::new(config.load_demos, config.roget_path.clone())
-        .map_err(|e| e.to_string())?;
+    let mgr = WorkspaceManager::with_persistence(
+        config.load_demos,
+        config.roget_path.clone(),
+        config.data_dir.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     let ws_count = mgr.workspaces.len();
+    let persistence_msg = match &config.data_dir {
+        Some(dir) => format!(", persisted in {}", dir.display()),
+        None => ", in-memory".to_string(),
+    };
     let state = Arc::new(RwLock::new(mgr));
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("Abrial Semantic Server listening on http://{addr} ({ws_count} workspace(s) ready)");
+    println!(
+        "Abrial Semantic Server listening on http://{addr} ({ws_count} workspace(s) ready{persistence_msg})"
+    );
     let shutdown = Arc::new(AtomicBool::new(false));
     serve_loop(
         listener,

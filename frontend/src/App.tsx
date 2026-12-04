@@ -26,6 +26,7 @@ export const AppShell: React.FC = () => {
   const [selectedKbId, setSelectedKbId] = useState<string>('');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [historyBusy, setHistoryBusy] = useState(false);
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newName, setNewName] = useState('');
@@ -68,6 +69,28 @@ export const AppShell: React.FC = () => {
     setRefreshTick((t) => t + 1);
   }, []);
 
+  const activeWorkspace = workspaces.find((ws) => ws.id === selectedKbId) ?? null;
+
+  const handleHistoryAction = async (action: 'undo' | 'redo' | 'reset') => {
+    if (!activeWorkspace) return;
+    setHistoryBusy(true);
+    setLoadError(null);
+    try {
+      if (action === 'undo') {
+        await abrialApi.undo(activeWorkspace.id, activeWorkspace.revision);
+      } else if (action === 'redo') {
+        await abrialApi.redo(activeWorkspace.id, activeWorkspace.revision);
+      } else {
+        await abrialApi.resetWorkspace(activeWorkspace.id, activeWorkspace.revision);
+      }
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : `Failed to ${action} workspace`);
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
   const handleCreateKb = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
@@ -96,6 +119,22 @@ export const AppShell: React.FC = () => {
     }
   };
 
+  const handleCreateFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setNewDdl(text);
+      if (!newName.trim()) {
+        setNewName(file.name.replace(/\.(ab|txt)$/i, ''));
+      }
+    } catch {
+      setCreateError('Failed to read selected .AB file');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleDeleteCurrentKb = async () => {
     if (!selectedKbId) return;
     setLoadError(null);
@@ -107,8 +146,6 @@ export const AppShell: React.FC = () => {
       setLoadError(err instanceof Error ? err.message : 'Failed to delete workspace');
     }
   };
-
-  const activeWorkspace = workspaces.find((ws) => ws.id === selectedKbId) ?? null;
 
   return (
     <div className="app">
@@ -137,6 +174,49 @@ export const AppShell: React.FC = () => {
             </select>
           </label>
 
+          {activeWorkspace && (
+            <div className="history-controls" aria-label="Workspace history controls">
+              <span className="rev-pill" title="Current workspace revision">
+                rev #{activeWorkspace.revision ?? 1}
+              </span>
+              <button
+                type="button"
+                className="btn-header"
+                disabled={historyBusy || !activeWorkspace.can_undo}
+                title={
+                  activeWorkspace.undo_label
+                    ? `Undo: ${activeWorkspace.undo_label}`
+                    : 'Nothing to undo'
+                }
+                onClick={() => void handleHistoryAction('undo')}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="btn-header"
+                disabled={historyBusy || !activeWorkspace.can_redo}
+                title={
+                  activeWorkspace.redo_label
+                    ? `Redo: ${activeWorkspace.redo_label}`
+                    : 'Nothing to redo'
+                }
+                onClick={() => void handleHistoryAction('redo')}
+              >
+                Redo
+              </button>
+              <button
+                type="button"
+                className="btn-header"
+                disabled={historyBusy}
+                title={`Reset workspace to preset '${activeWorkspace.preset}'`}
+                onClick={() => void handleHistoryAction('reset')}
+              >
+                Reset
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             className="btn-header"
@@ -159,7 +239,14 @@ export const AppShell: React.FC = () => {
             </button>
           )}
 
-          <div className="status" title={health ? `Engine: ${health.engine} v${health.version}` : ''}>
+          <div
+            className="status"
+            title={
+              health
+                ? `Engine: ${health.engine} v${health.version} (${health.persistent ? 'Disk persistence active' : 'In-memory mode'})`
+                : ''
+            }
+          >
             <span
               className={`indicator ${!healthError && health?.status === 'healthy' ? 'green' : 'red'}`}
             />
@@ -167,7 +254,7 @@ export const AppShell: React.FC = () => {
               {healthError
                 ? 'API Offline'
                 : health
-                  ? `API ${health.status} · v${health.version}`
+                  ? `API ${health.status} · v${health.version}${health.persistent ? ' · Disk' : ''}`
                   : 'Connecting...'}
             </span>
           </div>
@@ -232,8 +319,19 @@ export const AppShell: React.FC = () => {
                 Strict v1.6 mode
               </label>
             </div>
-            <label className="full-width-field">
-              Optional initial .AB DDL
+            <div className="full-width-field">
+              <div className="section-toolbar">
+                <span>Optional initial .AB DDL</span>
+                <label className="file-upload-btn">
+                  Import .AB file
+                  <input
+                    type="file"
+                    aria-label="Import initial .AB file"
+                    accept=".ab,.AB,.txt"
+                    onChange={(e) => void handleCreateFileUpload(e)}
+                  />
+                </label>
+              </div>
               <textarea
                 rows={3}
                 value={newDdl}
@@ -241,7 +339,7 @@ export const AppShell: React.FC = () => {
                 placeholder="Person:CLASS()&#10;Knows:LINK(A:{&Person}, B:{&Person})"
                 className="code-textarea"
               />
-            </label>
+            </div>
             {createError && <div className="error inline-alert">{createError}</div>}
             <div className="pill-actions">
               <button type="submit" disabled={isCreating || !newName.trim()}>
@@ -267,11 +365,15 @@ export const AppShell: React.FC = () => {
             element={
               <WorkspaceOverview
                 kbId={selectedKbId}
+                refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
             }
           />
-          <Route path="/graph" element={<KnowledgeGraph kbId={selectedKbId} />} />
+          <Route
+            path="/graph"
+            element={<KnowledgeGraph kbId={selectedKbId} refreshKey={refreshTick} />}
+          />
           <Route
             path="/query"
             element={
@@ -288,6 +390,7 @@ export const AppShell: React.FC = () => {
               <FactList
                 kbId={selectedKbId}
                 preset={activeWorkspace?.preset ?? 'empty'}
+                refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
             }
