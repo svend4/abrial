@@ -483,3 +483,72 @@ fn cli_stage11_trust_ed25519_and_explain_levels() {
     let _ = std::fs::remove_file(&tmp_ab);
     let _ = std::fs::remove_file(&tmp_bundle);
 }
+
+#[test]
+fn cli_stage13_docs_and_dataflow() {
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_s13_{}.ab", std::process::id()));
+    let tmp_html = std::env::temp_dir().join(format!("abrial_s13_{}.html", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nRuleNonNeg:RULE(PRIORITY=5; Balance(A, V) => GE(V, 0))\nAlice:Account\nBalance(Alice, 100)\n",
+    )
+    .unwrap();
+
+    // 1. abrial dataflow --json
+    let df = Command::new(abrial_bin())
+        .args([
+            "dataflow",
+            tmp_ab.to_str().unwrap(),
+            "--rule=RuleNonNeg",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        df.status.success(),
+        "dataflow stderr: {}",
+        String::from_utf8_lossy(&df.stderr)
+    );
+    let df_out = String::from_utf8(df.stdout).unwrap();
+    assert!(df_out.contains("\"RuleNonNeg\""), "df_out: {df_out}");
+    assert!(df_out.contains("flowchart LR"), "df_out: {df_out}");
+
+    // 2. abrial docs --format=html --out=...
+    let d_html = Command::new(abrial_bin())
+        .args([
+            "docs",
+            tmp_ab.to_str().unwrap(),
+            "--format=html",
+            "--locale=en",
+            &format!("--out={}", tmp_html.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        d_html.status.success(),
+        "docs html stderr: {}",
+        String::from_utf8_lossy(&d_html.stderr)
+    );
+    let html_content = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html_content.starts_with("<!doctype html>"));
+    assert!(html_content.contains("RuleNonNeg"));
+
+    // 3. abrial docs --format=json signed with RFC 8032 seed
+    let d_json = Command::new(abrial_bin())
+        .args([
+            "docs",
+            tmp_ab.to_str().unwrap(),
+            "--format=json",
+            "--seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "--signer=cli_bot",
+        ])
+        .output()
+        .unwrap();
+    assert!(d_json.status.success());
+    let json_out = String::from_utf8(d_json.stdout).unwrap();
+    assert!(json_out.contains("\"signature_hex\":\""));
+    assert!(json_out.contains("\"doc_sha256\":\""));
+
+    let _ = std::fs::remove_file(&tmp_ab);
+    let _ = std::fs::remove_file(&tmp_html);
+}

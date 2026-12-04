@@ -1874,6 +1874,71 @@ export const abrialApi = {
       body: '{}',
     });
   },
+
+  // Stage 13: Bidirectional Visual Dataflow Rule/VR Builder & Living Documentation Portal
+  listDataflowGraphs(kbId: string): Promise<DataflowListResponse> {
+    return requestJson<DataflowListResponse>(`/kb/${encodeId(kbId)}/dataflow`);
+  },
+
+  parseDataflowDdl(
+    kbId: string,
+    ddl: string,
+  ): Promise<{ workspace_id: string; revision: number; graphs: DataflowGraph[] }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dataflow/parse`, {
+      method: 'POST',
+      body: JSON.stringify({ ddl }),
+    });
+  },
+
+  compileDataflowGraph(
+    kbId: string,
+    graph: DataflowGraph,
+    options: { trigger_expr?: string; is_event?: boolean } = {},
+  ): Promise<DataflowCompileResponse> {
+    return requestJson<DataflowCompileResponse>(`/kb/${encodeId(kbId)}/dataflow/compile`, {
+      method: 'POST',
+      body: JSON.stringify({
+        graph,
+        trigger_expr: options.trigger_expr?.trim() || undefined,
+        is_event: options.is_event ?? false,
+      }),
+    });
+  },
+
+  applyDataflowGraph(
+    kbId: string,
+    payload: {
+      graph: DataflowGraph;
+      replace_existing?: boolean;
+      as_draft?: boolean;
+      actor_id?: string;
+      author_passphrase?: string;
+      author_seed_hex?: string;
+      title?: string;
+      rationale?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<DataflowApplyResponse> {
+    return requestJson<DataflowApplyResponse>(`/kb/${encodeId(kbId)}/dataflow/apply`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  generateLivingDocs(
+    kbId: string,
+    payload: LivingDocRequest = {},
+  ): Promise<LivingDocReport> {
+    return requestJson<LivingDocReport>(`/kb/${encodeId(kbId)}/docs/generate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  livingDocsUrl(kbId: string, format: 'html' | 'md' | 'json' = 'html', locale: 'ru' | 'en' = 'ru'): string {
+    return `${API_BASE}/kb/${encodeId(kbId)}/docs/living?format=${format}&locale=${locale}`;
+  },
 };
 
 export interface ColumnViewSpec {
@@ -2704,4 +2769,122 @@ export interface DistillReport {
   planted_count: number;
   planted_cells: DraftCell[];
   notes: string[];
+}
+
+// =============================================================================
+// Stage 13: Visual Dataflow Rule/VR Builder & Living Documentation Portal Types
+// =============================================================================
+
+export type DataflowKind = 'rule' | 'virt';
+export type DataflowQuantifier = 'none' | 'neg' | 'once' | 'rep';
+export type DataflowEdgeKind = 'sequence' | 'branch_or' | 'contract_guard' | 'var_binding';
+
+export interface DataflowNode {
+  id: string;
+  lane: string;
+  quantifier: DataflowQuantifier;
+  relation: string;
+  args: string[];
+  arg_roles: Array<string | null>;
+  x: number;
+  y: number;
+}
+
+export interface DataflowEdge {
+  id: string;
+  from_node: string;
+  to_node: string;
+  kind: DataflowEdgeKind;
+  label: string;
+}
+
+export interface DataflowGraph {
+  kind: DataflowKind;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  head_args: string[];
+  nodes: DataflowNode[];
+  edges: DataflowEdge[];
+  canonical_ddl: string;
+  narrative_ru: string;
+  narrative_en: string;
+  mermaid_flowchart: string;
+}
+
+export interface DataflowPreviewReport {
+  compiled_ddl: string;
+  valid: boolean;
+  parse_error: string | null;
+  analysis_warnings: string[];
+  trigger_expr: string | null;
+  committed: boolean | null;
+  steps: number;
+  trace: string[];
+  trigger_error: string | null;
+}
+
+export interface DataflowSchemaRelation {
+  name: string;
+  ltype: string;
+  arity: number;
+  aspects: string[];
+}
+
+export interface DataflowListResponse {
+  workspace_id: string;
+  revision: number;
+  graphs: DataflowGraph[];
+  schema_relations: DataflowSchemaRelation[];
+  schema_classes: string[];
+}
+
+export interface DataflowCompileResponse {
+  workspace_id: string;
+  revision: number;
+  graph: DataflowGraph;
+  preview: DataflowPreviewReport;
+}
+
+export interface DataflowApplyResponse {
+  revision: number;
+  mode: 'applied' | 'trust_draft';
+  compiled_ddl: string;
+  graph: DataflowGraph;
+  proposal?: GovernanceProposal;
+}
+
+export interface LivingDocRequest {
+  title?: string;
+  locale?: 'ru' | 'en';
+  include_matrix_graph?: boolean;
+  include_trust_appendix?: boolean;
+  include_mermaid?: boolean;
+  matrix_row_class?: string;
+  matrix_col_class?: string;
+  signer_id?: string;
+  signing_passphrase?: string;
+  signing_seed_hex?: string;
+}
+
+export interface LivingDocReport {
+  title: string;
+  locale: string;
+  generated_at: number;
+  classes_count: number;
+  links_count: number;
+  facts_count: number;
+  rules_count: number;
+  associations_count: number;
+  tests_passed: number;
+  tests_total: number;
+  stratified: boolean;
+  trust_valid: boolean;
+  trust_signatures: number;
+  doc_sha256: string;
+  signer_id: string | null;
+  signer_pubkey_hex: string | null;
+  signature_hex: string | null;
+  markdown: string;
+  html: string;
 }

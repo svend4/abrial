@@ -19,6 +19,7 @@ import InnovationLab from './components/InnovationLab';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
+import RuleStudioDocsWorkbench from './components/RuleStudioDocsWorkbench';
 import SemanticSearch from './components/SemanticSearch';
 import TrustGovernanceWorkbench from './components/TrustGovernanceWorkbench';
 import WorkspaceOverview from './components/WorkspaceOverview';
@@ -318,6 +319,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/dialog4" className={({ isActive }) => (isActive ? 'active' : '')}>
           Dialog 2D &amp; Offline
         </NavLink>
+        <NavLink to="/studio" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Rule Studio &amp; Docs
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -513,6 +517,18 @@ export const AppShell: React.FC = () => {
                 offlineMode={offlineMode}
                 onToggleOfflineMode={setOfflineMode}
                 onOutboxCountChange={setOfflineOutboxCount}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/studio"
+            element={
+              <RuleStudioDocsWorkbench
+                kbId={selectedKbId}
+                workspaceName={activeWorkspace?.name}
+                revision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
             }

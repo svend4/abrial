@@ -2,6 +2,10 @@ use crate::ai2dtab::{CombineCardsReport, Matrix2D, MatrixAxisItem, MatrixCard};
 use crate::analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
 use crate::crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtSyncReport};
 use crate::custom_prim::CustomPrimitiveDef;
+use crate::dataflow::{
+    parse_quantifier, quantifier_to_str, DataflowEdge, DataflowEdgeKind, DataflowGraph,
+    DataflowKind, DataflowLane, DataflowNode, DataflowPreviewReport,
+};
 use crate::ddl::LoadReport;
 use crate::dialog4::{
     ActionLogEntry, Dialog4CommandResult, Dialog4State, DistillReport, DraftCell, DraftCellStatus,
@@ -14,6 +18,7 @@ use crate::explain_levels::{
 };
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::{FactId, Value};
+use crate::living_docs::LivingDocReport;
 use crate::matrix_graph::{
     AnchorImpactReport, CoverageDenominator, MatrixGraphEdge, MatrixGraphProjection,
     MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport, SourceAnchor,
@@ -2714,5 +2719,261 @@ pub fn distill_report_to_json(r: &DistillReport) -> String {
         r.planted_cells.len(),
         cells.join(","),
         notes.join(",")
+    )
+}
+
+// =============================================================================
+// Stage 13: Visual Dataflow Rule/VR Builder & Living Documentation JSON
+// =============================================================================
+
+pub fn dataflow_node_to_json(n: &DataflowNode) -> String {
+    let args: Vec<String> = n.args.iter().map(|a| json_str(a)).collect();
+    let roles: Vec<String> = n
+        .arg_roles
+        .iter()
+        .map(|r| json_opt_str(r.as_deref()))
+        .collect();
+    format!(
+        "{{\"id\":{},\"lane\":{},\"quantifier\":{},\"relation\":{},\"args\":[{}],\"arg_roles\":[{}],\"x\":{},\"y\":{}}}",
+        json_str(&n.id),
+        json_str(&n.lane.to_lane_string()),
+        json_str(quantifier_to_str(n.quantifier)),
+        json_str(&n.relation),
+        args.join(","),
+        roles.join(","),
+        json_f64(n.x),
+        json_f64(n.y)
+    )
+}
+
+pub fn dataflow_edge_to_json(e: &DataflowEdge) -> String {
+    format!(
+        "{{\"id\":{},\"from_node\":{},\"to_node\":{},\"kind\":{},\"label\":{}}}",
+        json_str(&e.id),
+        json_str(&e.from_node),
+        json_str(&e.to_node),
+        json_str(e.kind.as_str()),
+        json_str(&e.label)
+    )
+}
+
+pub fn dataflow_graph_to_json(g: &DataflowGraph) -> String {
+    let head_args: Vec<String> = g.head_args.iter().map(|a| json_str(a)).collect();
+    let nodes: Vec<String> = g.nodes.iter().map(dataflow_node_to_json).collect();
+    let edges: Vec<String> = g.edges.iter().map(dataflow_edge_to_json).collect();
+    format!(
+        "{{\"kind\":{},\"name\":{},\"priority\":{},\"enabled\":{},\"head_args\":[{}],\"nodes\":[{}],\"edges\":[{}],\"canonical_ddl\":{},\"narrative_ru\":{},\"narrative_en\":{},\"mermaid_flowchart\":{}}}",
+        json_str(g.kind.as_str()),
+        json_str(&g.name),
+        g.priority,
+        g.enabled,
+        head_args.join(","),
+        nodes.join(","),
+        edges.join(","),
+        json_str(&g.canonical_ddl),
+        json_str(&g.narrative_ru),
+        json_str(&g.narrative_en),
+        json_str(&g.mermaid_flowchart)
+    )
+}
+
+pub fn parse_dataflow_graph_json(v: &JsonValue) -> Result<DataflowGraph, String> {
+    let kind = v
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .and_then(DataflowKind::parse)
+        .unwrap_or(DataflowKind::Rule);
+    let name = v
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("DataflowGraph missing non-empty 'name'")?
+        .to_string();
+    let priority = v.get("priority").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+    let enabled = v
+        .get("enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let head_args: Vec<String> = v
+        .get("head_args")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut nodes = Vec::new();
+    if let Some(arr) = v.get("nodes").and_then(JsonValue::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| format!("n{}", idx + 1));
+            let lane_raw = item
+                .get("lane")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("node '{id}' missing 'lane'"))?;
+            let lane = DataflowLane::parse(lane_raw)
+                .ok_or_else(|| format!("node '{id}' has unknown lane '{lane_raw}'"))?;
+            let quantifier = item
+                .get("quantifier")
+                .and_then(JsonValue::as_str)
+                .map(parse_quantifier)
+                .unwrap_or(crate::ddl::ast::Quantifier::None);
+            let relation = item
+                .get("relation")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("node '{id}' missing 'relation'"))?
+                .to_string();
+            let args: Vec<String> = item
+                .get("args")
+                .and_then(JsonValue::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|x| match x {
+                            JsonValue::String(s) => s.clone(),
+                            JsonValue::Number(n) => {
+                                if n.fract() == 0.0 {
+                                    format!("{}", *n as i64)
+                                } else {
+                                    format!("{n}")
+                                }
+                            }
+                            JsonValue::Bool(b) => b.to_string(),
+                            _ => "_".to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let arg_roles: Vec<Option<String>> = item
+                .get("arg_roles")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let x = item.get("x").and_then(JsonValue::as_f64).unwrap_or(40.0);
+            let y = item
+                .get("y")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(40.0 + (idx as f64) * 76.0);
+            nodes.push(DataflowNode {
+                id,
+                lane,
+                quantifier,
+                relation,
+                args,
+                arg_roles,
+                x,
+                y,
+            });
+        }
+    }
+
+    let mut edges = Vec::new();
+    if let Some(arr) = v.get("edges").and_then(JsonValue::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            if let (Some(from_node), Some(to_node)) = (
+                item.get("from_node").and_then(JsonValue::as_str),
+                item.get("to_node").and_then(JsonValue::as_str),
+            ) {
+                edges.push(DataflowEdge {
+                    id: item
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("e{}", idx + 1)),
+                    from_node: from_node.to_string(),
+                    to_node: to_node.to_string(),
+                    kind: item
+                        .get("kind")
+                        .and_then(JsonValue::as_str)
+                        .and_then(DataflowEdgeKind::parse)
+                        .unwrap_or(DataflowEdgeKind::Sequence),
+                    label: item
+                        .get("label")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(DataflowGraph {
+        kind,
+        name,
+        priority,
+        enabled,
+        head_args,
+        nodes,
+        edges,
+        canonical_ddl: v
+            .get("canonical_ddl")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        narrative_ru: v
+            .get("narrative_ru")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        narrative_en: v
+            .get("narrative_en")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        mermaid_flowchart: v
+            .get("mermaid_flowchart")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+pub fn dataflow_preview_to_json(r: &DataflowPreviewReport) -> String {
+    let warns: Vec<String> = r.analysis_warnings.iter().map(|w| json_str(w)).collect();
+    let trace: Vec<String> = r.trace.iter().map(|t| json_str(t)).collect();
+    format!(
+        "{{\"compiled_ddl\":{},\"valid\":{},\"parse_error\":{},\"analysis_warnings\":[{}],\"trigger_expr\":{},\"committed\":{},\"steps\":{},\"trace\":[{}],\"trigger_error\":{}}}",
+        json_str(&r.compiled_ddl),
+        r.valid,
+        json_opt_str(r.parse_error.as_deref()),
+        warns.join(","),
+        json_opt_str(r.trigger_expr.as_deref()),
+        json_opt_bool(r.committed),
+        r.steps,
+        trace.join(","),
+        json_opt_str(r.trigger_error.as_deref())
+    )
+}
+
+pub fn living_doc_report_to_json(r: &LivingDocReport) -> String {
+    format!(
+        "{{\"title\":{},\"locale\":{},\"generated_at\":{},\"classes_count\":{},\"links_count\":{},\"facts_count\":{},\"rules_count\":{},\"associations_count\":{},\"tests_passed\":{},\"tests_total\":{},\"stratified\":{},\"trust_valid\":{},\"trust_signatures\":{},\"doc_sha256\":{},\"signer_id\":{},\"signer_pubkey_hex\":{},\"signature_hex\":{},\"markdown\":{},\"html\":{}}}",
+        json_str(&r.title),
+        json_str(&r.locale),
+        r.generated_at,
+        r.classes_count,
+        r.links_count,
+        r.facts_count,
+        r.rules_count,
+        r.associations_count,
+        r.tests_passed,
+        r.tests_total,
+        r.stratified,
+        r.trust_valid,
+        r.trust_signatures,
+        json_str(&r.doc_sha256),
+        json_opt_str(r.signer_id.as_deref()),
+        json_opt_str(r.signer_pubkey_hex.as_deref()),
+        json_opt_str(r.signature_hex.as_deref()),
+        json_str(&r.markdown),
+        json_str(&r.html)
     )
 }

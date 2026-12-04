@@ -2,6 +2,7 @@ pub mod ai2dtab;
 pub mod analysis;
 pub mod crdt;
 pub mod custom_prim;
+pub mod dataflow;
 pub mod ddl;
 pub mod dialog4;
 pub mod ed25519;
@@ -11,6 +12,7 @@ pub mod explain_levels;
 pub mod graph;
 pub mod ids;
 pub mod json;
+pub mod living_docs;
 pub mod matrix_graph;
 pub mod merge;
 pub mod nav;
@@ -36,6 +38,12 @@ pub use crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtReplica, CrdtSyncReport};
 pub use custom_prim::{
     eval_custom_primitive, validate_custom_primitive, CustomPrimitiveDef, PrimParamSpec,
 };
+pub use dataflow::{
+    association_clause_to_dataflow, compile_dataflow_to_ddl, parse_ddl_to_dataflow,
+    parse_quantifier, quantifier_to_str, refresh_dataflow_graph, rule_ast_to_dataflow,
+    DataflowEdge, DataflowEdgeKind, DataflowGraph, DataflowKind, DataflowLane, DataflowNode,
+    DataflowPreviewReport,
+};
 pub use ddl::{
     export_ddl, export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_query_atom,
     ExportScope, LoadReport,
@@ -60,6 +68,7 @@ pub use explain_levels::{
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 pub use json::{parse_json, JsonValue};
+pub use living_docs::{html_escape, LivingDocOptions, LivingDocReport};
 pub use matrix_graph::{
     cells_to_edges, compare_matrix_graphs, compute_denominator, edges_to_cells, AnchorImpactReport,
     CoverageDenominator, EdgeKind, EpistemicStatus, MatrixGraphEdge, MatrixGraphFilter,

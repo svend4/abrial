@@ -232,4 +232,51 @@ export class AbrialWasmEngine {
       session_id: sessionId,
     });
   }
+
+  dataflowParse(ddl: string) {
+    return this.exec<{ ok: boolean; graphs?: unknown[]; error?: { code: string; message: string } }>({
+      op: "dataflow_parse",
+      ddl,
+    });
+  }
+
+  dataflowCompile(payload: {
+    ddl?: string;
+    session_id?: number;
+    graph: unknown;
+    trigger_expr?: string;
+    is_event?: boolean;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      graph?: unknown;
+      preview?: unknown;
+      error?: { code: string; message: string };
+    }>({
+      op: "dataflow_compile",
+      ...payload,
+    });
+  }
+
+  livingDocsGenerate(payload: {
+    ddl?: string;
+    session_id?: number;
+    title?: string;
+    locale?: "ru" | "en";
+    include_matrix_graph?: boolean;
+    include_trust_appendix?: boolean;
+    include_mermaid?: boolean;
+    signer_id?: string;
+    signing_passphrase?: string;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: unknown;
+      error?: { code: string; message: string };
+    }>({
+      op: "living_docs_generate",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
 }

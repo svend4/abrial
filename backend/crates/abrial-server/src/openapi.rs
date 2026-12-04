@@ -127,7 +127,13 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/dialog4/distill": {{"post": {{"tags": ["Stage 12: AI2DTab Dialog L1-L4"], "summary": "Offline schema-aware L1 -> L2 distillation (always Machine Draft with dry-run 0..10 score)", "responses": {{"200": {{"description": "DistillReport"}}}}}}}},
     "/kb/{{id}}/dialog4/cells/{{cell_id}}/accept": {{"post": {{"tags": ["Stage 12: AI2DTab Dialog L1-L4"], "summary": "Promote L2 cell via Stage 11 Ed25519 Trust Gate (Draft or independent Human Guardian Canon)", "responses": {{"200": {{"description": "Updated DraftCell"}}}}}}}},
     "/kb/{{id}}/dialog4/run": {{"post": {{"tags": ["Stage 12: AI2DTab Dialog L1-L4"], "summary": "Execute L4 action (query/event/fetch) against L3 canon with optional FETCH back to L1", "responses": {{"200": {{"description": "ActionLogEntry"}}}}}}}},
-    "/kb/{{id}}/dialog4/demo-seed": {{"post": {{"tags": ["Stage 12: AI2DTab Dialog L1-L4"], "summary": "Seed 4-beat AI2DTab L1-L4 demo session with Ed25519 actors", "responses": {{"200": {{"description": "Seeded dialog4 session"}}}}}}}}
+    "/kb/{{id}}/dialog4/demo-seed": {{"post": {{"tags": ["Stage 12: AI2DTab Dialog L1-L4"], "summary": "Seed 4-beat AI2DTab L1-L4 demo session with Ed25519 actors", "responses": {{"200": {{"description": "Seeded dialog4 session"}}}}}}}},
+    "/kb/{{id}}/dataflow": {{"get": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "List all RULE and VIRT clauses as visual DataflowGraphs with schema catalog", "responses": {{"200": {{"description": "Dataflow graphs"}}}}}}}},
+    "/kb/{{id}}/dataflow/parse": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Parse Abrial DDL RULE/VIRT snippet into visual DataflowGraphs", "responses": {{"200": {{"description": "Parsed DataflowGraphs"}}}}}}}},
+    "/kb/{{id}}/dataflow/compile": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Compile visual DataflowGraph to canonical DDL and run isolated-clone Dry-Run simulation", "responses": {{"200": {{"description": "Compiled graph and dry-run preview"}}}}}}}},
+    "/kb/{{id}}/dataflow/apply": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Apply compiled DataflowGraph to KB or submit as Stage 11 signed Trust Draft", "responses": {{"200": {{"description": "Applied or submitted as Trust Draft"}}}}}}}},
+    "/kb/{{id}}/docs/generate": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Generate Living Documentation (Markdown + HTML5 + Mermaid + SHA-256 + optional Ed25519 signature)", "responses": {{"200": {{"description": "Living documentation report"}}}}}}}},
+    "/kb/{{id}}/docs/living": {{"get": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Serve or download live zero-CDN HTML5 / Markdown / JSON Living Documentation portal", "responses": {{"200": {{"description": "Living documentation output"}}}}}}}}
   }}
 }}"#
     )

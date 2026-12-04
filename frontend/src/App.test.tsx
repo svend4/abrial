@@ -10,6 +10,7 @@ import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
 import RuleDebugger from './components/RuleDebugger';
+import RuleStudioDocsWorkbench from './components/RuleStudioDocsWorkbench';
 import SemanticSearch from './components/SemanticSearch';
 import TrustGovernanceWorkbench from './components/TrustGovernanceWorkbench';
 import WorkspaceOverview from './components/WorkspaceOverview';
@@ -2803,5 +2804,163 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'ACCEPT → L3 Canon (Guardian)' }));
     expect(await screen.findByText(/утверждена в L3 CANON/)).toBeInTheDocument();
+  });
+
+  it('supports Stage 13 Visual Dataflow Rule Builder (Dry-Run + Trust Draft) and Living Documentation Portal', async () => {
+    const sampleRuleGraph = {
+      kind: 'rule',
+      name: 'RuleTransfer',
+      priority: 10,
+      enabled: true,
+      head_args: [],
+      nodes: [
+        {
+          id: 'n1',
+          lane: 'lhs',
+          quantifier: 'none',
+          relation: 'Transfer',
+          args: ['From', 'To', 'Amt'],
+          arg_roles: [],
+          x: 260,
+          y: 40,
+        },
+        {
+          id: 'n2',
+          lane: 'alt:0',
+          quantifier: 'none',
+          relation: 'GE',
+          args: ['Amt', '0'],
+          arg_roles: [],
+          x: 510,
+          y: 40,
+        },
+      ],
+      edges: [
+        { id: 'e1', from_node: 'n1', to_node: 'n2', kind: 'branch_or', label: '=>' },
+        { id: 'e2', from_node: 'n1', to_node: 'n2', kind: 'var_binding', label: 'Amt' },
+      ],
+      canonical_ddl: 'RuleTransfer:RULE(PRIORITY=10; Transfer(From, To, Amt) => GE(Amt, 0))',
+      narrative_ru: 'Правило «RuleTransfer» (активно, приоритет 10): проверяет неотрицательную сумму.',
+      narrative_en: "Rule 'RuleTransfer' (enabled, priority 10): validates non-negative transfer.",
+      mermaid_flowchart: 'flowchart LR\n  n1 --> n2\n',
+    };
+
+    const sampleLivingDoc = {
+      title: 'Banking Living Spec',
+      locale: 'ru',
+      generated_at: 1770000000,
+      classes_count: 2,
+      links_count: 2,
+      facts_count: 5,
+      rules_count: 2,
+      associations_count: 0,
+      tests_passed: 2,
+      tests_total: 2,
+      stratified: true,
+      trust_valid: true,
+      trust_signatures: 3,
+      doc_sha256: 'a'.repeat(64),
+      signer_id: 'lead_architect',
+      signer_pubkey_hex: 'b'.repeat(64),
+      signature_hex: 'c'.repeat(128),
+      markdown: '# Banking Living Spec\n\n```mermaid\nflowchart LR\n```\n',
+      html: '<!doctype html><html><body><h1>Banking Living Spec</h1></body></html>',
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/dataflow/compile') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const isRollback = String(body.trigger_expr ?? '').includes('999');
+        return jsonResponse({
+          workspace_id: 'banking',
+          revision: 3,
+          graph: sampleRuleGraph,
+          preview: {
+            compiled_ddl: sampleRuleGraph.canonical_ddl,
+            valid: true,
+            parse_error: null,
+            analysis_warnings: [],
+            trigger_expr: body.trigger_expr ?? null,
+            committed: !isRollback,
+            steps: isRollback ? 2 : 4,
+            trace: isRollback ? ['[rollback] GE(-899, 0) failed'] : ['[commit] Transfer ok'],
+            trigger_error: isRollback ? 'GE(-899, 0) failed' : null,
+          },
+        });
+      }
+      if (url.includes('/dataflow/apply') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.as_draft) {
+          return jsonResponse({
+            revision: 4,
+            mode: 'trust_draft',
+            compiled_ddl: sampleRuleGraph.canonical_ddl,
+            graph: sampleRuleGraph,
+            proposal: {
+              id: 'prop-0009',
+              title: 'Visual Rule Studio: RuleTransfer',
+              status: 'draft',
+            },
+          });
+        }
+        return jsonResponse({
+          revision: 4,
+          mode: 'applied',
+          compiled_ddl: sampleRuleGraph.canonical_ddl,
+          graph: sampleRuleGraph,
+        });
+      }
+      if (url.includes('/dataflow') && method === 'GET') {
+        return jsonResponse({
+          workspace_id: 'banking',
+          revision: 3,
+          graphs: [sampleRuleGraph],
+          schema_relations: [{ name: 'Balance', ltype: 'REAL', arity: 2, aspects: ['Acc', 'Amt'] }],
+          schema_classes: ['Account'],
+        });
+      }
+      if (url.includes('/docs/generate') && method === 'POST') {
+        return jsonResponse(sampleLivingDoc);
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <RuleStudioDocsWorkbench
+        kbId="banking"
+        workspaceName="Banking Transient Events"
+        revision={3}
+      />,
+    );
+
+    // 1. Visual Dataflow Canvas loads RuleTransfer with SVG canvas and RU narrative
+    expect(await screen.findByLabelText('Visual Rule Dataflow Canvas')).toBeInTheDocument();
+    expect(await screen.findByText(/проверяет неотрицательную сумму/)).toBeInTheDocument();
+
+    // 2. Run Dry-Run with overdraft trigger -> shows ROLLBACK without mutating KB
+    fireEvent.change(screen.getByLabelText('Dry-run trigger expression'), {
+      target: { value: 'Transfer(Alice, Bob, 999)' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Блоки → DDL + Dry-Run' }));
+    expect(await screen.findByText(/Dry-Run ROLLBACK: GE\(-899, 0\) failed/)).toBeInTheDocument();
+
+    // 3. Submit edited rule as Ed25519 signed Trust Draft
+    fireEvent.change(screen.getByLabelText('Trust draft signing passphrase'), {
+      target: { value: 'demo-alice-2026' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Отправить в Trust Draft (Ed25519)' }));
+    expect(await screen.findByText(/prop-0009/)).toBeInTheDocument();
+
+    // 4. Switch to Living Documentation Portal -> auto-generates sandboxed HTML5 iframe & Markdown
+    fireEvent.click(screen.getByRole('tab', { name: 'Living Documentation Portal' }));
+    const iframe = await screen.findByTitle('Living Documentation HTML5 Portal Preview');
+    expect(iframe).toHaveAttribute('sandbox', '');
+    expect(await screen.findByText(/Ed25519 Signed/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Markdown + Mermaid Source' }));
+    expect(await screen.findByText(/# Banking Living Spec/)).toBeInTheDocument();
   });
 });

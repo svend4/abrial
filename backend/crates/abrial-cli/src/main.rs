@@ -4,15 +4,16 @@ use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     analysis_report_to_json, auditor_bundle_check_to_json, coverage_denominator_to_json,
-    impact_report_to_json, json_str, load_report_to_json, matrix_verify_report_to_json,
-    provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, stats_to_json,
-    test_suite_report_to_json, ukif_import_report_to_json,
+    dataflow_graph_to_json, impact_report_to_json, json_str, living_doc_report_to_json,
+    load_report_to_json, matrix_verify_report_to_json, provenance_levels_report_to_json,
+    query_plan_to_json, query_result_to_json, stats_to_json, test_suite_report_to_json,
+    ukif_import_report_to_json,
 };
 use abrial_core::{
     export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
     verify_auditor_bundle_json, verify_signature_hex, AudienceLevel, DerivationNode,
-    Ed25519Keypair, FactId, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest,
-    QueryOptions,
+    Ed25519Keypair, FactId, LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig,
+    ProvenanceLevelsRequest, QueryOptions,
 };
 use std::collections::HashMap;
 use std::env;
@@ -61,6 +62,10 @@ COMMANDS:
       Verify SHA-256 integrity and every Ed25519 signature of an exported Auditor bundle.
   explain-levels <file.ab> [--fact-id=<n> | --query=<expr> | --why-not=<expr>] [--event] [--level=all|executive|manager|analyst|evidence|auditor] [--locale=ru|en] [--run-rules] [--json]
       Generate 5-Level Audience-Projected Provenance (Executive -> Auditor) offline.
+  docs <file.ab> [--format=md|html|json] [--locale=ru|en] [--title=<text>] [--out=<path>] [--seed-hex=<hex>] [--signer=<id>] [--no-mermaid] [--no-matrix]
+      Generate self-contained Living Documentation (Markdown / zero-CDN HTML5 / signed JSON).
+  dataflow <file.ab> [--rule=<name>] [--json]
+      Export RULE and VIRT clauses as visual DataflowGraphs with RU/EN narratives and Mermaid.
   lsp
       Start a JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio for .AB files.
   macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
@@ -329,6 +334,51 @@ fn main() -> ExitCode {
                     get_flag("--level="),
                     get_flag("--locale=").unwrap_or_else(|| "ru".to_string()),
                     has_flag("--run-rules"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "docs" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 1 {
+                Err(
+                    "usage: abrial docs <file.ab> [--format=md|html|json] [--locale=ru|en] [--title=...] [--out=<path>] [--seed-hex=<hex>] [--signer=<id>]"
+                        .to_string(),
+                )
+            } else {
+                cmd_docs(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    get_flag("--format=").unwrap_or_else(|| "md".to_string()),
+                    get_flag("--locale=").unwrap_or_else(|| "ru".to_string()),
+                    get_flag("--title="),
+                    get_flag("--out=").map(PathBuf::from),
+                    get_flag("--seed-hex="),
+                    get_flag("--signer="),
+                    !has_flag("--no-mermaid"),
+                    !has_flag("--no-matrix"),
+                )
+            }
+        }
+        "dataflow" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 1 {
+                Err("usage: abrial dataflow <file.ab> [--rule=<name>] [--json]".to_string())
+            } else {
+                cmd_dataflow(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    get_flag("--rule="),
                     has_flag("--json"),
                 )
             }
@@ -1349,6 +1399,110 @@ fn cmd_explain_levels(
                 "[5. Auditor]   sha256={} ledger_valid={} sigs={}",
                 aud.bundle_sha256, aud.trust_ledger_valid, aud.checked_signatures
             );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_docs(
+    config: NucleoConfig,
+    file: PathBuf,
+    format: String,
+    locale: String,
+    title: Option<String>,
+    out_path: Option<PathBuf>,
+    signing_seed_hex: Option<String>,
+    signer_id: Option<String>,
+    include_mermaid: bool,
+    include_matrix_graph: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let opts = LivingDocOptions {
+        title: title.or_else(|| Some(format!("Living Spec — {}", file.display()))),
+        locale,
+        include_matrix_graph,
+        include_trust_appendix: true,
+        include_mermaid,
+        signing_seed_hex,
+        signer_id,
+        ..LivingDocOptions::default()
+    };
+    let rep = net
+        .generate_living_documentation(&opts)
+        .map_err(|e| e.to_string())?;
+    let payload = match format.trim().to_ascii_lowercase().as_str() {
+        "html" => rep.html,
+        "json" => living_doc_report_to_json(&rep),
+        "md" | "markdown" => rep.markdown,
+        other => {
+            return Err(format!(
+                "unsupported --format='{other}' (expected md, html, or json)"
+            ));
+        }
+    };
+    if let Some(path) = out_path {
+        fs::write(&path, &payload)
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        println!(
+            "Wrote Living Documentation ({}, {} bytes, sha256={}) to '{}'",
+            format,
+            payload.len(),
+            rep.doc_sha256,
+            path.display()
+        );
+    } else {
+        print!("{payload}");
+        if !payload.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn cmd_dataflow(
+    config: NucleoConfig,
+    file: PathBuf,
+    rule_filter: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let mut graphs = net.list_dataflow_graphs();
+    if let Some(ref wanted) = rule_filter {
+        graphs.retain(|g| {
+            g.name.eq_ignore_ascii_case(wanted)
+                || g.name
+                    .split('#')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case(wanted))
+        });
+    }
+    if json {
+        let items: Vec<String> = graphs.iter().map(dataflow_graph_to_json).collect();
+        println!(
+            "{{\"file\":{},\"count\":{},\"graphs\":[{}]}}",
+            json_str(&file.display().to_string()),
+            items.len(),
+            items.join(",")
+        );
+    } else {
+        println!(
+            "=== Visual Dataflow Graphs in '{}' ({} total) ===",
+            file.display(),
+            graphs.len()
+        );
+        for g in &graphs {
+            println!(
+                "\n[{}] {} (priority={}, enabled={}, nodes={}, edges={})",
+                g.kind.as_str().to_uppercase(),
+                g.name,
+                g.priority,
+                g.enabled,
+                g.nodes.len(),
+                g.edges.len()
+            );
+            println!("  RU:  {}", g.narrative_ru);
+            println!("  DDL: {}", g.canonical_ddl);
         }
     }
     Ok(())

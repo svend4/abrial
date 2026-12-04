@@ -12,20 +12,22 @@ use abrial_core::ddl::ast::FactAst;
 use abrial_core::ddl::{parse_query_atom, resolve_fact_args};
 use abrial_core::json::{
     analysis_report_to_json, anchor_impact_report_to_json, auditor_bundle_check_to_json,
-    crdt_op_to_json, crdt_sync_report_to_json, dialog4_command_result_to_json,
-    dialog4_state_to_json, distill_report_to_json, hypertable_page_to_json, impact_report_to_json,
-    intervention_report_to_json, json_str, load_report_to_json, ltl_report_to_json,
-    matrix2d_to_json, matrix_graph_projection_to_json, matrix_verify_report_to_json,
-    nl_compile_report_to_json, parse_crdt_op_json, parse_trust_store_json,
+    crdt_op_to_json, crdt_sync_report_to_json, dataflow_graph_to_json, dataflow_preview_to_json,
+    dialog4_command_result_to_json, dialog4_state_to_json, distill_report_to_json,
+    hypertable_page_to_json, impact_report_to_json, intervention_report_to_json, json_str,
+    living_doc_report_to_json, load_report_to_json, ltl_report_to_json, matrix2d_to_json,
+    matrix_graph_projection_to_json, matrix_verify_report_to_json, nl_compile_report_to_json,
+    parse_crdt_op_json, parse_dataflow_graph_json, parse_trust_store_json,
     provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, rca_report_to_json,
     semantic_hit_to_json, stats_to_json, test_suite_report_to_json,
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, parse_json, verify_auditor_bundle_json,
-    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica,
-    Ed25519Keypair, FactId, HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network,
-    NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
+    export_ddl, export_ukif, import_ukif, load_ddl, parse_ddl_to_dataflow, parse_json,
+    refresh_dataflow_graph, verify_auditor_bundle_json, verify_signature_hex, verify_trust_store,
+    ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId, HypertableQuery,
+    JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter, Network, NucleoConfig,
+    ProvenanceLevelsRequest, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -1158,6 +1160,143 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("PROVENANCE_ERROR", &e.to_string()),
             }
         }
+        "dataflow_parse" => {
+            let Some(ddl) = req.get("ddl").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_DDL", "Field 'ddl' is required");
+            };
+            match parse_ddl_to_dataflow(ddl) {
+                Ok(graphs) => {
+                    let items: Vec<String> = graphs.iter().map(dataflow_graph_to_json).collect();
+                    format!("{{\"ok\":true,\"graphs\":[{}]}}", items.join(","))
+                }
+                Err(e) => err_json("DATAFLOW_PARSE_ERROR", &e.to_string()),
+            }
+        }
+        "dataflow_compile" => {
+            let Some(graph_val) = req.get("graph") else {
+                return err_json("MISSING_GRAPH", "Field 'graph' object is required");
+            };
+            let graph = match parse_dataflow_graph_json(graph_val) {
+                Ok(g) => g,
+                Err(e) => return err_json("INVALID_GRAPH", &e),
+            };
+            let trigger_expr = req
+                .get("trigger_expr")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_event = req
+                .get("is_event")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let net = if let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) {
+                let Ok(st) = store().lock() else {
+                    return err_json("LOCK_ERROR", "session store poisoned");
+                };
+                match st.sessions.get(&sid) {
+                    Some(entry) => entry.network.clone(),
+                    None => {
+                        return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"))
+                    }
+                }
+            } else if req.get("ddl").and_then(JsonValue::as_str).is_some() {
+                match load_network_from_req(&req) {
+                    Ok(n) => n,
+                    Err(e) => return err_json("DDL_ERROR", &e),
+                }
+            } else {
+                Network::new()
+            };
+            let preview = match net.preview_dataflow_graph(&graph, trigger_expr, is_event) {
+                Ok(p) => p,
+                Err(e) => return err_json("DATAFLOW_COMPILE_ERROR", &e.to_string()),
+            };
+            let refreshed = refresh_dataflow_graph(graph.clone()).unwrap_or(graph);
+            format!(
+                "{{\"ok\":true,\"graph\":{},\"preview\":{}}}",
+                dataflow_graph_to_json(&refreshed),
+                dataflow_preview_to_json(&preview)
+            )
+        }
+        "living_docs_generate" => {
+            let net = if let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) {
+                let Ok(st) = store().lock() else {
+                    return err_json("LOCK_ERROR", "session store poisoned");
+                };
+                match st.sessions.get(&sid) {
+                    Some(entry) => entry.network.clone(),
+                    None => {
+                        return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"))
+                    }
+                }
+            } else {
+                match load_network_from_req(&req) {
+                    Ok(n) => n,
+                    Err(e) => return err_json("DDL_ERROR", &e),
+                }
+            };
+            let signer_id = req
+                .get("signer_id")
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            let signing_seed_hex = req
+                .get("signing_seed_hex")
+                .and_then(JsonValue::as_str)
+                .map(String::from)
+                .or_else(|| {
+                    req.get("signing_passphrase")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|pass| {
+                            let who = signer_id.as_deref().unwrap_or("wasm_docs");
+                            Ed25519Keypair::from_passphrase(who, pass).seed_hex()
+                        })
+                });
+            let opts = LivingDocOptions {
+                title: req
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                locale: req
+                    .get("locale")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("ru")
+                    .to_string(),
+                include_matrix_graph: req
+                    .get("include_matrix_graph")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                include_trust_appendix: req
+                    .get("include_trust_appendix")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                include_mermaid: req
+                    .get("include_mermaid")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                matrix_row_class: req
+                    .get("matrix_row_class")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                matrix_col_class: req
+                    .get("matrix_col_class")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                generated_at: req
+                    .get("timestamp")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                signing_seed_hex,
+                signer_id,
+            };
+            match net.generate_living_documentation(&opts) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    living_doc_report_to_json(&rep)
+                ),
+                Err(e) => err_json("LIVING_DOCS_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1320,5 +1459,34 @@ mod tests {
         ));
         assert!(d4_fetch.contains("150"), "d4_fetch: {d4_fetch}");
         let _ = exec_json_str(&format!(r#"{{"op":"session_drop","session_id":{sid12}}}"#));
+
+        // 8. Stage 13 WASM ops: dataflow_parse, dataflow_compile, living_docs_generate
+        let df_p = exec_json_str(
+            r#"{
+              "op": "dataflow_parse",
+              "ddl": "RuleCheck:RULE(PRIORITY=5; Balance(A, V) => GE(V, 0))"
+            }"#,
+        );
+        assert!(df_p.contains("\"RuleCheck\""), "df_p: {df_p}");
+        let df_parsed = parse_json(&df_p).unwrap();
+        let g0 = &df_parsed.get("graphs").unwrap().as_array().unwrap()[0];
+        let g0_str = dataflow_graph_to_json(&parse_dataflow_graph_json(g0).unwrap());
+        let df_c = exec_json_str(&format!(
+            r#"{{"op":"dataflow_compile","ddl":"Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account","graph":{g0_str},"trigger_expr":"Balance(Alice, 50)"}}"#
+        ));
+        assert!(df_c.contains("\"committed\":true"), "df_c: {df_c}");
+
+        let ld = exec_json_str(
+            r#"{
+              "op": "living_docs_generate",
+              "ddl": "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nRuleNonNeg:RULE(Balance(A, V) => GE(V, 0))\nAlice:Account\nBalance(Alice, 100)",
+              "locale": "ru",
+              "signer_id": "wasm_signer",
+              "signing_passphrase": "offline-pass"
+            }"#,
+        );
+        assert!(ld.contains("\"doc_sha256\""), "ld: {ld}");
+        assert!(ld.contains("\"signature_hex\""), "ld: {ld}");
+        assert!(ld.contains("<!doctype html>"), "ld: {ld}");
     }
 }

@@ -517,6 +517,24 @@ fn handle_api_v1(
             crate::stage12::handle_dialog4_demo_seed(req, id, state)
         }
 
+        // Stage 13: Visual Dataflow Rule/VR Builder & Living Documentation Portal
+        ("GET", ["kb", id, "dataflow"]) => crate::stage13::handle_list_dataflow(id, state),
+        ("POST", ["kb", id, "dataflow", "parse"]) => {
+            crate::stage13::handle_parse_dataflow(req, id, state)
+        }
+        ("POST", ["kb", id, "dataflow", "compile"]) => {
+            crate::stage13::handle_compile_dataflow(req, id, state)
+        }
+        ("POST", ["kb", id, "dataflow", "apply"]) => {
+            crate::stage13::handle_apply_dataflow(req, id, state)
+        }
+        ("POST", ["kb", id, "docs", "generate"]) => {
+            crate::stage13::handle_generate_living_docs(req, id, state)
+        }
+        ("GET", ["kb", id, "docs", "living"]) => {
+            crate::stage13::handle_get_living_docs(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

@@ -161,7 +161,10 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("POST", ["kb", _, "matrix-graph", "project"])
             | ("POST", ["kb", _, "matrix-graph", "verify"])
             | ("POST", ["kb", _, "matrix-graph", "compare"])
-            | ("POST", ["kb", _, "provenance", "levels"]) => Role::Viewer,
+            | ("POST", ["kb", _, "provenance", "levels"])
+            | ("POST", ["kb", _, "dataflow", "parse"])
+            | ("POST", ["kb", _, "dataflow", "compile"])
+            | ("POST", ["kb", _, "docs", "generate"]) => Role::Viewer,
 
             // All other mutating API calls require Editor
             _ => Role::Editor,
