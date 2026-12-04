@@ -406,6 +406,10 @@ impl Network {
         self.objects.get(&id)
     }
 
+    pub fn objects(&self) -> impl Iterator<Item = &ObjectRecord> {
+        self.objects.values()
+    }
+
     pub fn fact(&self, id: FactId) -> Option<&FactRecord> {
         self.facts.get(&id)
     }
@@ -818,6 +822,24 @@ impl Network {
         Ok(())
     }
 
+    /// Assigns a `GENLK(Class, Link)` local naming relation on a user class and syncs reflexive facts.
+    pub fn set_class_genlk(&mut self, class_id: ObjectId, link_name: &str) -> AbrialResult<()> {
+        let Some(cdef) = self.classes.get(&class_id) else {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        };
+        if cdef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify GENLK of Nucleo class '{}'",
+                cdef.name
+            )));
+        }
+        if let Some(cdef) = self.classes.get_mut(&class_id) {
+            cdef.genlk_name = Some(link_name.to_string());
+            cdef.genlk_id = None;
+        }
+        self.resolve_genlk_links()
+    }
+
     /// Registers a virtual association clause (`VR`), upgrading the link's `ltype` to `Virt`.
     pub fn add_association_clause(&mut self, clause: AssociationClause) -> AbrialResult<()> {
         let link_id = self.link_id(&clause.rel_name).ok_or_else(|| {
@@ -988,37 +1010,64 @@ impl Network {
     // Object Management (Global, Local GENLK, Structural DATA, Scalar VALUE)
     // -------------------------------------------------------------------------
 
-    /// Looks up a named object in `class_id` (or its subclasses if `class_id` is a `SUPER` class).
+    /// Looks up a named object in `class_id` (or any of its `ISA` subclasses, including
+    /// subclasses of both `SUPER` and concrete `ITEM` classes).
     pub fn find_item(&self, class_id: ObjectId, name: &str) -> Option<ObjectId> {
         if let Some(&id) = self.global_dict.get(&(class_id, name.to_string())) {
             return Some(id);
         }
-        // If `class_id` is polymorphic (`SUPER` or `TOBJ`), search subclasses deterministically.
-        let is_poly = self
-            .classes
-            .get(&class_id)
-            .map(|c| c.categ == Categ::Super)
-            .unwrap_or(false)
-            || self.nucleo.as_ref().is_some_and(|n| class_id == n.tobj);
-        if is_poly {
-            for (&cid, _) in &self.classes {
-                if cid != class_id && self.is_subclass_of(cid, class_id) {
-                    if let Some(&id) = self.global_dict.get(&(cid, name.to_string())) {
-                        return Some(id);
-                    }
+        for (&cid, _) in &self.classes {
+            if cid != class_id && self.is_subclass_of(cid, class_id) {
+                if let Some(&id) = self.global_dict.get(&(cid, name.to_string())) {
+                    return Some(id);
                 }
             }
         }
         None
     }
 
-    /// Creates or retrieves a named `ITEM` object in `class_id`.
+    /// Returns all object IDs belonging to `class_id` (and optionally its `ISA` subclasses),
+    /// sorted deterministically by `ObjectId`.
+    pub fn objects_of_class(
+        &self,
+        class_id: ObjectId,
+        include_subclasses: bool,
+    ) -> AbrialResult<Vec<ObjectId>> {
+        if !self.classes.contains_key(&class_id) {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        }
+        let mut out: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|o| {
+                if include_subclasses {
+                    self.is_subclass_of(o.class_id, class_id)
+                } else {
+                    o.class_id == class_id
+                }
+            })
+            .map(|o| o.id)
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Creates or retrieves a named `ITEM` object in `class_id`, enforcing `CATEG` invariants
+    /// (`ddl.htm:325-339`, `nucleo.htm:198`): new named entities cannot be instantiated in
+    /// abstract `SUPER`, anonymous `DATA`, or scalar `VALUE` classes.
     pub fn get_or_create_item(&mut self, class_id: ObjectId, name: &str) -> AbrialResult<ObjectId> {
         if let Some(existing) = self.find_item(class_id, name) {
             return Ok(existing);
         }
-        if !self.classes.contains_key(&class_id) {
-            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        let cdef = self
+            .classes
+            .get(&class_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown class {class_id}")))?;
+        if cdef.categ != Categ::Item {
+            return Err(AbrialError::Schema(format!(
+                "cannot instantiate named ITEM '{}' in {} class '{}'",
+                name, cdef.categ, cdef.name
+            )));
         }
         let id = self.alloc_obj_id();
         let rec = ObjectRecord {
@@ -1050,8 +1099,15 @@ impl Network {
         {
             return Ok(id);
         }
-        if !self.classes.contains_key(&class_id) {
-            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        let cdef = self
+            .classes
+            .get(&class_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown class {class_id}")))?;
+        if cdef.categ != Categ::Item {
+            return Err(AbrialError::Schema(format!(
+                "cannot instantiate local ITEM '{}' in {} class '{}'",
+                local_name, cdef.categ, cdef.name
+            )));
         }
         let id = self.alloc_obj_id();
         let rec = ObjectRecord {
@@ -1181,10 +1237,17 @@ impl Network {
         Ok(())
     }
 
-    /// Creates an unnamed structural `DATA` object (`#id`).
+    /// Creates an unnamed structural `DATA` object (`#id`), enforcing `Categ::Data`.
     pub fn create_data_object(&mut self, class_id: ObjectId) -> AbrialResult<ObjectId> {
-        if !self.classes.contains_key(&class_id) {
-            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        let cdef = self
+            .classes
+            .get(&class_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown class {class_id}")))?;
+        if cdef.categ != Categ::Data {
+            return Err(AbrialError::Schema(format!(
+                "cannot instantiate anonymous DATA object in {} class '{}'",
+                cdef.categ, cdef.name
+            )));
         }
         let id = self.alloc_obj_id();
         let rec = ObjectRecord {
@@ -1238,6 +1301,12 @@ impl Network {
                     "cannot mutate Nucleo object {id}"
                 )));
             }
+            if obj.value.is_none() {
+                return Err(AbrialError::Schema(format!(
+                    "cannot set scalar value on non-VALUE object {} (use rename_object for named ITEMs)",
+                    self.display_object(id)
+                )));
+            }
             (obj.value.clone(), obj.class_id)
         };
 
@@ -1245,7 +1314,33 @@ impl Network {
             return Ok(Vec::new());
         }
 
+        let new_class_id = match &new_val {
+            Value::Int(_) => self.nucleo().int,
+            Value::Num(_) => self.nucleo().num,
+            Value::Str(_) => self.nucleo().str_cls,
+        };
         let affected: Vec<(FactId, usize)> = self.obj_facts.get(&id).cloned().unwrap_or_default();
+        for &(fid, asp_idx) in &affected {
+            if let Some(f) = self.facts.get(&fid) {
+                if let Some(ldef) = self.links.get(&f.link_id) {
+                    if let Some(asp) = ldef.aspects.get(asp_idx) {
+                        if !self.is_subclass_of(new_class_id, asp.form.domain_class) {
+                            let actual_cls = self
+                                .classes
+                                .get(&new_class_id)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| new_class_id.to_string());
+                            return Err(AbrialError::DomainMismatch {
+                                link: ldef.name.clone(),
+                                aspect: asp.name.clone(),
+                                expected: asp.form.domain_name.clone(),
+                                actual: actual_cls,
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         // Remove old entries from aspect_val_index.
         if let Some(ref ov) = old_val {
@@ -1262,11 +1357,6 @@ impl Network {
         }
 
         // Update record + class_id if value variant changed (for untyped `SET`).
-        let new_class_id = match &new_val {
-            Value::Int(_) => self.nucleo().int,
-            Value::Num(_) => self.nucleo().num,
-            Value::Str(_) => self.nucleo().str_cls,
-        };
         if let Some(obj) = self.objects.get_mut(&id) {
             obj.value = Some(new_val.clone());
             obj.class_id = new_class_id;
@@ -1296,8 +1386,33 @@ impl Network {
     }
 
     /// Deletes a user object and all facts referencing it, transitively cascading `HOLD`-owned
-    /// child objects (`ddl.htm:267-271`) while rejecting immutable Nucleo objects.
+    /// child objects (`ddl.htm:267-271`) while rejecting immutable Nucleo objects and live schema descriptors.
     pub fn delete_object(&mut self, id: ObjectId) -> AbrialResult<()> {
+        if let Some(rec) = self.objects.get(&id) {
+            if rec.is_nucleo {
+                return Err(AbrialError::ImmutableNucleo(format!(
+                    "cannot delete Nucleo object {}",
+                    self.display_object(id)
+                )));
+            }
+        }
+        let is_live_slot = self.objects.get(&id).is_some_and(|rec| {
+            rec.class_id == self.nucleo().slot
+                && self
+                    .links
+                    .values()
+                    .any(|l| l.aspects.iter().any(|a| a.id == id))
+        });
+        if self.classes.contains_key(&id)
+            || self.links.contains_key(&id)
+            || self.rules.contains_key(&id)
+            || is_live_slot
+        {
+            return Err(AbrialError::Schema(format!(
+                "cannot delete live schema descriptor '{}' via delete_object (use delete_class/delete_link/delete_rule)",
+                self.display_object(id)
+            )));
+        }
         let mut visited = HashSet::new();
         self.delete_object_visited(id, &mut visited)
     }
@@ -1330,12 +1445,383 @@ impl Network {
                 self.retract_fact_internal_visited(fid, true, visited)?;
             }
         }
+        // Also delete any local `GENLK` child objects scoped directly under `id`.
+        let local_children: Vec<ObjectId> = self
+            .local_dict
+            .iter()
+            .filter_map(
+                |(&(parent, _, _), &child_id)| {
+                    if parent == id {
+                        Some(child_id)
+                    } else {
+                        None
+                    }
+                },
+            )
+            .collect();
+        for child_id in local_children {
+            if !visited.contains(&child_id) && self.objects.contains_key(&child_id) {
+                self.delete_object_visited(child_id, visited)?;
+            }
+        }
         if self.objects.contains_key(&id) {
             self.remove_object_raw(id);
             if self.tx_active {
                 self.undo_log.push(UndoEntry::RestoreObject { record: rec });
             }
         }
+        Ok(())
+    }
+
+    /// Renames a user named `ITEM` object (`RENAME` / `_TEXT` entity branch, `abrisref.htm:5826-5869`),
+    /// updating global/local dictionaries, `GENLK` naming fact values, `SET`-aspect sort order, and `UndoLog`.
+    pub fn rename_object(&mut self, id: ObjectId, new_name: &str) -> AbrialResult<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AbrialError::Schema(
+                "new object name cannot be empty".to_string(),
+            ));
+        }
+        let rec = self
+            .objects
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AbrialError::Schema(format!("unknown object {id}")))?;
+        if rec.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot rename Nucleo object {}",
+                self.display_object(id)
+            )));
+        }
+        let nuc = self.nucleo();
+        if rec.class_id == nuc.class
+            || rec.class_id == nuc.link
+            || rec.class_id == nuc.slot
+            || rec.class_id == nuc.rule
+        {
+            return Err(AbrialError::Schema(format!(
+                "cannot rename schema descriptor '{}' via rename_object",
+                self.display_object(id)
+            )));
+        }
+        let Some(old_name) = rec.name.clone() else {
+            return Err(AbrialError::Schema(format!(
+                "cannot rename unnamed DATA/VALUE object {id}"
+            )));
+        };
+        if old_name == trimmed {
+            return Ok(());
+        }
+
+        // Reject duplicate name within the same scope & class.
+        if let Some(parent) = rec.parent_scope {
+            if self
+                .local_dict
+                .contains_key(&(parent, rec.class_id, trimmed.to_string()))
+            {
+                return Err(AbrialError::Schema(format!(
+                    "local object '{trimmed}' already exists in this scope"
+                )));
+            }
+        } else if self
+            .global_dict
+            .contains_key(&(rec.class_id, trimmed.to_string()))
+        {
+            return Err(AbrialError::Schema(format!(
+                "object '{trimmed}' already exists in class"
+            )));
+        }
+
+        self.apply_rename_raw(id, &old_name, trimmed);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RenameObject { id, old_name });
+        }
+
+        // If this is a local `GENLK` object, also update the string value in its 3-ary naming fact.
+        if rec.parent_scope.is_some() {
+            if let Some(genlk_lid) = self.classes.get(&rec.class_id).and_then(|c| c.genlk_id) {
+                let str_cls = self.nucleo().str_cls;
+                if let Some(ldef) = self.links.get(&genlk_lid).cloned() {
+                    if ldef.arity() == 3 {
+                        if let Some(str_idx) = ldef
+                            .aspects
+                            .iter()
+                            .position(|a| a.form.domain_class == str_cls)
+                        {
+                            let incident: Vec<FactId> = self
+                                .obj_facts
+                                .get(&id)
+                                .map(|v| {
+                                    v.iter()
+                                        .filter_map(|&(fid, _)| {
+                                            self.facts
+                                                .get(&fid)
+                                                .filter(|f| f.link_id == genlk_lid)
+                                                .map(|_| fid)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for fid in incident {
+                                if let Some(val_oid) = self
+                                    .facts
+                                    .get(&fid)
+                                    .and_then(|f| f.args.get(str_idx))
+                                    .copied()
+                                {
+                                    let _ = self.set_object_value(
+                                        val_oid,
+                                        Value::Str(trimmed.to_string()),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-sort any `SET` aspect buckets that contain facts referencing `id`.
+        self.resort_incident_set_buckets(id);
+        Ok(())
+    }
+
+    fn apply_rename_raw(&mut self, id: ObjectId, old_name: &str, new_name: &str) {
+        if let Some(rec) = self.objects.get_mut(&id) {
+            let cls = rec.class_id;
+            let parent = rec.parent_scope;
+            rec.name = Some(new_name.to_string());
+            if let Some(p) = parent {
+                self.local_dict.remove(&(p, cls, old_name.to_string()));
+                self.local_dict.insert((p, cls, new_name.to_string()), id);
+            } else {
+                self.global_dict.remove(&(cls, old_name.to_string()));
+                self.global_dict.insert((cls, new_name.to_string()), id);
+            }
+        }
+    }
+
+    fn resort_incident_set_buckets(&mut self, id: ObjectId) {
+        let mut buckets: HashSet<(ObjectId, usize, ObjectId)> = HashSet::new();
+        if let Some(inc) = self.obj_facts.get(&id) {
+            for &(fid, _) in inc {
+                if let Some(f) = self.facts.get(&fid) {
+                    if let Some(ldef) = self.links.get(&f.link_id) {
+                        for (aidx, (&arg_id, asp)) in
+                            f.args.iter().zip(ldef.aspects.iter()).enumerate()
+                        {
+                            if asp.form.aspect_type == AspectType::Set {
+                                buckets.insert((f.link_id, aidx, arg_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in buckets {
+            if let Some(fids) = self.aspect_obj_index.get(&key).cloned() {
+                let mut keyed: Vec<(Vec<String>, FactId)> = fids
+                    .into_iter()
+                    .map(|fid| (self.fact_sort_key(fid), fid))
+                    .collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let sorted: Vec<FactId> = keyed.into_iter().map(|(_, fid)| fid).collect();
+                self.aspect_obj_index.insert(key, sorted);
+            }
+        }
+    }
+
+    /// Toggles a unary `REAL` aspect on `obj_id` (`_SWAP`, `abrisref.htm:7526-7578`):
+    /// retracts the unary fact if present (returning `false`), or asserts it if absent (`true`).
+    pub fn toggle_unary_fact(&mut self, link_id: ObjectId, obj_id: ObjectId) -> AbrialResult<bool> {
+        let ldef = self
+            .links
+            .get(&link_id)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
+            .clone();
+        if ldef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot toggle Nucleo relation '{}'",
+                ldef.name
+            )));
+        }
+        if ldef.ltype != LinkType::Real || ldef.arity() != 1 {
+            return Err(AbrialError::Schema(format!(
+                "toggle_unary_fact requires a 1-ary REAL link, got '{}' (ltype={:?}, arity={})",
+                ldef.name,
+                ldef.ltype,
+                ldef.arity()
+            )));
+        }
+        if let Some(fid) = self.find_matching_fact(link_id, &[obj_id]) {
+            self.retract_fact(fid)?;
+            Ok(false)
+        } else {
+            self.assert_fact(link_id, vec![obj_id])?;
+            Ok(true)
+        }
+    }
+
+    /// Deletes a user production rule (`RULE`), its descriptor object, and predicate index entries.
+    pub fn delete_rule(&mut self, rule_name: &str) -> AbrialResult<()> {
+        let rid = self
+            .rule_by_name
+            .get(rule_name)
+            .copied()
+            .ok_or_else(|| AbrialError::Schema(format!("unknown rule '{rule_name}'")))?;
+        if self.rules.get(&rid).is_some_and(|r| r.is_nucleo) {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot delete Nucleo rule '{rule_name}'"
+            )));
+        }
+        self.rules.remove(&rid);
+        self.rule_by_name.remove(rule_name);
+        for list in self.rules_by_predicate.values_mut() {
+            list.retain(|&x| x != rid);
+        }
+        self.delete_object(rid)?;
+        Ok(())
+    }
+
+    /// Removes all virtual association (`VR`) clauses from a user link and restores `LTYPE` to `REAL`.
+    pub fn delete_association(&mut self, link_name: &str) -> AbrialResult<()> {
+        let lid = self
+            .link_id(link_name)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown link '{link_name}'")))?;
+        if self.links[&lid].is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot delete Nucleo association '{link_name}'"
+            )));
+        }
+        if self.associations.remove(&lid).is_none() {
+            return Err(AbrialError::Schema(format!(
+                "link '{link_name}' has no virtual association clauses"
+            )));
+        }
+        if let Some(ldef) = self.links.get_mut(&lid) {
+            ldef.ltype = LinkType::Real;
+        }
+        // Sync reflexive `LTYPE(link, REAL)`.
+        let rel_ltype = self.nucleo().rel_ltype;
+        let old: Vec<FactId> = self
+            .aspect_obj_index
+            .get(&(rel_ltype, 0, lid))
+            .cloned()
+            .unwrap_or_default();
+        for fid in old {
+            self.retract_fact_internal(fid, false)?;
+        }
+        let real_obj = self.nucleo().ltype_real;
+        self.insert_fact_raw(rel_ltype, vec![lid, real_obj], false, false)?;
+        Ok(())
+    }
+
+    /// Deletes a user `LINK`, all of its facts, `SLOT` descriptors, VR clauses, and rule index entries.
+    pub fn delete_link(&mut self, link_name: &str) -> AbrialResult<()> {
+        let lid = self
+            .link_id(link_name)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown link '{link_name}'")))?;
+        let ldef = self.links[&lid].clone();
+        if ldef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot delete Nucleo link '{link_name}'"
+            )));
+        }
+        // Reject if referenced as `GENLK` by any class.
+        for cdef in self.classes.values() {
+            if cdef.genlk_id == Some(lid) {
+                return Err(AbrialError::Schema(format!(
+                    "cannot delete link '{link_name}' while class '{}' uses it as GENLK",
+                    cdef.name
+                )));
+            }
+        }
+        // Retract all facts belonging to this link.
+        let fids = self.facts_of_link(lid);
+        for fid in fids {
+            self.retract_fact_internal(fid, true)?;
+        }
+        self.associations.remove(&lid);
+        self.rules_by_predicate.remove(&lid);
+        self.facts_by_link.remove(&lid);
+        // Remove link descriptor & registry entries before deleting descriptor objects.
+        self.links.remove(&lid);
+        self.link_by_name.remove(link_name);
+        // Delete SLOT descriptors and their reflexive facts.
+        for asp in &ldef.aspects {
+            self.delete_object(asp.id)?;
+        }
+        self.delete_object(lid)?;
+        Ok(())
+    }
+
+    /// Removes a user `ISA(sub_cls, super_cls)` inheritance edge and its reflexive fact.
+    pub fn remove_isa(&mut self, sub_cls: ObjectId, super_cls: ObjectId) -> AbrialResult<()> {
+        let sub = self
+            .classes
+            .get(&sub_cls)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown class {sub_cls}")))?;
+        if sub.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify ISA on Nucleo class '{}'",
+                sub.name
+            )));
+        }
+        if let Some(cdef) = self.classes.get_mut(&sub_cls) {
+            let before = cdef.parents.len();
+            cdef.parents.retain(|&p| p != super_cls);
+            if cdef.parents.len() == before {
+                return Err(AbrialError::Schema(
+                    "specified ISA relationship does not exist".to_string(),
+                ));
+            }
+        }
+        let rel_isa = self.nucleo().rel_isa;
+        if let Some(fid) = self.find_matching_fact(rel_isa, &[sub_cls, super_cls]) {
+            self.retract_fact_internal(fid, false)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a user `CLASS` (rejecting Nucleo classes, classes with subclasses, or classes
+    /// still referenced as domains by existing links), cascading deletion to its member objects.
+    pub fn delete_class(&mut self, class_name: &str) -> AbrialResult<()> {
+        let cid = self
+            .class_id(class_name)
+            .ok_or_else(|| AbrialError::Schema(format!("unknown class '{class_name}'")))?;
+        if self.classes[&cid].is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot delete Nucleo class '{class_name}'"
+            )));
+        }
+        for cdef in self.classes.values() {
+            if cdef.id != cid && cdef.parents.contains(&cid) {
+                return Err(AbrialError::Schema(format!(
+                    "cannot delete class '{class_name}' while subclass '{}' inherits from it",
+                    cdef.name
+                )));
+            }
+        }
+        for ldef in self.links.values() {
+            if !ldef.is_nucleo && ldef.ltype != LinkType::Event {
+                if let Some(asp) = ldef.aspects.iter().find(|a| a.form.domain_class == cid) {
+                    return Err(AbrialError::Schema(format!(
+                        "cannot delete class '{class_name}' while link '{}.{}' references it",
+                        ldef.name, asp.name
+                    )));
+                }
+            }
+        }
+        // Delete all direct member objects of this class first.
+        let members = self.objects_of_class(cid, false)?;
+        for oid in members {
+            if oid != cid && self.objects.contains_key(&oid) {
+                self.delete_object(oid)?;
+            }
+        }
+        self.classes.remove(&cid);
+        self.class_by_name.remove(class_name);
+        self.delete_object(cid)?;
         Ok(())
     }
 
@@ -1671,6 +2157,12 @@ impl Network {
             .get(&link_id)
             .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?
             .clone();
+        if ldef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot clear Nucleo relation '{}'",
+                ldef.name
+            )));
+        }
         let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
             AbrialError::Schema(format!(
                 "invalid aspect index {aspect_idx} on {}",
@@ -1804,6 +2296,12 @@ impl Network {
             .links
             .get(&link_id)
             .ok_or_else(|| AbrialError::Schema(format!("unknown relation {link_id}")))?;
+        if ldef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot reorder Nucleo relation '{}'",
+                ldef.name
+            )));
+        }
         let asp = ldef.aspects.get(aspect_idx).ok_or_else(|| {
             AbrialError::Schema(format!(
                 "invalid aspect index {aspect_idx} on {}",
@@ -1867,6 +2365,12 @@ impl Network {
                 }
                 UndoEntry::RestoreObject { record } => {
                     self.restore_object_raw(record);
+                }
+                UndoEntry::RenameObject { id, old_name } => {
+                    if let Some(cur_name) = self.objects.get(&id).and_then(|o| o.name.clone()) {
+                        self.apply_rename_raw(id, &cur_name, &old_name);
+                        self.resort_incident_set_buckets(id);
+                    }
                 }
                 UndoEntry::RestoreObjectValue {
                     id,

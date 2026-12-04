@@ -128,7 +128,7 @@ impl HttpResponse {
              Content-Length: {}\r\n\
              {}\
              Access-Control-Allow-Origin: {}\r\n\
-             Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type, Authorization, If-Match\r\n\
              Access-Control-Expose-Headers: ETag\r\n\
              X-Content-Type-Options: nosniff\r\n\

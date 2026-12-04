@@ -308,12 +308,17 @@ HasDistrict(Paris, Marais)
         1
     );
 
-    // 2. `RestoreObjectValue` restores exact `old_class_id` when rolling back value mutation.
+    // 2. `RestoreObjectValue` restores exact `old_class_id` when rolling back value type mutation (`STR` -> `INT`).
+    let val_oid = net.create_value_object(Value::Str("42".to_string()));
+    let str_cls = net.nucleo().str_cls;
     let sp2 = net.savepoint();
-    net.set_object_value(marais, Value::Int(42)).unwrap();
-    assert_eq!(net.object(marais).unwrap().class_id, net.nucleo().int);
+    net.set_object_value(val_oid, Value::Int(42)).unwrap();
+    assert_eq!(net.object(val_oid).unwrap().class_id, net.nucleo().int);
     net.rollback_to(sp2);
-    assert_eq!(net.object(marais).unwrap().class_id, dist_cls);
-    assert_eq!(net.object(marais).unwrap().value, None);
+    assert_eq!(net.object(val_oid).unwrap().class_id, str_cls);
+    assert_eq!(
+        net.object(val_oid).unwrap().value,
+        Some(Value::Str("42".to_string()))
+    );
     net.commit_transaction().unwrap();
 }

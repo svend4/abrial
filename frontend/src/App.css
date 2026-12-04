@@ -1265,6 +1265,48 @@ code {
   background: #fecaca;
 }
 
+.danger-text {
+  color: var(--danger);
+  border-color: #fca5a5;
+}
+
+.danger-text:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.nav-edit-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nav-edit-form .compact-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.nav-empty-toggle {
+  font-size: 12.5px;
+}
+
+.aspect-title-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.empty-aspect-hint {
+  font-size: 12px;
+  margin: 2px 0 0;
+}
+
+.schema-list-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
 .nav-assert-form {
   display: flex;
   flex-direction: column;

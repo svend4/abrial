@@ -26,6 +26,8 @@ pub enum UndoEntry {
     RemoveObject { id: ObjectId },
     /// Undo `DeleteObject` by restoring the full object record and dictionary entries.
     RestoreObject { record: ObjectRecord },
+    /// Undo `RenameObject` by restoring the previous name and dictionary key.
+    RenameObject { id: ObjectId, old_name: String },
     /// Undo in-place mutation of a `Value` object (`INT`, `NUM`, `STR`).
     RestoreObjectValue {
         id: ObjectId,

@@ -11,7 +11,7 @@ use crate::storage::{AspectInput, Network};
 use std::collections::HashMap;
 
 pub use parser::{parse_ddl, parse_query_atom};
-pub use serializer::export_ddl;
+pub use serializer::{export_ddl, export_ddl_scoped, ExportScope};
 
 /// Statistics returned after loading a `.AB` DDL source into a `Network`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -101,6 +101,10 @@ pub fn load_statements(
                 }
                 "ISA" => {
                     apply_isa_fact(net, f)?;
+                    report.facts_loaded += 1;
+                }
+                "GENLK" => {
+                    apply_genlk_fact(net, f)?;
                     report.facts_loaded += 1;
                 }
                 _ => data_facts.push(f),
@@ -210,6 +214,28 @@ fn apply_isa_fact(net: &mut Network, f: &FactAst) -> AbrialResult<()> {
     let sub_id = net.ensure_class(sub_name)?;
     let sup_id = net.ensure_class(sup_name)?;
     net.add_isa(sub_id, sup_id)
+}
+
+fn apply_genlk_fact(net: &mut Network, f: &FactAst) -> AbrialResult<()> {
+    if f.args.len() != 2 {
+        return Err(AbrialError::ArityMismatch {
+            relation: "GENLK".to_string(),
+            expected: 2,
+            actual: f.args.len(),
+        });
+    }
+    let class_name = f.args[0].simple_ident().ok_or_else(|| AbrialError::Parse {
+        line: f.span.line,
+        col: f.span.col,
+        message: "first argument of GENLK must be a class name".to_string(),
+    })?;
+    let link_name = f.args[1].simple_ident().ok_or_else(|| AbrialError::Parse {
+        line: f.span.line,
+        col: f.span.col,
+        message: "second argument of GENLK must be a link name".to_string(),
+    })?;
+    let cid = net.ensure_class(class_name)?;
+    net.set_class_genlk(cid, link_name)
 }
 
 /// Resolves a parsed `FactAst` into `(link_id, Vec<ObjectId>)` according to aspect domains.

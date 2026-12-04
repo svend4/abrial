@@ -1173,4 +1173,245 @@ describe('Abrial Frontend UI', () => {
     expect(screen.getByRole('button', { name: 'Пётр' })).toBeInTheDocument();
     expect(screen.queryByLabelText(/Retract fact/)).toBeNull();
   });
+
+  it('supports Rename, FORALLASP empty aspects, Clear aspect (with 409 HOLD error), and Delete Object in KnowledgeGraph', async () => {
+    const mutated = vi.fn();
+    const calls: Array<{ method: string; url: string; body?: string; ifMatch?: string }> = [];
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({
+        method,
+        url,
+        body: init?.body ? String(init.body) : undefined,
+        ifMatch: headers['If-Match'],
+      });
+
+      if (url.includes('/graph')) {
+        return jsonResponse({
+          mode: 'data',
+          truncated: false,
+          nodes: [
+            {
+              id: 'obj:50',
+              object_id: 50,
+              kind: 'entity',
+              label: 'Acme',
+              class_name: 'Supplier',
+              categ: 'ITEM',
+              is_nucleo: false,
+            },
+          ],
+          edges: [],
+        });
+      }
+      if (url.includes('/nav/50/aspects/Supply/S') && method === 'DELETE') {
+        return jsonResponse(
+          {
+            error: {
+              code: 'HOLDING_ASPECT_PROTECTED',
+              message: 'Cannot clear holding aspect Supply.S',
+            },
+          },
+          409,
+        );
+      }
+      if (url.includes('/nav/50')) {
+        const includeEmpty = url.includes('include_empty=true');
+        return jsonResponse({
+          object_id: 50,
+          display: 'Acme',
+          name: 'Acme',
+          class_name: 'Supplier',
+          categ: 'ITEM',
+          value: null,
+          is_nucleo: false,
+          aspects: [
+            {
+              summary: {
+                link_id: 30,
+                link_name: 'Supply',
+                aspect_idx: 0,
+                aspect_name: 'S',
+                aspect_type: 'SET',
+                count: 1,
+                is_virtual: false,
+              },
+              facts: [
+                {
+                  id: 99,
+                  link_id: 30,
+                  relation: 'Supply',
+                  arity: 2,
+                  args: [
+                    { aspect: 'S', object_id: 50, display: 'Acme', class_name: 'Supplier' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                },
+              ],
+            },
+            ...(includeEmpty
+              ? [
+                  {
+                    summary: {
+                      link_id: 31,
+                      link_name: 'Alias',
+                      aspect_idx: 0,
+                      aspect_name: 'Owner',
+                      aspect_type: 'SET',
+                      count: 0,
+                      is_virtual: false,
+                    },
+                    facts: [],
+                  },
+                ]
+              : []),
+          ],
+        });
+      }
+      if (url.includes('/objects/50') && method === 'PATCH') {
+        return jsonResponse({
+          ok: true,
+          revision: 6,
+          object: {
+            object_id: 50,
+            display: 'AcmeCorp',
+            name: 'AcmeCorp',
+            class_name: 'Supplier',
+            categ: 'ITEM',
+            value: null,
+            is_nucleo: false,
+          },
+          stats: sampleStats,
+        });
+      }
+      if (url.includes('/objects/50') && method === 'DELETE') {
+        return jsonResponse(null, 204);
+      }
+      return jsonResponse(sampleWorkspaceDetail);
+    });
+
+    const { container } = render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <KnowledgeGraph kbId="supply" currentRevision={5} onWorkspaceMutated={mutated} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('circle')).not.toBeNull();
+    });
+    const entityGroup = container.querySelector('circle')?.parentElement;
+    if (entityGroup) {
+      fireEvent.click(entityGroup);
+    }
+
+    // Rename object (`PATCH /objects/50` with If-Match: "5")
+    const renameInput = await screen.findByLabelText('Rename object');
+    fireEvent.change(renameInput, { target: { value: 'AcmeCorp' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/objects/50'))).toBe(true);
+    });
+    const patchCall = calls.find((c) => c.method === 'PATCH');
+    expect(patchCall?.ifMatch).toBe('"5"');
+    expect(patchCall?.body).toContain('AcmeCorp');
+
+    // Toggle FORALLASP (`include_empty=true`) and verify empty aspect appears
+    fireEvent.click(screen.getByLabelText('Show empty aspects (FORALLASP)'));
+    expect(await screen.findByText('Alias.Owner')).toBeInTheDocument();
+    expect(screen.getByText('No facts in this aspect.')).toBeInTheDocument();
+
+    // Clear aspect triggers `_DELA` and surfaces 409 HOLDING_ASPECT_PROTECTED
+    fireEvent.click(screen.getByLabelText('Clear aspect Supply.S'));
+    expect(await screen.findByText(/HOLDING_ASPECT_PROTECTED/)).toBeInTheDocument();
+
+    // Delete object triggers `DELETE /objects/50` with If-Match
+    fireEvent.click(screen.getByLabelText('Delete selected object'));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/objects/50'))).toBe(true);
+    });
+    expect(calls.find((c) => c.method === 'DELETE' && c.url.includes('/objects/50'))?.ifMatch).toBe(
+      '"5"',
+    );
+    expect(mutated).toHaveBeenCalled();
+  });
+
+  it('supports scoped .AB export and schema deletion with If-Match in WorkspaceOverview', async () => {
+    const mutated = vi.fn();
+    const calls: Array<{ method: string; url: string; ifMatch?: string }> = [];
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ method, url, ifMatch: headers['If-Match'] });
+
+      if (url.includes('/export?format=json&scope=struct')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 4,
+          scope: 'struct',
+          ddl: 'Личность:CLASS()\n',
+        });
+      }
+      if (url.includes('/schema/class/') && method === 'DELETE') {
+        return jsonResponse({
+          ok: true,
+          kind: 'class',
+          name: 'Личность',
+          revision: 5,
+          stats: sampleStats,
+        });
+      }
+      if (url.includes('/schema/association/') && method === 'DELETE') {
+        return jsonResponse({
+          ok: true,
+          kind: 'association',
+          name: 'Брат',
+          revision: 6,
+          stats: sampleStats,
+        });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 4,
+          can_undo: false,
+          can_redo: false,
+          undo_label: null,
+          redo_label: null,
+          total: 0,
+          entries: [],
+        });
+      }
+      if (url.includes('/revisions')) {
+        return jsonResponse({ id: 'family', current_revision: 4, revisions: [4] });
+      }
+      return jsonResponse({ ...sampleWorkspaceDetail, revision: 4 });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={mutated} />);
+    expect(await screen.findByText('Личность')).toBeInTheDocument();
+
+    // Scoped export (`scope=struct`)
+    fireEvent.change(screen.getByLabelText('Export DDL scope'), { target: { value: 'struct' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate .AB Export' }));
+    expect(await screen.findByText(/Личность:CLASS\(\)/)).toBeInTheDocument();
+    expect(calls.some((c) => c.url.includes('/export?format=json&scope=struct'))).toBe(true);
+
+    // Delete user class with If-Match: "4"
+    fireEvent.click(screen.getByLabelText('Delete class Личность'));
+    expect(await screen.findByText(/Deleted class 'Личность'/)).toBeInTheDocument();
+    const delClassCall = calls.find((c) => c.method === 'DELETE' && c.url.includes('/schema/class/'));
+    expect(delClassCall?.ifMatch).toBe('"4"');
+
+    // Switch to VR & Rules tab and delete association
+    fireEvent.click(screen.getByRole('tab', { name: /VR & Rules/ }));
+    fireEvent.click(await screen.findByLabelText('Delete association Брат'));
+    expect(await screen.findByText(/Deleted association 'Брат'/)).toBeInTheDocument();
+    expect(mutated).toHaveBeenCalledTimes(2);
+  });
 });

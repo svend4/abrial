@@ -128,10 +128,83 @@ export interface LoadDdlResponse {
   stats: NetworkStats;
 }
 
+export type ExportScope = 'all' | 'struct' | 'data' | 'classes' | 'links';
+
+export type SchemaKind = 'class' | 'link' | 'rule' | 'association';
+
 export interface ExportDdlResponse {
   id: string;
   revision?: number;
+  scope?: ExportScope;
   ddl: string;
+}
+
+export interface ObjectSummary {
+  object_id: number;
+  display: string;
+  name: string | null;
+  class_name: string;
+  categ: string;
+  value: string | number | null;
+  is_nucleo: boolean;
+}
+
+export interface ObjectListResponse {
+  objects: ObjectSummary[];
+  count: number;
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface CreateObjectInput {
+  class: string;
+  name?: string;
+  path?: string | string[];
+  anonymous?: boolean;
+}
+
+export interface CreateObjectResponse {
+  ok: boolean;
+  revision: number;
+  object_id: number;
+  object: ObjectSummary;
+  stats: NetworkStats;
+}
+
+export interface PatchObjectInput {
+  name?: string;
+  value?: string | number;
+}
+
+export interface PatchObjectResponse {
+  ok: boolean;
+  revision: number;
+  object: ObjectSummary;
+  tx?: TxReport;
+  stats: NetworkStats;
+}
+
+export interface ClearAspectResponse {
+  ok: boolean;
+  deleted: number;
+  revision: number;
+  stats: NetworkStats;
+}
+
+export interface ToggleUnaryResponse {
+  ok: boolean;
+  present: boolean;
+  revision: number;
+  stats: NetworkStats;
+}
+
+export interface DeleteSchemaResponse {
+  ok: boolean;
+  kind: SchemaKind;
+  name: string;
+  revision: number;
+  stats: NetworkStats;
 }
 
 export type GraphMode = 'data' | 'schema' | 'both';
@@ -326,7 +399,10 @@ export interface NavAspectGroup {
 export interface NavObjectResponse {
   object_id: number;
   display: string;
+  name?: string | null;
   class_name: string;
+  categ?: string;
+  value?: string | number | null;
   is_nucleo: boolean;
   aspects: NavAspectGroup[];
 }
@@ -520,8 +596,115 @@ export const abrialApi = {
     });
   },
 
-  exportDdl(kbId: string): Promise<ExportDdlResponse> {
-    return requestJson<ExportDdlResponse>(`/kb/${encodeId(kbId)}/export?format=json`);
+  exportDdl(kbId: string, scope: ExportScope = 'all'): Promise<ExportDdlResponse> {
+    return requestJson<ExportDdlResponse>(
+      `/kb/${encodeId(kbId)}/export?format=json&scope=${encodeId(scope)}`,
+    );
+  },
+
+  listObjects(
+    kbId: string,
+    options: {
+      className?: string;
+      search?: string;
+      includeSubclasses?: boolean;
+      includeNucleo?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<ObjectListResponse> {
+    const params = new URLSearchParams();
+    if (options.className?.trim()) {
+      params.set('class', options.className.trim());
+    }
+    if (options.search?.trim()) {
+      params.set('search', options.search.trim());
+    }
+    if (options.includeSubclasses !== undefined) {
+      params.set('include_subclasses', options.includeSubclasses ? 'true' : 'false');
+    }
+    if (options.includeNucleo !== undefined) {
+      params.set('include_nucleo', options.includeNucleo ? 'true' : 'false');
+    }
+    params.set('limit', String(options.limit ?? 100));
+    params.set('offset', String(options.offset ?? 0));
+    return requestJson<ObjectListResponse>(`/kb/${encodeId(kbId)}/objects?${params.toString()}`);
+  },
+
+  createObject(
+    kbId: string,
+    input: CreateObjectInput,
+    expectedRevision?: number,
+  ): Promise<CreateObjectResponse> {
+    return requestJson<CreateObjectResponse>(`/kb/${encodeId(kbId)}/objects`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    });
+  },
+
+  updateObject(
+    kbId: string,
+    objectId: number,
+    input: PatchObjectInput,
+    expectedRevision?: number,
+  ): Promise<PatchObjectResponse> {
+    return requestJson<PatchObjectResponse>(`/kb/${encodeId(kbId)}/objects/${objectId}`, {
+      method: 'PATCH',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteObject(kbId: string, objectId: number, expectedRevision?: number): Promise<void> {
+    return requestJson<void>(`/kb/${encodeId(kbId)}/objects/${objectId}`, {
+      method: 'DELETE',
+      headers: revisionHeaders(expectedRevision),
+    });
+  },
+
+  clearAspectLinks(
+    kbId: string,
+    objectId: number,
+    linkName: string,
+    aspectName: string,
+    expectedRevision?: number,
+  ): Promise<ClearAspectResponse> {
+    return requestJson<ClearAspectResponse>(
+      `/kb/${encodeId(kbId)}/nav/${objectId}/aspects/${encodeId(linkName)}/${encodeId(aspectName)}`,
+      {
+        method: 'DELETE',
+        headers: revisionHeaders(expectedRevision),
+      },
+    );
+  },
+
+  toggleUnary(
+    kbId: string,
+    linkName: string,
+    objectId: number,
+    expectedRevision?: number,
+  ): Promise<ToggleUnaryResponse> {
+    return requestJson<ToggleUnaryResponse>(`/kb/${encodeId(kbId)}/unary/toggle`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify({ link_name: linkName, object_id: objectId }),
+    });
+  },
+
+  deleteSchemaItem(
+    kbId: string,
+    kind: SchemaKind,
+    name: string,
+    expectedRevision?: number,
+  ): Promise<DeleteSchemaResponse> {
+    return requestJson<DeleteSchemaResponse>(
+      `/kb/${encodeId(kbId)}/schema/${encodeId(kind)}/${encodeId(name)}`,
+      {
+        method: 'DELETE',
+        headers: revisionHeaders(expectedRevision),
+      },
+    );
   },
 
   getGraph(
@@ -614,9 +797,15 @@ export const abrialApi = {
     });
   },
 
-  navigateObject(kbId: string, objectId: number, includeNucleo = false): Promise<NavObjectResponse> {
+  navigateObject(
+    kbId: string,
+    objectId: number,
+    includeNucleo = false,
+    includeEmpty = false,
+  ): Promise<NavObjectResponse> {
+    const emptyParam = includeEmpty ? '&include_empty=true' : '';
     return requestJson<NavObjectResponse>(
-      `/kb/${encodeId(kbId)}/nav/${objectId}?include_nucleo=${includeNucleo ? 'true' : 'false'}`,
+      `/kb/${encodeId(kbId)}/nav/${objectId}?include_nucleo=${includeNucleo ? 'true' : 'false'}${emptyParam}`,
     );
   },
 };

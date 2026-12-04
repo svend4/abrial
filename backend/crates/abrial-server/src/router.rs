@@ -10,8 +10,9 @@ use abrial_core::json::{
     tx_report_to_json, tx_trace_event_to_json,
 };
 use abrial_core::{
-    export_ddl, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, FactId, GraphMode,
-    GraphQuery, LinkType, NucleoConfig, ObjectId, QueryOptions, TxReport,
+    export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, ExportScope,
+    FactId, GraphMode, GraphQuery, JsonValue, LinkType, Network, NucleoConfig, ObjectId,
+    QueryOptions, TxReport, Value,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -132,18 +133,30 @@ fn handle_api_v1(
         // POST /api/v1/kb/{id}/ddl
         ("POST", ["kb", id, "ddl"]) => handle_load_ddl(req, id, state),
 
-        // GET /api/v1/kb/{id}/export
+        // GET /api/v1/kb/{id}/export?scope=all|struct|data|classes|links&format=json|text
         ("GET", ["kb", id, "export"]) => {
             let mgr = state.read().unwrap();
             let Some(ws) = mgr.workspaces.get(*id) else {
                 return kb_not_found(id);
             };
-            let ddl = export_ddl(&ws.network);
+            let scope_raw = req.query.get("scope").map(String::as_str).unwrap_or("all");
+            let Some(scope) = ExportScope::from_str_name(scope_raw) else {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_SCOPE",
+                    &format!(
+                        "Invalid export scope '{scope_raw}' (expected: all, struct, data, classes, links)"
+                    ),
+                );
+            };
+            let ddl = export_ddl_scoped(&ws.network, scope);
             if req.query.get("format").map(String::as_str) == Some("json") {
                 HttpResponse::ok_json(format!(
-                    "{{\"id\":{},\"revision\":{},\"ddl\":{}}}",
+                    "{{\"id\":{},\"revision\":{},\"scope\":{},\"ddl\":{}}}",
                     json_str(id),
                     ws.revision,
+                    json_str(scope.as_str()),
                     json_str(&ddl)
                 ))
                 .with_revision_etag(ws.revision)
@@ -213,8 +226,38 @@ fn handle_api_v1(
         // POST /api/v1/kb/{id}/query
         ("POST", ["kb", id, "query"]) => handle_query(req, id, state),
 
+        // GET /api/v1/kb/{id}/objects
+        ("GET", ["kb", id, "objects"]) => handle_list_objects(req, id, state),
+
+        // POST /api/v1/kb/{id}/objects
+        ("POST", ["kb", id, "objects"]) => handle_create_object(req, id, state),
+
+        // PATCH /api/v1/kb/{id}/objects/{oid}
+        ("PATCH", ["kb", id, "objects", oid_str]) => handle_patch_object(req, id, oid_str, state),
+
+        // DELETE /api/v1/kb/{id}/objects/{oid}
+        ("DELETE", ["kb", id, "objects", oid_str]) => handle_delete_object(req, id, oid_str, state),
+
+        // POST /api/v1/kb/{id}/unary/toggle
+        ("POST", ["kb", id, "unary", "toggle"]) => handle_toggle_unary(req, id, state),
+
+        // DELETE /api/v1/kb/{id}/schema/isa/{sub}/{sup}
+        ("DELETE", ["kb", id, "schema", "isa", sub, sup]) => {
+            handle_remove_isa(req, id, sub, sup, state)
+        }
+
+        // DELETE /api/v1/kb/{id}/schema/{kind}/{name}
+        ("DELETE", ["kb", id, "schema", kind, name]) => {
+            handle_delete_schema(req, id, kind, name, state)
+        }
+
         // GET /api/v1/kb/{id}/nav/{obj_id}
         ("GET", ["kb", id, "nav", oid_str]) => handle_nav_object(req, id, oid_str, state),
+
+        // DELETE /api/v1/kb/{id}/nav/{obj_id}/aspects/{link}/{aspect}
+        ("DELETE", ["kb", id, "nav", oid_str, "aspects", link_name, aspect_name]) => {
+            handle_clear_aspect_links(req, id, oid_str, link_name, aspect_name, state)
+        }
 
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
@@ -866,7 +909,7 @@ fn handle_assert_fact(
     }
 
     let mut staged = before_net.clone();
-    let tx_res = if !is_event && (fact_ast.rel_name == "ISA" || fact_ast.rel_name == "CATEG") {
+    let tx_res = if !is_event && matches!(fact_ast.rel_name.as_str(), "ISA" | "CATEG" | "GENLK") {
         // Route schema-modifying `ISA`/`CATEG` statements through `load_statements` so
         // `ClassDef.parents` and `ClassDef.categ` remain synchronized (matching CLI REPL).
         load_statements(&mut staged, &stmts, true).map(|_| TxReport {
@@ -1055,6 +1098,7 @@ fn handle_nav_object(
         }
     };
     let include_nucleo = req.query_bool("include_nucleo", false);
+    let include_empty = req.query_bool("include_empty", false);
 
     let mgr = state.read().unwrap();
     let Some(ws) = mgr.workspaces.get(id) else {
@@ -1064,12 +1108,16 @@ fn handle_nav_object(
     let Some(obj) = net.object(oid) else {
         return HttpResponse::error_json(404, "Not Found", "OBJECT_NOT_FOUND", "Object not found");
     };
-    let class_name = net
-        .class_def(obj.class_id)
-        .map(|c| c.name.as_str())
-        .unwrap_or("TOBJ");
+    let cdef = net.class_def(obj.class_id);
+    let class_name = cdef.map(|c| c.name.as_str()).unwrap_or("TOBJ");
+    let categ = cdef.map(|c| c.categ.as_str()).unwrap_or("ITEM");
 
-    let aspects = match net.nav_non_empty_aspects(oid, include_nucleo) {
+    let aspects = if include_empty {
+        net.nav_all_aspects(oid, include_nucleo)
+    } else {
+        net.nav_non_empty_aspects(oid, include_nucleo)
+    };
+    let aspects = match aspects {
         Ok(a) => a,
         Err(e) => return map_abrial_error(e),
     };
@@ -1097,14 +1145,778 @@ fn handle_nav_object(
     }
 
     HttpResponse::ok_json(format!(
-        "{{\"object_id\":{},\"display\":{},\"class_name\":{},\"is_nucleo\":{},\"aspects\":[{}]}}",
+        "{{\"object_id\":{},\"display\":{},\"name\":{},\"class_name\":{},\"categ\":{},\"value\":{},\"is_nucleo\":{},\"aspects\":[{}]}}",
         oid.get(),
         json_str(&net.display_object(oid)),
+        json_opt_str(obj.name.as_deref()),
         json_str(class_name),
+        json_str(categ),
+        scalar_value_to_json(obj.value.as_ref()),
         obj.is_nucleo,
         aspect_entries.join(",")
     ))
     .with_revision_etag(ws.revision)
+}
+
+fn scalar_value_to_json(val: Option<&Value>) -> String {
+    match val {
+        None => "null".to_string(),
+        Some(Value::Int(i)) => i.to_string(),
+        Some(Value::Num(n)) => {
+            if n.is_finite() {
+                format!("{n}")
+            } else {
+                "null".to_string()
+            }
+        }
+        Some(Value::Str(s)) => json_str(s),
+    }
+}
+
+fn object_summary_json(net: &Network, oid: ObjectId) -> String {
+    let Some(obj) = net.object(oid) else {
+        return format!("{{\"object_id\":{}}}", oid.get());
+    };
+    let cdef = net.class_def(obj.class_id);
+    let class_name = cdef.map(|c| c.name.as_str()).unwrap_or("TOBJ");
+    let categ = cdef.map(|c| c.categ.as_str()).unwrap_or("ITEM");
+    format!(
+        "{{\"object_id\":{},\"display\":{},\"name\":{},\"class_name\":{},\"categ\":{},\"value\":{},\"is_nucleo\":{}}}",
+        oid.get(),
+        json_str(&net.display_object(oid)),
+        json_opt_str(obj.name.as_deref()),
+        json_str(class_name),
+        json_str(categ),
+        scalar_value_to_json(obj.value.as_ref()),
+        obj.is_nucleo
+    )
+}
+
+fn handle_list_objects(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mgr = state.read().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let net = &ws.network;
+    let include_nucleo = req.query_bool("include_nucleo", false);
+    let include_subclasses = req.query_bool("include_subclasses", true);
+    let class_filter = req
+        .query
+        .get("class")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let search_lower = req
+        .query
+        .get("search")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = req.query_usize("limit", 100).clamp(1, 1000);
+    let offset = req.query_usize("offset", 0);
+
+    let nuc = net.nucleo();
+    let candidate_ids: Vec<ObjectId> = if let Some(cls_name) = class_filter {
+        let Some(cid) = net.class_id(cls_name) else {
+            return HttpResponse::error_json(
+                404,
+                "Not Found",
+                "CLASS_NOT_FOUND",
+                &format!("Class '{cls_name}' not found"),
+            );
+        };
+        match net.objects_of_class(cid, include_subclasses) {
+            Ok(ids) => ids
+                .into_iter()
+                .filter(|&oid| include_nucleo || !net.object(oid).is_some_and(|o| o.is_nucleo))
+                .collect(),
+            Err(e) => return map_abrial_error(e),
+        }
+    } else {
+        net.objects()
+            .filter(|o| {
+                if !include_nucleo {
+                    if o.is_nucleo {
+                        return false;
+                    }
+                    if o.class_id == nuc.class
+                        || o.class_id == nuc.link
+                        || o.class_id == nuc.slot
+                        || o.class_id == nuc.rule
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|o| o.id)
+            .collect()
+    };
+
+    let filtered: Vec<ObjectId> = if let Some(ref q) = search_lower {
+        candidate_ids
+            .into_iter()
+            .filter(|&oid| {
+                let disp = net.display_object(oid).to_lowercase();
+                let cls = net
+                    .object(oid)
+                    .and_then(|o| net.class_def(o.class_id))
+                    .map(|c| c.name.to_lowercase())
+                    .unwrap_or_default();
+                let id_str = format!("#{}", oid.get());
+                disp.contains(q) || cls.contains(q) || id_str.contains(q)
+            })
+            .collect()
+    } else {
+        candidate_ids
+    };
+
+    let total = filtered.len();
+    let page: Vec<String> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|oid| object_summary_json(net, oid))
+        .collect();
+
+    HttpResponse::ok_json(format!(
+        "{{\"objects\":[{}],\"count\":{},\"total\":{},\"offset\":{},\"limit\":{}}}",
+        page.join(","),
+        page.len(),
+        total,
+        offset,
+        limit
+    ))
+    .with_revision_etag(ws.revision)
+}
+
+fn handle_create_object(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(class_name) = body
+        .get("class")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_CLASS",
+            "Field 'class' is required",
+        );
+    };
+    let anonymous = body
+        .get("anonymous")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let path_vec: Option<Vec<String>> = match body.get("path") {
+        Some(JsonValue::Array(arr)) => {
+            let mut segs = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return HttpResponse::error_json(
+                        400,
+                        "Bad Request",
+                        "INVALID_PATH",
+                        "Field 'path' array elements must be non-empty strings",
+                    );
+                };
+                segs.push(s.to_string());
+            }
+            if segs.is_empty() {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_PATH",
+                    "Field 'path' cannot be empty",
+                );
+            }
+            Some(segs)
+        }
+        Some(JsonValue::String(raw)) => {
+            let segs: Vec<String> = raw
+                .split('\\')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if segs.is_empty() {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_PATH",
+                    "Field 'path' cannot be empty",
+                );
+            }
+            Some(segs)
+        }
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_PATH",
+                "Field 'path' must be a string or array of strings",
+            );
+        }
+        None => None,
+    };
+    let name_opt = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !anonymous && path_vec.is_none() && name_opt.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FIELD",
+            "Provide 'name', 'path', or 'anonymous: true'",
+        );
+    }
+
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let Some(cid) = staged.class_id(class_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "CLASS_NOT_FOUND",
+            &format!("Class '{class_name}' not found"),
+        );
+    };
+
+    let created = if anonymous {
+        staged.create_data_object(cid)
+    } else if let Some(segs) = path_vec {
+        staged.resolve_or_create_path(&segs, cid)
+    } else {
+        let name = name_opt.unwrap();
+        if name.contains('\\') {
+            let segs: Vec<String> = name
+                .split('\\')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            staged.resolve_or_create_path(&segs, cid)
+        } else {
+            staged.get_or_create_item(cid, name)
+        }
+    };
+
+    match created {
+        Ok(oid) => {
+            let display = staged.display_object(oid);
+            let obj_json = object_summary_json(&staged, oid);
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Create {display}:{class_name} (#{})", oid.get());
+            let rev = match mgr.record_mutation(id, before_net, "create_object", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+            HttpResponse::created_json(format!(
+                "{{\"ok\":true,\"revision\":{},\"object_id\":{},\"object\":{},\"stats\":{}}}",
+                rev,
+                oid.get(),
+                obj_json,
+                stats_json
+            ))
+            .with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_patch_object(
+    req: &HttpRequest,
+    id: &str,
+    oid_str: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let oid = match oid_str.parse::<u64>().ok().and_then(ObjectId::new) {
+        Some(o) => o,
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_OBJECT_ID",
+                "Invalid object ID",
+            );
+        }
+    };
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let has_name = body.get("name").is_some();
+    let has_value = body.get("value").is_some();
+    if has_name == has_value {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_PATCH",
+            "Provide exactly one of 'name' (RENAME) or 'value' (_TEXT)",
+        );
+    }
+
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+    let Some(existing_obj) = before_net.object(oid) else {
+        return HttpResponse::error_json(404, "Not Found", "OBJECT_NOT_FOUND", "Object not found");
+    };
+    let old_display = before_net.display_object(oid);
+
+    let mut staged = before_net.clone();
+    if has_name {
+        let Some(new_name) = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_NAME",
+                "Field 'name' must be a non-empty string",
+            );
+        };
+        match staged.rename_object(oid, new_name) {
+            Ok(()) => {
+                let new_display = staged.display_object(oid);
+                let obj_json = object_summary_json(&staged, oid);
+                if let Some(ws) = mgr.workspaces.get_mut(id) {
+                    ws.network = staged;
+                }
+                let summary = format!("Rename #{oid} '{old_display}' -> '{new_display}'");
+                let rev = match mgr.record_mutation(id, before_net, "rename_object", summary, 0, 0)
+                {
+                    Ok(r) => r,
+                    Err(e) => return map_abrial_error(e),
+                };
+                let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+                HttpResponse::ok_json(format!(
+                    "{{\"ok\":true,\"revision\":{},\"object\":{},\"stats\":{}}}",
+                    rev, obj_json, stats_json
+                ))
+                .with_revision_etag(rev)
+            }
+            Err(e) => map_abrial_error(e),
+        }
+    } else {
+        let is_num_cls = existing_obj.class_id == before_net.nucleo().num;
+        let new_val = match body.get("value").unwrap() {
+            JsonValue::String(s) => Value::Str(s.clone()),
+            JsonValue::Number(n) if n.is_finite() => {
+                if is_num_cls || n.fract() != 0.0 {
+                    Value::num(*n)
+                } else {
+                    Value::Int(*n as i64)
+                }
+            }
+            _ => {
+                return HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "INVALID_VALUE",
+                    "Field 'value' must be a finite number or string",
+                );
+            }
+        };
+        let val_repr = new_val.format_ddl();
+        match staged.update_value_tx(oid, new_val) {
+            Ok(report) => {
+                let obj_json = object_summary_json(&staged, oid);
+                if let Some(ws) = mgr.workspaces.get_mut(id) {
+                    ws.network = staged;
+                }
+                let summary = format!("Update value #{oid} {old_display} -> {val_repr}");
+                let rev = match mgr.record_mutation(
+                    id,
+                    before_net,
+                    "update_value",
+                    summary,
+                    report.steps,
+                    report.events.len(),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return map_abrial_error(e),
+                };
+                let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+                HttpResponse::ok_json(format!(
+                    "{{\"ok\":true,\"revision\":{},\"object\":{},\"tx\":{},\"stats\":{}}}",
+                    rev,
+                    obj_json,
+                    tx_report_to_json(&report),
+                    stats_json
+                ))
+                .with_revision_etag(rev)
+            }
+            Err(e) => map_abrial_error(e),
+        }
+    }
+}
+
+fn handle_delete_object(
+    req: &HttpRequest,
+    id: &str,
+    oid_str: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let oid = match oid_str.parse::<u64>().ok().and_then(ObjectId::new) {
+        Some(o) => o,
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_OBJECT_ID",
+                "Invalid object ID",
+            );
+        }
+    };
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev, display) = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if ws.network.object(oid).is_none() {
+                return HttpResponse::error_json(
+                    404,
+                    "Not Found",
+                    "OBJECT_NOT_FOUND",
+                    "Object not found",
+                );
+            }
+            (
+                ws.network.clone(),
+                ws.revision,
+                ws.network.display_object(oid),
+            )
+        }
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    match staged.delete_object(oid) {
+        Ok(()) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Delete object #{oid} ({display})");
+            let rev = match mgr.record_mutation(id, before_net, "delete_object", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            HttpResponse::no_content().with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_clear_aspect_links(
+    req: &HttpRequest,
+    id: &str,
+    oid_str: &str,
+    link_name: &str,
+    aspect_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let oid = match oid_str.parse::<u64>().ok().and_then(ObjectId::new) {
+        Some(o) => o,
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_OBJECT_ID",
+                "Invalid object ID",
+            );
+        }
+    };
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev, display) = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if ws.network.object(oid).is_none() {
+                return HttpResponse::error_json(
+                    404,
+                    "Not Found",
+                    "OBJECT_NOT_FOUND",
+                    "Object not found",
+                );
+            }
+            (
+                ws.network.clone(),
+                ws.revision,
+                ws.network.display_object(oid),
+            )
+        }
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let Some(link_id) = staged.link_id(link_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "LINK_NOT_FOUND",
+            &format!("Link '{link_name}' not found"),
+        );
+    };
+    let Some(aspect_idx) = staged
+        .link_def(link_id)
+        .and_then(|l| l.aspect_index(aspect_name))
+    else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "ASPECT_NOT_FOUND",
+            &format!("Aspect '{aspect_name}' not found on link '{link_name}'"),
+        );
+    };
+
+    match staged.delete_aspect_links(oid, link_id, aspect_idx) {
+        Ok(deleted) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Clear {link_name}.{aspect_name} on {display} ({deleted} facts)");
+            let rev = match mgr.record_mutation(id, before_net, "clear_aspect", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+            HttpResponse::ok_json(format!(
+                "{{\"ok\":true,\"deleted\":{},\"revision\":{},\"stats\":{}}}",
+                deleted, rev, stats_json
+            ))
+            .with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_toggle_unary(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(link_name) = body
+        .get("link_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FIELD",
+            "Field 'link_name' is required",
+        );
+    };
+    let Some(obj_id) = body
+        .get("object_id")
+        .and_then(|v| v.as_u64())
+        .and_then(ObjectId::new)
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_OBJECT_ID",
+            "Valid numeric 'object_id' is required",
+        );
+    };
+
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let Some(link_id) = staged.link_id(link_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "LINK_NOT_FOUND",
+            &format!("Link '{link_name}' not found"),
+        );
+    };
+    if staged.object(obj_id).is_none() {
+        return HttpResponse::error_json(404, "Not Found", "OBJECT_NOT_FOUND", "Object not found");
+    }
+    let display = staged.display_object(obj_id);
+
+    match staged.toggle_unary_fact(link_id, obj_id) {
+        Ok(present) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Toggle {link_name}({display}) -> {present}");
+            let rev = match mgr.record_mutation(id, before_net, "toggle_unary", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+            HttpResponse::ok_json(format!(
+                "{{\"ok\":true,\"present\":{},\"revision\":{},\"stats\":{}}}",
+                present, rev, stats_json
+            ))
+            .with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_delete_schema(
+    req: &HttpRequest,
+    id: &str,
+    kind: &str,
+    name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    if !matches!(kind, "class" | "link" | "rule" | "association") {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_SCHEMA_KIND",
+            &format!("Unsupported schema kind '{kind}' (expected: class, link, rule, association)"),
+        );
+    }
+
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let res = match kind {
+        "class" => staged.delete_class(name),
+        "link" => staged.delete_link(name),
+        "rule" => staged.delete_rule(name),
+        "association" => staged.delete_association(name),
+        _ => unreachable!(),
+    };
+
+    match res {
+        Ok(()) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Delete {kind} '{name}'");
+            let rev = match mgr.record_mutation(id, before_net, "delete_schema", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+            HttpResponse::ok_json(format!(
+                "{{\"ok\":true,\"kind\":{},\"name\":{},\"revision\":{},\"stats\":{}}}",
+                json_str(kind),
+                json_str(name),
+                rev,
+                stats_json
+            ))
+            .with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_remove_isa(
+    req: &HttpRequest,
+    id: &str,
+    sub_name: &str,
+    sup_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let Some(sub_id) = staged.class_id(sub_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "CLASS_NOT_FOUND",
+            &format!("Class '{sub_name}' not found"),
+        );
+    };
+    let Some(sup_id) = staged.class_id(sup_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "CLASS_NOT_FOUND",
+            &format!("Class '{sup_name}' not found"),
+        );
+    };
+
+    match staged.remove_isa(sub_id, sup_id) {
+        Ok(()) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Remove ISA({sub_name}, {sup_name})");
+            let rev = match mgr.record_mutation(id, before_net, "remove_isa", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
+            HttpResponse::ok_json(format!(
+                "{{\"ok\":true,\"sub\":{},\"super\":{},\"revision\":{},\"stats\":{}}}",
+                json_str(sub_name),
+                json_str(sup_name),
+                rev,
+                stats_json
+            ))
+            .with_revision_etag(rev)
+        }
+        Err(e) => map_abrial_error(e),
+    }
 }
 
 fn map_abrial_error(err: AbrialError) -> HttpResponse {
@@ -1136,10 +1948,15 @@ fn map_abrial_error(err: AbrialError) -> HttpResponse {
             );
             HttpResponse::json(409, "Conflict", payload)
         }
+        AbrialError::HoldingAspectProtected { .. } => HttpResponse::error_json(
+            409,
+            "Conflict",
+            "HOLDING_ASPECT_PROTECTED",
+            &err.to_string(),
+        ),
         AbrialError::ImmutableNucleo(_)
         | AbrialError::UniqViolation { .. }
         | AbrialError::KeyViolation { .. }
-        | AbrialError::HoldingAspectProtected { .. }
         | AbrialError::IsaCycle(_) => {
             HttpResponse::error_json(409, "Conflict", "CONSTRAINT_VIOLATION", &err.to_string())
         }

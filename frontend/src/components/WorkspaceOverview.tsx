@@ -3,8 +3,10 @@ import {
   abrialApi,
   ApiError,
   DiffResponse,
+  ExportScope,
   HistoryResponse,
   LoadReport,
+  SchemaKind,
   TxTraceEvent,
   WorkspaceDetail,
 } from '../api/client';
@@ -99,9 +101,13 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     events: TxTraceEvent[];
   } | null>(null);
 
+  const [exportScope, setExportScope] = useState<ExportScope>('all');
+  const [exportedScope, setExportedScope] = useState<ExportScope | null>(null);
   const [exportedDdl, setExportedDdl] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const [schemaActionBusy, setSchemaActionBusy] = useState(false);
+  const [schemaActionMsg, setSchemaActionMsg] = useState<string | null>(null);
 
   const loadWorkspace = useCallback(async () => {
     if (!kbId) return;
@@ -141,10 +147,12 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
 
   useEffect(() => {
     setExportedDdl(null);
+    setExportedScope(null);
     setLoadReport(null);
     setDdlError(null);
     setDiffResult(null);
     setHistoryMsg(null);
+    setSchemaActionMsg(null);
     void loadWorkspace();
     void loadHistoryAndRevisions();
   }, [loadWorkspace, loadHistoryAndRevisions, refreshKey]);
@@ -229,13 +237,35 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     }
   };
 
+  const handleDeleteSchema = async (kind: SchemaKind, name: string) => {
+    if (!kbId) return;
+    setSchemaActionBusy(true);
+    setError(null);
+    setSchemaActionMsg(null);
+    try {
+      const res = await abrialApi.deleteSchemaItem(kbId, kind, name, detail?.revision);
+      setSchemaActionMsg(`Deleted ${res.kind} '${res.name}' (rev #${res.revision}).`);
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(`${err.code}: ${err.message}`);
+      } else {
+        setError(err instanceof Error ? err.message : `Failed to delete ${kind} '${name}'`);
+      }
+    } finally {
+      setSchemaActionBusy(false);
+    }
+  };
+
   const handleExport = async () => {
     if (!kbId) return;
     setIsExporting(true);
     setCopyMessage(null);
     try {
-      const res = await abrialApi.exportDdl(kbId);
+      const res = await abrialApi.exportDdl(kbId, exportScope);
       setExportedDdl(res.ddl);
+      setExportedScope(exportScope);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Export failed');
     } finally {
@@ -258,22 +288,25 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     setIsExporting(true);
     setCopyMessage(null);
     try {
-      let ddlText = exportedDdl;
+      let ddlText = exportedScope === exportScope ? exportedDdl : null;
       if (ddlText === null) {
-        const res = await abrialApi.exportDdl(kbId);
+        const res = await abrialApi.exportDdl(kbId, exportScope);
         ddlText = res.ddl;
         setExportedDdl(ddlText);
+        setExportedScope(exportScope);
       }
+      const suffix = exportScope === 'all' ? '' : `-${exportScope}`;
+      const filename = `${kbId}${suffix}.ab`;
       const blob = new Blob([ddlText], { type: 'text/plain;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `${kbId}.ab`;
+      anchor.download = filename;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      setCopyMessage(`Downloaded ${kbId}.ab`);
+      setCopyMessage(`Downloaded ${filename}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Download failed');
     } finally {
@@ -326,6 +359,11 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
       )}
 
       {error && <div className="error inline-alert">{error}</div>}
+      {schemaActionMsg && (
+        <div className="success-box inline-alert" role="status">
+          {schemaActionMsg}
+        </div>
+      )}
 
       <div className="stats-grid">
         <div className="stat-card">
@@ -426,6 +464,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                     <th>ISA Parents</th>
                     <th>GENLK</th>
                     <th>Scope</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -457,6 +496,21 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                           {cls.is_nucleo ? 'Nucleo' : 'User'}
                         </span>
                       </td>
+                      <td>
+                        {!cls.is_nucleo ? (
+                          <button
+                            type="button"
+                            className="mini-icon-btn danger"
+                            aria-label={`Delete class ${cls.name}`}
+                            disabled={schemaActionBusy}
+                            onClick={() => void handleDeleteSchema('class', cls.name)}
+                          >
+                            ×
+                          </button>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -479,6 +533,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                     <th>Arity</th>
                     <th>Aspects (Name : Form)</th>
                     <th>Keys</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -516,6 +571,21 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                           <span className="muted">—</span>
                         )}
                       </td>
+                      <td>
+                        {!link.is_nucleo ? (
+                          <button
+                            type="button"
+                            className="mini-icon-btn danger"
+                            aria-label={`Delete link ${link.name}`}
+                            disabled={schemaActionBusy}
+                            onClick={() => void handleDeleteSchema('link', link.name)}
+                          >
+                            ×
+                          </button>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -533,8 +603,19 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
               ) : (
                 <ul className="compact-list">
                   {detail.associations.map((vr) => (
-                    <li key={vr.link_id}>
-                      <code>{vr.link_name}</code> — {vr.clause_count} Horn clause(s)
+                    <li key={vr.link_id} className="schema-list-row">
+                      <span>
+                        <code>{vr.link_name}</code> — {vr.clause_count} Horn clause(s)
+                      </span>
+                      <button
+                        type="button"
+                        className="mini-icon-btn danger"
+                        aria-label={`Delete association ${vr.link_name}`}
+                        disabled={schemaActionBusy}
+                        onClick={() => void handleDeleteSchema('association', vr.link_name)}
+                      >
+                        ×
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -547,9 +628,22 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
               ) : (
                 <ul className="compact-list">
                   {detail.rules.map((rule) => (
-                    <li key={rule.id}>
-                      <code>{rule.name}</code> — {rule.lhs_count} LHS atom(s),{' '}
-                      {rule.alternatives_count} RHS branch(es)
+                    <li key={rule.id} className="schema-list-row">
+                      <span>
+                        <code>{rule.name}</code> — {rule.lhs_count} LHS atom(s),{' '}
+                        {rule.alternatives_count} RHS branch(es)
+                      </span>
+                      {!rule.is_nucleo && (
+                        <button
+                          type="button"
+                          className="mini-icon-btn danger"
+                          aria-label={`Delete rule ${rule.name}`}
+                          disabled={schemaActionBusy}
+                          onClick={() => void handleDeleteSchema('rule', rule.name)}
+                        >
+                          ×
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -790,6 +884,17 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
           <div className="section-toolbar">
             <h3>Canonical .AB Export</h3>
             <div className="pill-actions">
+              <select
+                aria-label="Export DDL scope"
+                value={exportScope}
+                onChange={(e) => setExportScope(e.target.value as ExportScope)}
+              >
+                <option value="all">All (.AB)</option>
+                <option value="struct">Struct only</option>
+                <option value="data">Data only</option>
+                <option value="classes">Classes only</option>
+                <option value="links">Links only</option>
+              </select>
               <button type="button" onClick={handleExport} disabled={isExporting}>
                 {isExporting ? 'Exporting...' : 'Generate .AB Export'}
               </button>

@@ -101,6 +101,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   const [navDetail, setNavDetail] = useState<NavObjectResponse | null>(null);
   const [navLoading, setNavLoading] = useState(false);
   const [navError, setNavError] = useState<string | null>(null);
+  const [includeEmptyAspects, setIncludeEmptyAspects] = useState(false);
+  const includeEmptyRef = useRef(false);
+  const [editObjectText, setEditObjectText] = useState('');
 
   const [quickFactExpr, setQuickFactExpr] = useState('');
   const [navActionBusy, setNavActionBusy] = useState(false);
@@ -125,7 +128,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     highlightedFacts.size > 0 || highlightedObjects.size > 0;
 
   const inspectObject = useCallback(
-    async (objectId: number, fallbackNode?: GraphNode) => {
+    async (objectId: number, fallbackNode?: GraphNode, emptyOverride?: boolean) => {
       if (!kbId) return;
       if (fallbackNode) {
         setSelectedNode(fallbackNode);
@@ -133,9 +136,17 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       setNavLoading(true);
       setNavError(null);
       setNavActionMsg(null);
+      const showEmpty = emptyOverride ?? includeEmptyRef.current;
       try {
-        const nav = await abrialApi.navigateObject(kbId, objectId, includeNucleo);
+        const nav = await abrialApi.navigateObject(kbId, objectId, includeNucleo, showEmpty);
         setNavDetail(nav);
+        if (nav.value !== undefined && nav.value !== null) {
+          setEditObjectText(String(nav.value));
+        } else if (nav.name) {
+          setEditObjectText(nav.name);
+        } else {
+          setEditObjectText(nav.display);
+        }
       } catch (err) {
         setNavDetail(null);
         setNavError(err instanceof Error ? err.message : 'Failed to inspect object aspects');
@@ -185,6 +196,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     setNavDetail(null);
     setNavError(null);
     setNavActionMsg(null);
+    setIncludeEmptyAspects(false);
+    includeEmptyRef.current = false;
+    setEditObjectText('');
   }, [kbId]);
 
   useEffect(() => {
@@ -285,6 +299,108 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         setNavError(`${err.code}: ${err.message}`);
       } else {
         setNavError(err instanceof Error ? err.message : 'Assert failed');
+      }
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const handlePatchObject = async (e: React.FormEvent, isValueObj: boolean) => {
+    e.preventDefault();
+    if (!kbId || !navDetail) return;
+    const raw = editObjectText.trim();
+    if (!raw && navDetail.class_name !== 'STR') return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    try {
+      let payload: { name?: string; value?: string | number };
+      if (isValueObj) {
+        if (navDetail.class_name === 'INT' || navDetail.class_name === 'NUM') {
+          const parsed = Number(raw);
+          if (!raw || !Number.isFinite(parsed)) {
+            setNavError(`Value for ${navDetail.class_name} must be a valid finite number.`);
+            setNavActionBusy(false);
+            return;
+          }
+          payload = { value: parsed };
+        } else {
+          payload = { value: editObjectText };
+        }
+      } else {
+        payload = { name: raw };
+      }
+      const res = await abrialApi.updateObject(kbId, navDetail.object_id, payload, currentRevision);
+      if (focusObjectId === navDetail.object_id) {
+        setFocusLabel(res.object.display);
+      }
+      const stepNote = res.tx ? ` (${res.tx.steps} rule steps)` : '';
+      setNavActionMsg(
+        isValueObj
+          ? `Updated value to ${res.object.display}${stepNote}.`
+          : `Renamed object to ${res.object.display}.`,
+      );
+      onWorkspaceMutated?.();
+      await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setNavError(`${err.code}: ${err.message}`);
+      } else {
+        setNavError(err instanceof Error ? err.message : 'Failed to update object');
+      }
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const handleDeleteObject = async () => {
+    if (!kbId || !navDetail) return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    const deletedId = navDetail.object_id;
+    try {
+      await abrialApi.deleteObject(kbId, deletedId, currentRevision);
+      if (focusObjectId === deletedId) {
+        setFocusObjectId(null);
+        setFocusLabel('');
+      }
+      setSelectedNode(null);
+      setNavDetail(null);
+      onWorkspaceMutated?.();
+      await fetchGraph();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setNavError(`${err.code}: ${err.message}`);
+      } else {
+        setNavError(err instanceof Error ? err.message : 'Failed to delete object');
+      }
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const handleClearAspect = async (linkName: string, aspectName: string) => {
+    if (!kbId || !navDetail) return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    try {
+      const res = await abrialApi.clearAspectLinks(
+        kbId,
+        navDetail.object_id,
+        linkName,
+        aspectName,
+        currentRevision,
+      );
+      setNavActionMsg(`Cleared ${linkName}.${aspectName} (${res.deleted} fact(s)).`);
+      onWorkspaceMutated?.();
+      await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setNavError(`${err.code}: ${err.message}`);
+      } else {
+        setNavError(err instanceof Error ? err.message : 'Failed to clear aspect');
       }
     } finally {
       setNavActionBusy(false);
@@ -824,187 +940,296 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
           ) : navError && !navDetail ? (
             <div className="error inline-alert">{navError}</div>
           ) : navDetail ? (
-            <div className="nav-detail">
-              <div className="nav-detail-header">
-                <div>
-                  <strong>{navDetail.display}</strong>
-                  <div className="muted">
-                    OID #{navDetail.object_id} · Class <code>{navDetail.class_name}</code>
-                  </div>
-                </div>
-                {navDetail.is_nucleo && <span className="tag nucleo-tag">Nucleo</span>}
-              </div>
+            (() => {
+              const isSchemaDescriptor = ['CLASS', 'LINK', 'SLOT', 'RULE'].includes(
+                navDetail.class_name,
+              );
+              const isValueObj =
+                navDetail.categ === 'VALUE' ||
+                (navDetail.value !== undefined && navDetail.value !== null) ||
+                (navDetail.categ === undefined && selectedNode?.kind === 'value');
+              const isEditableName =
+                !navDetail.is_nucleo &&
+                !isSchemaDescriptor &&
+                !isValueObj &&
+                navDetail.categ !== 'DATA' &&
+                navDetail.name !== null;
+              const isEditableValue = !navDetail.is_nucleo && isValueObj;
+              const isDeletableObject = !navDetail.is_nucleo && !isSchemaDescriptor;
 
-              <div className="nav-quick-actions">
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => {
-                    setFocusObjectId(navDetail.object_id);
-                    setFocusLabel(navDetail.display);
-                    setHops(1);
-                  }}
-                >
-                  Focus Ego (1h)
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => {
-                    setFocusObjectId(navDetail.object_id);
-                    setFocusLabel(navDetail.display);
-                    setHops(2);
-                  }}
-                >
-                  Focus Ego (2h)
-                </button>
-              </div>
-
-              {navError && <div className="error inline-alert">{navError}</div>}
-              {navActionMsg && (
-                <div className="success-box" role="status">
-                  {navActionMsg}
-                </div>
-              )}
-
-              {navDetail.aspects.length === 0 ? (
-                <p className="muted">No non-empty aspects for this object under current filter.</p>
-              ) : (
-                <div className="aspect-group-list">
-                  {navDetail.aspects.map((grp) => (
-                    <div
-                      key={`${grp.summary.link_id}-${grp.summary.aspect_idx}`}
-                      className="aspect-group-card"
-                    >
-                      <div className="aspect-group-title">
-                        <code>
-                          {grp.summary.link_name}.{grp.summary.aspect_name}
-                        </code>
-                        <span>
-                          {grp.summary.is_virtual && <span className="tag">VIRT</span>}{' '}
-                          <span className="tag">
-                            {grp.summary.aspect_type} ({grp.summary.count})
-                          </span>
-                        </span>
+              return (
+                <div className="nav-detail">
+                  <div className="nav-detail-header">
+                    <div>
+                      <strong>{navDetail.display}</strong>
+                      <div className="muted">
+                        OID #{navDetail.object_id} · Class <code>{navDetail.class_name}</code>
+                        {navDetail.categ ? ` · ${navDetail.categ}` : ''}
                       </div>
-                      <ul className="nav-fact-list">
-                        {grp.facts.map((fact, factIdx) => {
-                          const isVirt = Boolean(fact.is_virtual || grp.summary.is_virtual);
-                          return (
-                            <li
-                              key={isVirt ? `virt-${grp.summary.link_id}-${factIdx}` : fact.id}
-                              className="nav-fact-row"
-                            >
-                              <span className="nav-fact-expr">
-                                <span className="muted">{isVirt ? 'VIRT' : `#${fact.id}`}</span>{' '}
-                                <code>{fact.relation}</code>(
-                                {fact.args.map((arg, idx) => (
-                                  <React.Fragment key={`${fact.id}-${factIdx}-${idx}`}>
-                                    {idx > 0 ? ', ' : ''}
-                                    {arg.object_id > 0 ? (
-                                      <button
-                                        type="button"
-                                        className="link-chip"
-                                        onClick={() =>
-                                          void inspectObject(arg.object_id, {
-                                            id: `obj:${arg.object_id}`,
-                                            object_id: arg.object_id,
-                                            kind: 'object',
-                                            label: arg.display,
-                                            class_name: arg.class_name,
-                                            categ: null,
-                                            is_nucleo: false,
-                                          })
-                                        }
-                                      >
-                                        {arg.display}
-                                      </button>
-                                    ) : (
-                                      <code>{arg.display}</code>
-                                    )}
-                                  </React.Fragment>
-                                ))}
-                                )
+                    </div>
+                    {navDetail.is_nucleo && <span className="tag nucleo-tag">Nucleo</span>}
+                  </div>
+
+                  <div className="nav-quick-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        setFocusObjectId(navDetail.object_id);
+                        setFocusLabel(navDetail.display);
+                        setHops(1);
+                      }}
+                    >
+                      Focus Ego (1h)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        setFocusObjectId(navDetail.object_id);
+                        setFocusLabel(navDetail.display);
+                        setHops(2);
+                      }}
+                    >
+                      Focus Ego (2h)
+                    </button>
+                    {isDeletableObject && (
+                      <button
+                        type="button"
+                        className="btn-ghost danger-text"
+                        aria-label="Delete selected object"
+                        disabled={navActionBusy}
+                        onClick={() => void handleDeleteObject()}
+                      >
+                        Delete Object
+                      </button>
+                    )}
+                  </div>
+
+                  {(isEditableName || isEditableValue) && (
+                    <form
+                      onSubmit={(e) => void handlePatchObject(e, isEditableValue)}
+                      className="nav-edit-form"
+                    >
+                      <input
+                        type="text"
+                        aria-label={isEditableValue ? 'Edit scalar value' : 'Rename object'}
+                        value={editObjectText}
+                        onChange={(e) => setEditObjectText(e.target.value)}
+                        placeholder={isEditableValue ? 'New scalar value...' : 'New object name...'}
+                        className="compact-input"
+                      />
+                      <button
+                        type="submit"
+                        className="btn-ghost"
+                        disabled={
+                          navActionBusy ||
+                          (!editObjectText.trim() && navDetail.class_name !== 'STR')
+                        }
+                      >
+                        {isEditableValue ? 'Update Value' : 'Rename'}
+                      </button>
+                    </form>
+                  )}
+
+                  <label className="checkbox-label nav-empty-toggle">
+                    <input
+                      type="checkbox"
+                      aria-label="Show empty aspects (FORALLASP)"
+                      checked={includeEmptyAspects}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setIncludeEmptyAspects(next);
+                        includeEmptyRef.current = next;
+                        void inspectObject(navDetail.object_id, undefined, next);
+                      }}
+                    />
+                    Show empty aspects (FORALLASP)
+                  </label>
+
+                  {navError && <div className="error inline-alert">{navError}</div>}
+                  {navActionMsg && (
+                    <div className="success-box" role="status">
+                      {navActionMsg}
+                    </div>
+                  )}
+
+                  {navDetail.aspects.length === 0 ? (
+                    <p className="muted">
+                      {includeEmptyAspects
+                        ? 'No applicable aspects for this object under current filter.'
+                        : 'No non-empty aspects for this object under current filter.'}
+                    </p>
+                  ) : (
+                    <div className="aspect-group-list">
+                      {navDetail.aspects.map((grp) => (
+                        <div
+                          key={`${grp.summary.link_id}-${grp.summary.aspect_idx}`}
+                          className="aspect-group-card"
+                        >
+                          <div className="aspect-group-title">
+                            <code>
+                              {grp.summary.link_name}.{grp.summary.aspect_name}
+                            </code>
+                            <span className="aspect-title-badges">
+                              {grp.summary.is_virtual && <span className="tag">VIRT</span>}{' '}
+                              <span className="tag">
+                                {grp.summary.aspect_type} ({grp.summary.count})
                               </span>
-                              <span className="nav-fact-controls">
-                                {!isVirt && grp.summary.aspect_type === 'LIST' && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="mini-icon-btn"
-                                      aria-label={`Move fact #${fact.id} up`}
-                                      disabled={navActionBusy || factIdx === 0}
-                                      onClick={() =>
-                                        void handleMoveList(
-                                          grp.summary.link_name,
-                                          grp.summary.aspect_name,
-                                          fact.id,
-                                          factIdx - 1,
-                                        )
-                                      }
-                                    >
-                                      ↑
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="mini-icon-btn"
-                                      aria-label={`Move fact #${fact.id} down`}
-                                      disabled={navActionBusy || factIdx === grp.facts.length - 1}
-                                      onClick={() =>
-                                        void handleMoveList(
-                                          grp.summary.link_name,
-                                          grp.summary.aspect_name,
-                                          fact.id,
-                                          factIdx + 1,
-                                        )
-                                      }
-                                    >
-                                      ↓
-                                    </button>
-                                  </>
-                                )}
-                                {!isVirt && !fact.is_nucleo && (
+                              {!grp.summary.is_virtual &&
+                                !navDetail.is_nucleo &&
+                                grp.summary.count > 0 && (
                                   <button
                                     type="button"
                                     className="mini-icon-btn danger"
-                                    aria-label={`Retract fact #${fact.id}`}
+                                    aria-label={`Clear aspect ${grp.summary.link_name}.${grp.summary.aspect_name}`}
                                     disabled={navActionBusy}
-                                    onClick={() => void handleRetractFact(fact.id)}
+                                    onClick={() =>
+                                      void handleClearAspect(
+                                        grp.summary.link_name,
+                                        grp.summary.aspect_name,
+                                      )
+                                    }
                                   >
-                                    ×
+                                    Clear
                                   </button>
                                 )}
-                              </span>
-                            </li>
-                          );
-                        })}
-                      </ul>
+                            </span>
+                          </div>
+                          {grp.facts.length === 0 ? (
+                            <p className="muted empty-aspect-hint">No facts in this aspect.</p>
+                          ) : (
+                            <ul className="nav-fact-list">
+                              {grp.facts.map((fact, factIdx) => {
+                                const isVirt = Boolean(
+                                  fact.is_virtual || grp.summary.is_virtual,
+                                );
+                                return (
+                                  <li
+                                    key={
+                                      isVirt
+                                        ? `virt-${grp.summary.link_id}-${factIdx}`
+                                        : fact.id
+                                    }
+                                    className="nav-fact-row"
+                                  >
+                                    <span className="nav-fact-expr">
+                                      <span className="muted">
+                                        {isVirt ? 'VIRT' : `#${fact.id}`}
+                                      </span>{' '}
+                                      <code>{fact.relation}</code>(
+                                      {fact.args.map((arg, idx) => (
+                                        <React.Fragment key={`${fact.id}-${factIdx}-${idx}`}>
+                                          {idx > 0 ? ', ' : ''}
+                                          {arg.object_id > 0 ? (
+                                            <button
+                                              type="button"
+                                              className="link-chip"
+                                              onClick={() =>
+                                                void inspectObject(arg.object_id, {
+                                                  id: `obj:${arg.object_id}`,
+                                                  object_id: arg.object_id,
+                                                  kind: 'object',
+                                                  label: arg.display,
+                                                  class_name: arg.class_name,
+                                                  categ: null,
+                                                  is_nucleo: false,
+                                                })
+                                              }
+                                            >
+                                              {arg.display}
+                                            </button>
+                                          ) : (
+                                            <code>{arg.display}</code>
+                                          )}
+                                        </React.Fragment>
+                                      ))}
+                                      )
+                                    </span>
+                                    <span className="nav-fact-controls">
+                                      {!isVirt && grp.summary.aspect_type === 'LIST' && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            className="mini-icon-btn"
+                                            aria-label={`Move fact #${fact.id} up`}
+                                            disabled={navActionBusy || factIdx === 0}
+                                            onClick={() =>
+                                              void handleMoveList(
+                                                grp.summary.link_name,
+                                                grp.summary.aspect_name,
+                                                fact.id,
+                                                factIdx - 1,
+                                              )
+                                            }
+                                          >
+                                            ↑
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="mini-icon-btn"
+                                            aria-label={`Move fact #${fact.id} down`}
+                                            disabled={
+                                              navActionBusy || factIdx === grp.facts.length - 1
+                                            }
+                                            onClick={() =>
+                                              void handleMoveList(
+                                                grp.summary.link_name,
+                                                grp.summary.aspect_name,
+                                                fact.id,
+                                                factIdx + 1,
+                                              )
+                                            }
+                                          >
+                                            ↓
+                                          </button>
+                                        </>
+                                      )}
+                                      {!isVirt && !fact.is_nucleo && (
+                                        <button
+                                          type="button"
+                                          className="mini-icon-btn danger"
+                                          aria-label={`Retract fact #${fact.id}`}
+                                          disabled={navActionBusy}
+                                          onClick={() => void handleRetractFact(fact.id)}
+                                        >
+                                          ×
+                                        </button>
+                                      )}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
+                  )}
 
-              <form onSubmit={handleQuickAssert} className="nav-assert-form">
-                <label className="nav-assert-label">
-                  Quick Assert Fact
-                  <input
-                    type="text"
-                    aria-label="Quick assert fact for selected object"
-                    value={quickFactExpr}
-                    onChange={(e) => setQuickFactExpr(e.target.value)}
-                    placeholder={`e.g. Rel(${navDetail.display}, ...)`}
-                    className="compact-input"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className="btn-ghost"
-                  disabled={navActionBusy || !quickFactExpr.trim()}
-                >
-                  + Assert
-                </button>
-              </form>
-            </div>
+                  <form onSubmit={handleQuickAssert} className="nav-assert-form">
+                    <label className="nav-assert-label">
+                      Quick Assert Fact
+                      <input
+                        type="text"
+                        aria-label="Quick assert fact for selected object"
+                        value={quickFactExpr}
+                        onChange={(e) => setQuickFactExpr(e.target.value)}
+                        placeholder={`e.g. Rel(${navDetail.display}, ...)`}
+                        className="compact-input"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      className="btn-ghost"
+                      disabled={navActionBusy || !quickFactExpr.trim()}
+                    >
+                      + Assert
+                    </button>
+                  </form>
+                </div>
+              );
+            })()
           ) : null}
         </aside>
       </div>
