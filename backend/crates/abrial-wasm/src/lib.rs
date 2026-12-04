@@ -9,15 +9,16 @@
 //!   `abrial_dealloc(ptr, len)`.
 
 use abrial_core::json::{
-    analysis_report_to_json, crdt_sync_report_to_json, hypertable_page_to_json,
-    impact_report_to_json, intervention_report_to_json, json_str, load_report_to_json,
-    ltl_report_to_json, matrix2d_to_json, nl_compile_report_to_json, parse_crdt_op_json,
+    analysis_report_to_json, anchor_impact_report_to_json, crdt_sync_report_to_json,
+    hypertable_page_to_json, impact_report_to_json, intervention_report_to_json, json_str,
+    load_report_to_json, ltl_report_to_json, matrix2d_to_json, matrix_graph_projection_to_json,
+    matrix_verify_report_to_json, nl_compile_report_to_json, parse_crdt_op_json,
     query_plan_to_json, query_result_to_json, rca_report_to_json, semantic_hit_to_json,
     stats_to_json, test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
     export_ddl, export_ukif, import_ukif, load_ddl, parse_json, CrdtReplica, FactId,
-    HypertableQuery, JsonValue, LtlFormula, Network, NucleoConfig, QueryOptions,
+    HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network, NucleoConfig, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::BTreeMap;
@@ -661,6 +662,100 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("CRDT_ERROR", &e.to_string()),
             }
         }
+        "matrix_graph_project" => {
+            let Some(row_class) = req.get("row_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_ROW_CLASS", "Field 'row_class' is required");
+            };
+            let Some(col_class) = req.get("col_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_COL_CLASS", "Field 'col_class' is required");
+            };
+            let include_derived = req
+                .get("include_derived")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let hide_empty_axes = req
+                .get("hide_empty_axes")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let filter = MatrixGraphFilter {
+                row_class: row_class.to_string(),
+                col_class: col_class.to_string(),
+                include_derived,
+                hide_empty_axes,
+                ..MatrixGraphFilter::default()
+            };
+            match net.project_matrix_graph(&filter) {
+                Ok(proj) => format!(
+                    "{{\"ok\":true,\"projection\":{}}}",
+                    matrix_graph_projection_to_json(&proj)
+                ),
+                Err(e) => err_json("MATRIX_GRAPH_ERROR", &e.to_string()),
+            }
+        }
+        "matrix_graph_verify" => {
+            let Some(row_class) = req.get("row_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_ROW_CLASS", "Field 'row_class' is required");
+            };
+            let Some(col_class) = req.get("col_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_COL_CLASS", "Field 'col_class' is required");
+            };
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let filter = MatrixGraphFilter {
+                row_class: row_class.to_string(),
+                col_class: col_class.to_string(),
+                include_derived: req
+                    .get("include_derived")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                ..MatrixGraphFilter::default()
+            };
+            match net.project_matrix_graph(&filter) {
+                Ok(proj) => {
+                    let rep = net.verify_matrix_graph(&proj);
+                    format!(
+                        "{{\"ok\":true,\"report\":{}}}",
+                        matrix_verify_report_to_json(&rep)
+                    )
+                }
+                Err(e) => err_json("MATRIX_GRAPH_ERROR", &e.to_string()),
+            }
+        }
+        "matrix_graph_impact" => {
+            let Some(row_class) = req.get("row_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_ROW_CLASS", "Field 'row_class' is required");
+            };
+            let Some(col_class) = req.get("col_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_COL_CLASS", "Field 'col_class' is required");
+            };
+            let Some(file) = req.get("file").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_FILE", "Field 'file' is required");
+            };
+            let anchor = req.get("anchor").and_then(JsonValue::as_str);
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let filter = MatrixGraphFilter {
+                row_class: row_class.to_string(),
+                col_class: col_class.to_string(),
+                include_derived: true,
+                ..MatrixGraphFilter::default()
+            };
+            match net.analyze_anchor_impact(&filter, file, anchor, None, false) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    anchor_impact_report_to_json(&rep)
+                ),
+                Err(e) => err_json("MATRIX_GRAPH_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -751,5 +846,17 @@ mod tests {
             }"#,
         );
         assert!(neuro.contains("\"D1\""), "neuro out: {neuro}");
+
+        // 5. Stage 10 WASM ops: matrix_graph_project & matrix_graph_verify
+        let mg = exec_json_str(
+            r#"{
+              "op": "matrix_graph_verify",
+              "ddl": "Comp:CLASS()\nA:Comp\nB:Comp\nC:Comp\nStep:LINK(From:{&Comp}, To:{&Comp}, Status:[STR])\nRoute:LINK(From(X):{&Comp}, To(Y):{&Comp})\nStep(A, B, \"measured_pass\")\nStep(B, C, \"human_verified\")\nRoute(X, Y) :- Step(X, Y, S).\nRoute(X, Z) :- Step(X, Y, S), Route(Y, Z).",
+              "row_class": "Comp",
+              "col_class": "Comp",
+              "include_derived": true
+            }"#,
+        );
+        assert!(mg.contains("\"all_ok\":true"), "matrix_graph_verify: {mg}");
     }
 }

@@ -3,13 +3,13 @@ mod lsp;
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
-    analysis_report_to_json, impact_report_to_json, json_str, load_report_to_json,
-    query_plan_to_json, query_result_to_json, stats_to_json, test_suite_report_to_json,
-    ukif_import_report_to_json,
+    analysis_report_to_json, coverage_denominator_to_json, impact_report_to_json, json_str,
+    load_report_to_json, matrix_verify_report_to_json, query_plan_to_json, query_result_to_json,
+    stats_to_json, test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
     export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, DerivationNode,
-    Network, NucleoConfig, QueryOptions,
+    MatrixGraphFilter, Network, NucleoConfig, QueryOptions,
 };
 use std::collections::HashMap;
 use std::env;
@@ -46,6 +46,8 @@ COMMANDS:
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
       Import and verify a UKIF v1.0 JSON file (optionally exporting canonical .AB DDL).
+  matrix check <file.ab> [--row-class=Cls] [--col-class=Cls] [--no-derived] [--json]
+      Verify Graph-Matrix reversibility (edges<->cells), anchor uniqueness, paths, and denominators.
   lsp
       Start a JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio for .AB files.
   macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
@@ -228,6 +230,31 @@ fn main() -> ExitCode {
                         "unknown ukif subcommand '{other}' (expected 'export' or 'import')"
                     )),
                 }
+            }
+        }
+        "matrix" => {
+            let row_flag = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--row-class="))
+                .map(str::to_string);
+            let col_flag = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--col-class="))
+                .map(str::to_string);
+            if rest.len() != 2 || rest[0] != "check" {
+                Err(
+                    "usage: abrial matrix check <file.ab> [--row-class=Cls] [--col-class=Cls] [--no-derived] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_matrix_check(
+                    config,
+                    PathBuf::from(&rest[1]),
+                    row_flag,
+                    col_flag,
+                    !has_flag("--no-derived"),
+                    has_flag("--json"),
+                )
             }
         }
         "lsp" => lsp::run_stdio_lsp(config),
@@ -977,5 +1004,86 @@ fn cmd_test(
         Err(format!("{} embedded test(s) failed", suite.failed))
     } else {
         Ok(())
+    }
+}
+
+fn cmd_matrix_check(
+    config: NucleoConfig,
+    file: PathBuf,
+    row_class: Option<String>,
+    col_class: Option<String>,
+    include_derived: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let mut user_classes: Vec<String> = net
+        .classes()
+        .filter(|c| !c.is_nucleo)
+        .map(|c| c.name.clone())
+        .collect();
+    user_classes.sort();
+
+    let rc = row_class
+        .or_else(|| user_classes.first().cloned())
+        .ok_or_else(|| "no user classes found in .AB file".to_string())?;
+    let cc = col_class.unwrap_or_else(|| rc.clone());
+
+    let proj = net
+        .project_matrix_graph(&MatrixGraphFilter {
+            row_class: rc,
+            col_class: cc,
+            include_derived,
+            ..MatrixGraphFilter::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let verify = net.verify_matrix_graph(&proj);
+
+    if json {
+        println!(
+            "{{\"file\":{},\"row_class\":{},\"col_class\":{},\"denominator\":{},\"verify\":{}}}",
+            json_str(&file.display().to_string()),
+            json_str(&proj.row_class),
+            json_str(&proj.col_class),
+            coverage_denominator_to_json(&proj.denominator),
+            matrix_verify_report_to_json(&verify)
+        );
+    } else {
+        println!(
+            "Graph-Matrix check for '{}' ({} x {}): {}",
+            file.display(),
+            proj.row_class,
+            proj.col_class,
+            if verify.all_ok { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "  Edges: {} total ({} direct, {} derived) | Coverage: {}",
+            proj.denominator.discovered,
+            proj.denominator.direct_count,
+            proj.denominator.derived_count,
+            proj.denominator.coverage_summary
+        );
+        println!(
+            "  Gates: reversible={} unique_ids={} unique_anchors={} paths_ok={} indep_review={}",
+            verify.reversible_ok,
+            verify.unique_ids_ok,
+            verify.unique_anchors_ok,
+            verify.paths_compatible_ok,
+            verify.independent_review_ok
+        );
+        for w in &verify.warnings {
+            println!("  [WARN] {w}");
+        }
+        for e in &verify.errors {
+            println!("  [ERR]  {e}");
+        }
+    }
+
+    if verify.all_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "Graph-Matrix verification failed ({} error(s))",
+            verify.errors.len()
+        ))
     }
 }

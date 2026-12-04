@@ -6,6 +6,10 @@ use crate::ddl::LoadReport;
 use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::Value;
+use crate::matrix_graph::{
+    AnchorImpactReport, CoverageDenominator, MatrixGraphEdge, MatrixGraphProjection,
+    MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport, SourceAnchor,
+};
 use crate::merge::{MergeConflict, MergeReport};
 use crate::nav::{AspectSummary, NavVirtualTuple};
 use crate::neuro::{EmbeddingRecord, NlCompileReport, NlExampleOutcome, SemanticHit};
@@ -1567,4 +1571,173 @@ pub fn parse_crdt_op_json(v: &JsonValue) -> Result<CrdtOp, String> {
         lamport_clock,
         kind,
     })
+}
+
+// =============================================================================
+// Stage 10: Graph-Matrix Specification & Evidence Workbench JSON
+// =============================================================================
+
+pub fn source_anchor_to_json(a: &SourceAnchor) -> String {
+    format!(
+        "{{\"file\":{},\"anchor\":{},\"version\":{},\"content_hash\":{},\"note\":{}}}",
+        json_str(&a.file),
+        json_str(&a.anchor),
+        json_str(&a.version),
+        json_opt_str(a.content_hash.as_deref()),
+        json_opt_str(a.note.as_deref())
+    )
+}
+
+pub fn matrix_graph_edge_to_json(e: &MatrixGraphEdge) -> String {
+    let via: Vec<String> = e.via.iter().map(|s| json_str(s)).collect();
+    let via_edges: Vec<String> = e.via_edges.iter().map(|s| json_str(s)).collect();
+    let sources: Vec<String> = e.sources.iter().map(source_anchor_to_json).collect();
+    let pwarns: Vec<String> = e.path_warnings.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"id\":{},\"fact_id\":{},\"from_id\":{},\"from_label\":{},\"to_id\":{},\"to_label\":{},\"relation\":{},\"action\":{},\"kind\":{},\"status\":{},\"scope_edition\":{},\"scope_version\":{},\"role\":{},\"condition\":{},\"author\":{},\"reviewer\":{},\"via\":[{}],\"via_edges\":[{}],\"sources\":[{}],\"observation\":{},\"confidence\":{},\"position\":{},\"path_warnings\":[{}]}}",
+        json_str(&e.id),
+        json_opt_u64(e.fact_id),
+        e.from_id,
+        json_str(&e.from_label),
+        e.to_id,
+        json_str(&e.to_label),
+        json_str(&e.relation),
+        json_str(&e.action),
+        json_str(e.kind.as_str()),
+        json_str(e.status.as_str()),
+        json_opt_str(e.scope_edition.as_deref()),
+        json_opt_str(e.scope_version.as_deref()),
+        json_opt_str(e.role.as_deref()),
+        json_opt_str(e.condition.as_deref()),
+        json_opt_str(e.author.as_deref()),
+        json_opt_str(e.reviewer.as_deref()),
+        via.join(","),
+        via_edges.join(","),
+        sources.join(","),
+        json_opt_str(e.observation.as_deref()),
+        json_f64(e.confidence),
+        e.position,
+        pwarns.join(",")
+    )
+}
+
+pub fn coverage_denominator_to_json(d: &CoverageDenominator) -> String {
+    format!(
+        "{{\"in_scope\":{},\"discovered\":{},\"direct_count\":{},\"derived_count\":{},\"planned\":{},\"executed\":{},\"measured\":{},\"passed\":{},\"failed\":{},\"unmeasured\":{},\"stale\":{},\"mentioned\":{},\"human_verified\":{},\"coverage_summary\":{}}}",
+        d.in_scope,
+        d.discovered,
+        d.direct_count,
+        d.derived_count,
+        d.planned,
+        d.executed,
+        d.measured,
+        d.passed,
+        d.failed,
+        d.unmeasured,
+        d.stale,
+        d.mentioned,
+        d.human_verified,
+        json_str(&d.coverage_summary)
+    )
+}
+
+pub fn matrix_graph_projection_to_json(p: &MatrixGraphProjection) -> String {
+    let rows: Vec<String> = p.rows.iter().map(matrix_axis_item_to_json).collect();
+    let cols: Vec<String> = p.cols.iter().map(matrix_axis_item_to_json).collect();
+    let cells: Vec<String> = p
+        .cells
+        .iter()
+        .map(|(k, list)| {
+            let items: Vec<String> = list.iter().map(matrix_graph_edge_to_json).collect();
+            format!("{}:[{}]", json_str(k), items.join(","))
+        })
+        .collect();
+    let edges: Vec<String> = p.edges.iter().map(matrix_graph_edge_to_json).collect();
+    let warns: Vec<String> = p.warnings.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"title\":{},\"row_class\":{},\"col_class\":{},\"rows\":[{}],\"cols\":[{}],\"cells\":{{{}}},\"edges\":[{}],\"empty_meaning\":{},\"denominator\":{},\"warnings\":[{}]}}",
+        json_str(&p.title),
+        json_str(&p.row_class),
+        json_str(&p.col_class),
+        rows.join(","),
+        cols.join(","),
+        cells.join(","),
+        edges.join(","),
+        json_str(&p.empty_meaning),
+        coverage_denominator_to_json(&p.denominator),
+        warns.join(",")
+    )
+}
+
+pub fn matrix_verify_report_to_json(r: &MatrixVerifyReport) -> String {
+    let errs: Vec<String> = r.errors.iter().map(|s| json_str(s)).collect();
+    let warns: Vec<String> = r.warnings.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"reversible_ok\":{},\"unique_ids_ok\":{},\"unique_anchors_ok\":{},\"paths_compatible_ok\":{},\"independent_review_ok\":{},\"all_ok\":{},\"checked_edges\":{},\"checked_anchors\":{},\"errors\":[{}],\"warnings\":[{}]}}",
+        r.reversible_ok,
+        r.unique_ids_ok,
+        r.unique_anchors_ok,
+        r.paths_compatible_ok,
+        r.independent_review_ok,
+        r.all_ok,
+        r.checked_edges,
+        r.checked_anchors,
+        errs.join(","),
+        warns.join(",")
+    )
+}
+
+pub fn anchor_impact_report_to_json(r: &AnchorImpactReport) -> String {
+    let dir: Vec<String> = r.affected_direct_ids.iter().map(|s| json_str(s)).collect();
+    let der: Vec<String> = r.affected_derived_ids.iter().map(|s| json_str(s)).collect();
+    let fids: Vec<String> = r.affected_fact_ids.iter().map(|n| n.to_string()).collect();
+    let nodes: Vec<String> = r.affected_nodes.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"file\":{},\"anchor\":{},\"new_hash\":{},\"affected_direct_ids\":[{}],\"affected_derived_ids\":[{}],\"affected_fact_ids\":[{}],\"affected_nodes\":[{}],\"marked_stale_count\":{}}}",
+        json_str(&r.file),
+        json_opt_str(r.anchor.as_deref()),
+        json_opt_str(r.new_hash.as_deref()),
+        dir.join(","),
+        der.join(","),
+        fids.join(","),
+        nodes.join(","),
+        r.marked_stale_count
+    )
+}
+
+pub fn pairwise_cell_diff_to_json(d: &PairwiseCellDiff) -> String {
+    format!(
+        "{{\"cell_key\":{},\"from_label\":{},\"to_label\":{},\"relation\":{},\"left_status\":{},\"right_status\":{},\"left_observation\":{},\"right_observation\":{},\"verdict\":{},\"detail\":{}}}",
+        json_str(&d.cell_key),
+        json_str(&d.from_label),
+        json_str(&d.to_label),
+        json_str(&d.relation),
+        json_opt_str(d.left_status.as_deref()),
+        json_opt_str(d.right_status.as_deref()),
+        json_opt_str(d.left_observation.as_deref()),
+        json_opt_str(d.right_observation.as_deref()),
+        json_str(d.verdict.as_str()),
+        json_str(&d.detail)
+    )
+}
+
+pub fn pairwise_compare_report_to_json(r: &PairwiseCompareReport) -> String {
+    let diffs: Vec<String> = r.diffs.iter().map(pairwise_cell_diff_to_json).collect();
+    format!(
+        "{{\"left_label\":{},\"right_label\":{},\"row_class\":{},\"col_class\":{},\"left_denominator\":{},\"right_denominator\":{},\"match_count\":{},\"improved_count\":{},\"regression_count\":{},\"both_diverged_count\":{},\"unmeasured_count\":{},\"only_left_count\":{},\"only_right_count\":{},\"diffs\":[{}]}}",
+        json_str(&r.left_label),
+        json_str(&r.right_label),
+        json_str(&r.row_class),
+        json_str(&r.col_class),
+        coverage_denominator_to_json(&r.left_denominator),
+        coverage_denominator_to_json(&r.right_denominator),
+        r.match_count,
+        r.improved_count,
+        r.regression_count,
+        r.both_diverged_count,
+        r.unmeasured_count,
+        r.only_left_count,
+        r.only_right_count,
+        diffs.join(",")
+    )
 }

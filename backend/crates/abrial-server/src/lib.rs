@@ -5,6 +5,7 @@ pub mod openapi;
 pub mod persistence;
 pub mod router;
 pub mod security;
+pub mod stage10;
 pub mod stage9d;
 pub mod state;
 

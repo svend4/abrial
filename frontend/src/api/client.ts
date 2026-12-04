@@ -1552,6 +1552,62 @@ export const abrialApi = {
   eventsStreamUrl(kbId: string): string {
     return `${API_BASE}/kb/${encodeId(kbId)}/events/stream`;
   },
+
+  // Stage 10: Reversible Graph-Matrix Specification & Evidence Workbench
+  projectMatrixGraph(
+    kbId: string,
+    filter: MatrixGraphFilterInput = {},
+  ): Promise<MatrixGraphProjection> {
+    return requestJson<MatrixGraphProjection>(`/kb/${encodeId(kbId)}/matrix-graph/project`, {
+      method: 'POST',
+      body: JSON.stringify(filter),
+    });
+  },
+
+  verifyMatrixGraph(
+    kbId: string,
+    filter: MatrixGraphFilterInput = {},
+  ): Promise<MatrixVerifyReport> {
+    return requestJson<MatrixVerifyReport>(`/kb/${encodeId(kbId)}/matrix-graph/verify`, {
+      method: 'POST',
+      body: JSON.stringify(filter),
+    });
+  },
+
+  analyzeAnchorImpact(
+    kbId: string,
+    payload: MatrixGraphFilterInput & {
+      file: string;
+      anchor?: string;
+      new_hash?: string;
+      mark_stale?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; report: AnchorImpactReport }> {
+    return requestJson<{ revision: number; report: AnchorImpactReport }>(
+      `/kb/${encodeId(kbId)}/matrix-graph/impact`,
+      {
+        method: 'POST',
+        headers: payload.mark_stale ? revisionHeaders(expectedRevision) : {},
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  compareMatrixGraphs(
+    kbId: string,
+    payload: MatrixGraphFilterInput & {
+      left_branch?: string;
+      right_branch?: string;
+      left_ts?: number;
+      right_ts?: number;
+    },
+  ): Promise<PairwiseCompareReport> {
+    return requestJson<PairwiseCompareReport>(`/kb/${encodeId(kbId)}/matrix-graph/compare`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -1935,4 +1991,146 @@ export interface CrdtSyncApiResponse {
   revision: number;
   report: CrdtSyncReport;
   stats: NetworkStats;
+}
+
+// =============================================================================
+// Stage 10: Reversible Graph-Matrix Specification & Evidence Workbench Types
+// =============================================================================
+
+export interface SourceAnchor {
+  file: string;
+  anchor: string;
+  version: string;
+  content_hash: string | null;
+  note: string | null;
+}
+
+export interface MatrixGraphEdge {
+  id: string;
+  fact_id: number | null;
+  from_id: number;
+  from_label: string;
+  to_id: number;
+  to_label: string;
+  relation: string;
+  action: string;
+  kind: 'direct' | 'derived';
+  status: string;
+  scope_edition: string | null;
+  scope_version: string | null;
+  role: string | null;
+  condition: string | null;
+  author: string | null;
+  reviewer: string | null;
+  via: string[];
+  via_edges: string[];
+  sources: SourceAnchor[];
+  observation: string | null;
+  confidence: number;
+  position: number;
+  path_warnings: string[];
+}
+
+export interface CoverageDenominator {
+  in_scope: number;
+  discovered: number;
+  direct_count: number;
+  derived_count: number;
+  planned: number;
+  executed: number;
+  measured: number;
+  passed: number;
+  failed: number;
+  unmeasured: number;
+  stale: number;
+  mentioned: number;
+  human_verified: number;
+  coverage_summary: string;
+}
+
+export interface MatrixGraphFilterInput {
+  title?: string;
+  row_class?: string;
+  col_class?: string;
+  relations?: string[];
+  include_derived?: boolean;
+  role?: string;
+  edition?: string;
+  version?: string;
+  status?: string;
+  hide_empty_axes?: boolean;
+}
+
+export interface MatrixGraphProjection {
+  title: string;
+  row_class: string;
+  col_class: string;
+  rows: MatrixAxisItem[];
+  cols: MatrixAxisItem[];
+  cells: Record<string, MatrixGraphEdge[]>;
+  edges: MatrixGraphEdge[];
+  empty_meaning: string;
+  denominator: CoverageDenominator;
+  warnings: string[];
+}
+
+export interface MatrixVerifyReport {
+  reversible_ok: boolean;
+  unique_ids_ok: boolean;
+  unique_anchors_ok: boolean;
+  paths_compatible_ok: boolean;
+  independent_review_ok: boolean;
+  all_ok: boolean;
+  checked_edges: number;
+  checked_anchors: number;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface AnchorImpactReport {
+  file: string;
+  anchor: string | null;
+  new_hash: string | null;
+  affected_direct_ids: string[];
+  affected_derived_ids: string[];
+  affected_fact_ids: number[];
+  affected_nodes: string[];
+  marked_stale_count: number;
+}
+
+export interface PairwiseCellDiff {
+  cell_key: string;
+  from_label: string;
+  to_label: string;
+  relation: string;
+  left_status: string | null;
+  right_status: string | null;
+  left_observation: string | null;
+  right_observation: string | null;
+  verdict:
+    | 'match'
+    | 'improved'
+    | 'regression'
+    | 'both_diverged'
+    | 'unmeasured'
+    | 'only_left'
+    | 'only_right';
+  detail: string;
+}
+
+export interface PairwiseCompareReport {
+  left_label: string;
+  right_label: string;
+  row_class: string;
+  col_class: string;
+  left_denominator: CoverageDenominator;
+  right_denominator: CoverageDenominator;
+  match_count: number;
+  improved_count: number;
+  regression_count: number;
+  both_diverged_count: number;
+  unmeasured_count: number;
+  only_left_count: number;
+  only_right_count: number;
+  diffs: PairwiseCellDiff[];
 }

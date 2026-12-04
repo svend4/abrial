@@ -7,6 +7,7 @@ import HypertableView from './components/HypertableView';
 import InnovationLab from './components/InnovationLab';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
+import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
 import RuleDebugger from './components/RuleDebugger';
 import SemanticSearch from './components/SemanticSearch';
 import WorkspaceOverview from './components/WorkspaceOverview';
@@ -2051,5 +2052,297 @@ describe('Abrial Frontend UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Compile & Verify/ }));
     expect(await screen.findByText(/Gate: ALL VERIFIED/)).toBeInTheDocument();
     expect(screen.getByText(/RuleGeneratedNL:RULE/)).toBeInTheDocument();
+  });
+
+  it('renders Stage 10 MatrixGraphWorkbench with synchronized Matrix<->Graph, honest denominators, Verify Gate, and Pairwise Compare', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/branches')) {
+        return jsonResponse({
+          id: 'spec',
+          active_branch: 'main',
+          branches: [
+            {
+              name: 'main',
+              parent_branch: null,
+              base_revision: 1,
+              head_revision: 1,
+              updated_at: 100,
+              is_active: true,
+            },
+            {
+              name: 'v2',
+              parent_branch: 'main',
+              base_revision: 1,
+              head_revision: 2,
+              updated_at: 200,
+              is_active: false,
+            },
+          ],
+        });
+      }
+      if (url.includes('/matrix-graph/project')) {
+        return jsonResponse({
+          title: 'Component × Component',
+          row_class: 'Component',
+          col_class: 'Component',
+          rows: [
+            { object_id: 1, label: 'A_Proxy', class_name: 'Component' },
+            { object_id: 2, label: 'B_Http', class_name: 'Component' },
+            { object_id: 3, label: 'D_Db', class_name: 'Component' },
+          ],
+          cols: [
+            { object_id: 1, label: 'A_Proxy', class_name: 'Component' },
+            { object_id: 2, label: 'B_Http', class_name: 'Component' },
+            { object_id: 3, label: 'D_Db', class_name: 'Component' },
+          ],
+          cells: {
+            '1:2': [
+              {
+                id: 'fact:10',
+                fact_id: 10,
+                from_id: 1,
+                from_label: 'A_Proxy',
+                to_id: 2,
+                to_label: 'B_Http',
+                relation: 'StepFlow',
+                action: 'forward_post',
+                kind: 'direct',
+                status: 'mentioned',
+                scope_edition: null,
+                scope_version: 'v2',
+                role: 'R1',
+                condition: null,
+                author: 'alice',
+                reviewer: 'bob',
+                via: [],
+                via_edges: [],
+                sources: [
+                  {
+                    file: 'api.php',
+                    anchor: 'forward_post()',
+                    version: 'v2',
+                    content_hash: 'h1',
+                    note: null,
+                  },
+                ],
+                observation: null,
+                confidence: 1.0,
+                position: 0,
+                path_warnings: [],
+              },
+            ],
+            '1:3': [
+              {
+                id: 'derived:ReachesVia:1:3:1',
+                fact_id: null,
+                from_id: 1,
+                from_label: 'A_Proxy',
+                to_id: 3,
+                to_label: 'D_Db',
+                relation: 'ReachesVia',
+                action: 'ReachesVia via B_Http',
+                kind: 'derived',
+                status: 'mentioned',
+                scope_edition: null,
+                scope_version: 'v2',
+                role: 'R1',
+                condition: null,
+                author: null,
+                reviewer: null,
+                via: ['B_Http'],
+                via_edges: ['fact:10', 'fact:11'],
+                sources: [],
+                observation: null,
+                confidence: 1.0,
+                position: 1,
+                path_warnings: [],
+              },
+            ],
+          },
+          edges: [
+            {
+              id: 'fact:10',
+              fact_id: 10,
+              from_id: 1,
+              from_label: 'A_Proxy',
+              to_id: 2,
+              to_label: 'B_Http',
+              relation: 'StepFlow',
+              action: 'forward_post',
+              kind: 'direct',
+              status: 'mentioned',
+              scope_edition: null,
+              scope_version: 'v2',
+              role: 'R1',
+              condition: null,
+              author: 'alice',
+              reviewer: 'bob',
+              via: [],
+              via_edges: [],
+              sources: [
+                {
+                  file: 'api.php',
+                  anchor: 'forward_post()',
+                  version: 'v2',
+                  content_hash: 'h1',
+                  note: null,
+                },
+              ],
+              observation: null,
+              confidence: 1.0,
+              position: 0,
+              path_warnings: [],
+            },
+            {
+              id: 'derived:ReachesVia:1:3:1',
+              fact_id: null,
+              from_id: 1,
+              from_label: 'A_Proxy',
+              to_id: 3,
+              to_label: 'D_Db',
+              relation: 'ReachesVia',
+              action: 'ReachesVia via B_Http',
+              kind: 'derived',
+              status: 'mentioned',
+              scope_edition: null,
+              scope_version: 'v2',
+              role: 'R1',
+              condition: null,
+              author: null,
+              reviewer: null,
+              via: ['B_Http'],
+              via_edges: ['fact:10', 'fact:11'],
+              sources: [],
+              observation: null,
+              confidence: 1.0,
+              position: 1,
+              path_warnings: [],
+            },
+          ],
+          empty_meaning: 'В выбранном срезе связь не записана (не означает запрет или ошибку)',
+          denominator: {
+            in_scope: 9,
+            discovered: 2,
+            direct_count: 1,
+            derived_count: 1,
+            planned: 2,
+            executed: 0,
+            measured: 0,
+            passed: 0,
+            failed: 0,
+            unmeasured: 0,
+            stale: 0,
+            mentioned: 2,
+            human_verified: 0,
+            coverage_summary: 'нет измерений',
+          },
+          warnings: [],
+        });
+      }
+      if (url.includes('/matrix-graph/verify')) {
+        return jsonResponse({
+          reversible_ok: true,
+          unique_ids_ok: true,
+          unique_anchors_ok: true,
+          paths_compatible_ok: true,
+          independent_review_ok: true,
+          all_ok: true,
+          checked_edges: 2,
+          checked_anchors: 1,
+          errors: [],
+          warnings: [],
+        });
+      }
+      if (url.includes('/matrix-graph/compare')) {
+        return jsonResponse({
+          left_label: 'main',
+          right_label: 'v2',
+          row_class: 'Component',
+          col_class: 'Component',
+          left_denominator: {
+            in_scope: 9,
+            discovered: 2,
+            direct_count: 1,
+            derived_count: 1,
+            planned: 2,
+            executed: 1,
+            measured: 1,
+            passed: 0,
+            failed: 1,
+            unmeasured: 0,
+            stale: 0,
+            mentioned: 0,
+            human_verified: 0,
+            coverage_summary: '0/1',
+          },
+          right_denominator: {
+            in_scope: 9,
+            discovered: 2,
+            direct_count: 1,
+            derived_count: 1,
+            planned: 2,
+            executed: 1,
+            measured: 1,
+            passed: 1,
+            failed: 0,
+            unmeasured: 0,
+            stale: 0,
+            mentioned: 0,
+            human_verified: 0,
+            coverage_summary: '1/1',
+          },
+          match_count: 0,
+          improved_count: 1,
+          regression_count: 0,
+          both_diverged_count: 0,
+          unmeasured_count: 0,
+          only_left_count: 0,
+          only_right_count: 0,
+          diffs: [
+            {
+              cell_key: 'A_Proxy->B_Http:StepFlow:direct',
+              from_label: 'A_Proxy',
+              to_label: 'B_Http',
+              relation: 'StepFlow',
+              left_status: 'measured_fail',
+              right_status: 'measured_pass',
+              left_observation: null,
+              right_observation: null,
+              verdict: 'improved',
+              detail: 'Improved in v2',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        ...sampleWorkspaceDetail,
+        id: 'spec',
+        classes: [
+          { id: 1, name: 'Component', categ: 'ITEM', parents: [], columns: [], is_nucleo: false },
+        ],
+      });
+    });
+
+    render(<MatrixGraphWorkbench kbId="spec" onWorkspaceMutated={vi.fn()} />);
+
+    // 1. Honest zero denominator displayed explicitly
+    expect(await screen.findByText(/нет измерений/)).toBeInTheDocument();
+
+    // 2. Click derived cell A_Proxy -> D_Db and inspect composite path via B_Http
+    fireEvent.click(screen.getByLabelText('Cell A_Proxy to D_Db (1 edges)'));
+    expect(await screen.findByText(/A_Proxy → B_Http → D_Db/)).toBeInTheDocument();
+
+    // 3. Click direct cell A_Proxy -> B_Http and inspect SourceAnchor
+    fireEvent.click(screen.getByLabelText('Cell A_Proxy to B_Http (1 edges)'));
+    expect(await screen.findByText('api.php')).toBeInTheDocument();
+    expect(screen.getByText('forward_post()')).toBeInTheDocument();
+
+    // 4. Verify Gate & Pairwise Compare
+    fireEvent.click(screen.getByRole('button', { name: 'Verify Gate' }));
+    expect(await screen.findByText(/Verify Gate: ALL PASSED/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare Branches' }));
+    expect(await screen.findByText('improved')).toBeInTheDocument();
   });
 });

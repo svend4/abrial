@@ -17,10 +17,19 @@ import HypertableView from './components/HypertableView';
 import InnovationLab from './components/InnovationLab';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
+import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
 import SemanticSearch from './components/SemanticSearch';
 import WorkspaceOverview from './components/WorkspaceOverview';
 
-const BUILTIN_PRESETS = ['empty', 'calendar', 'family', 'banking', 'roget'] as const;
+const BUILTIN_PRESETS = [
+  'empty',
+  'calendar',
+  'family',
+  'banking',
+  'roget',
+  'spec-matrix',
+  'doc-cartridge',
+] as const;
 
 export const AppShell: React.FC = () => {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -286,6 +295,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/lab" className={({ isActive }) => (isActive ? 'active' : '')}>
           Innovation Lab
         </NavLink>
+        <NavLink to="/matrix-graph" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Matrix ↔ Graph
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -442,6 +454,17 @@ export const AppShell: React.FC = () => {
             path="/lab"
             element={
               <InnovationLab
+                kbId={selectedKbId}
+                currentRevision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/matrix-graph"
+            element={
+              <MatrixGraphWorkbench
                 kbId={selectedKbId}
                 currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}

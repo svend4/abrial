@@ -452,6 +452,20 @@ fn handle_api_v1(
             crate::stage9d::handle_events_sse_once(id, state)
         }
 
+        // Stage 10: Reversible Graph-Matrix Specification & Evidence Workbench
+        ("POST", ["kb", id, "matrix-graph", "project"]) => {
+            crate::stage10::handle_matrix_graph_project(req, id, state)
+        }
+        ("POST", ["kb", id, "matrix-graph", "verify"]) => {
+            crate::stage10::handle_matrix_graph_verify(req, id, state)
+        }
+        ("POST", ["kb", id, "matrix-graph", "impact"]) => {
+            crate::stage10::handle_matrix_graph_impact(req, id, state)
+        }
+        ("POST", ["kb", id, "matrix-graph", "compare"]) => {
+            crate::stage10::handle_matrix_graph_compare(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

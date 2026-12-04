@@ -316,3 +316,53 @@ Balance(Alice, 200)
     let _ = std::fs::remove_file(&tmp_ab);
     let _ = std::fs::remove_file(&tmp_ukif);
 }
+
+#[test]
+fn cli_matrix_check_reversibility_and_invariants() {
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_matrix_10_{}.ab", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        r#"
+Component:CLASS()
+A:Component
+B:Component
+C:Component
+StepFlow:LINK(From:{&Component}, To:{&Component}, Action:[STR], Role:[STR], Version:[STR], Status:[STR])
+SourceAnchor:LINK(From:{&Component}, To:{&Component}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+ReachesVia:LINK(From(X):{&Component}, To(Y):{&Component})
+StepFlow(A, B, "forward", "R1", "v2", "measured_pass")
+StepFlow(B, C, "save", "R1", "v2", "human_verified")
+SourceAnchor(A, B, "api.php", "forward()", "v2", "h1")
+SourceAnchor(B, C, "db.py", "save()", "v2", "h2")
+ReachesVia(X, Y) :- StepFlow(X, Y, A, R, V, S).
+ReachesVia(X, Z) :- StepFlow(X, Y, A, R, V, S), ReachesVia(Y, Z).
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(abrial_bin())
+        .args([
+            "matrix",
+            "check",
+            tmp_ab.to_str().unwrap(),
+            "--row-class=Component",
+            "--col-class=Component",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "matrix check stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"all_ok\":true"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"reversible_ok\":true"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("\"derived_count\":"), "stdout: {stdout}");
+
+    let _ = std::fs::remove_file(&tmp_ab);
+}

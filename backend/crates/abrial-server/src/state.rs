@@ -92,6 +92,89 @@ Balance(Bob, 50)
 Balance(Charlie, 25)
 "#;
 
+/// Stage 10 Pilot Cartridge 1: Technical Software Specification (`matrix-graph-method.ru.md`).
+/// Models the end-to-end save route (UI -> Proxy -> HTTP -> SaveOp -> DB) with parallel test edges,
+/// recursive `ReachesVia` VIRT path derivation, source anchors, independent reviewer rule, and `:TEST`.
+pub const PRESET_SPEC_MATRIX_DDL: &str = r#"
+Component:CLASS()
+UI_SaveBtn:Component
+A_Proxy:Component
+B_HttpService:Component
+C_SaveOp:Component
+D_DbRecord:Component
+E_AuditLog:Component
+
+StepFlow:LINK(From:{&Component}, To:{&Component}, Action:[STR], Role:[STR], Version:[STR], Status:[STR])
+TestCheck:LINK(From:{&Component}, To:{&Component}, Action:[STR], Version:[STR], Status:[STR])
+SourceAnchor:LINK(From:{&Component}, To:{&Component}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+EdgeReview:LINK(From:{&Component}, To:{&Component}, Author:[STR], Reviewer:[STR])
+ReachesVia:LINK(From(X):{&Component}, To(Y):{&Component})
+
+RuleIndepReview:RULE(EdgeReview(F, T, A, R) => NE(A, R))
+
+StepFlow(UI_SaveBtn, A_Proxy, "submit_save_form", "R1", "v2", "measured_pass")
+StepFlow(A_Proxy, B_HttpService, "forward_post_local", "R1", "v2", "measured_pass")
+StepFlow(B_HttpService, C_SaveOp, "dispatch_deadline_save", "R1", "v2", "measured_pass")
+StepFlow(C_SaveOp, D_DbRecord, "insert_deadline_row", "R1", "v2", "human_verified")
+StepFlow(B_HttpService, A_Proxy, "return_http_200", "R1", "v2", "measured_pass")
+StepFlow(C_SaveOp, E_AuditLog, "append_audit_entry", "R1", "v2", "unmeasured")
+TestCheck(A_Proxy, B_HttpService, "assert_transport_header", "v2", "measured_pass")
+TestCheck(C_SaveOp, D_DbRecord, "assert_idempotent_retry", "v2", "measured_pass")
+
+SourceAnchor(UI_SaveBtn, A_Proxy, "web/form.js", "onSaveDeadlineClick()", "v2", "sha_ui_1")
+SourceAnchor(A_Proxy, B_HttpService, "api.php", "forward_to_local_service()", "v2", "sha_php_1")
+SourceAnchor(B_HttpService, C_SaveOp, "web/app.py", "handle_action('deadline_save')", "v2", "sha_app_1")
+SourceAnchor(C_SaveOp, D_DbRecord, "pflege_core/cases_db.py", "add_deadline(case_id, date)", "v2", "sha_db_1")
+EdgeReview(C_SaveOp, D_DbRecord, "engineer_a", "qa_reviewer_b")
+
+ReachesVia(X, Y) :- StepFlow(X, Y, A, R, V, S).
+ReachesVia(X, Z) :- StepFlow(X, Y, A, R, V, S), ReachesVia(Y, Z).
+
+TestRouteReachesDb:TEST(
+  EXPECT(ReachesVia(UI_SaveBtn, D_DbRecord))
+)
+"#;
+
+/// Stage 10 Pilot Cartridge 2: Document & Statutory Norm Evidence Matrix (`Material × Norm`).
+/// Enforces strict epistemic separation: `MentionsNorm` (citation) != `NormApplicable` (verified applicability).
+pub const PRESET_DOC_CARTRIDGE_DDL: &str = r#"
+Material:CLASS()
+Norm:CLASS()
+ServiceOption:CLASS()
+
+Doc_NightSupport:Material
+Doc_BudgetGuide:Material
+Doc_AppealGuide:Material
+SGB9_Sec78:Norm
+SGB9_Sec29:Norm
+SGG_Sec84:Norm
+Svc_NightAwake:ServiceOption
+Svc_PersonalBudget:ServiceOption
+
+MentionsNorm:LINK(Mat:{&Material}, Norm:{&Norm}, Observation:[STR], Version:[STR], Status:[STR])
+NormApplicable:LINK(Mat:{&Material}, Norm:{&Norm}, Condition:[STR], Author:[STR], Reviewer:[STR], Status:[STR])
+SourceAnchor:LINK(Mat:{&Material}, Norm:{&Norm}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+ServiceDescribedIn:LINK(Svc:{&ServiceOption}, Mat:{&Material}, Status:[STR])
+ServiceNormChain:LINK(Svc(S):{&ServiceOption}, Norm(N):{&Norm})
+
+RuleIndepReviewer:RULE(NormApplicable(M, N, C, A, R, S) => NE(A, R))
+RuleApplicableNeedsMention:RULE(NormApplicable(M, N, C, A, R, S) => MentionsNorm(M, N, Obs, Ver, Ms))
+
+MentionsNorm(Doc_NightSupport, SGB9_Sec78, "Quote: phone availability vs awake night watch", "2026-01", "mentioned")
+MentionsNorm(Doc_BudgetGuide, SGB9_Sec29, "Quote: Personal Budget employer model", "2026-01", "mentioned")
+MentionsNorm(Doc_AppealGuide, SGG_Sec84, "Quote: 1-month Widerspruch statutory deadline", "2026-01", "mentioned")
+
+SourceAnchor(Doc_NightSupport, SGB9_Sec78, "docs/night_support.md", "phone availability vs awake night watch", "2026-01", "sha_n1")
+SourceAnchor(Doc_BudgetGuide, SGB9_Sec29, "docs/budget_guide.md", "Personal Budget employer model", "2026-01", "sha_b1")
+SourceAnchor(Doc_AppealGuide, SGG_Sec84, "docs/appeal_guide.md", "1-month Widerspruch statutory deadline", "2026-01", "sha_a1")
+
+NormApplicable(Doc_BudgetGuide, SGB9_Sec29, "Verified for 24/7 employer model criteria", "analyst_a", "legal_reviewer_b", "human_verified")
+ServiceDescribedIn(Svc_NightAwake, Doc_NightSupport, "described")
+ServiceDescribedIn(Svc_PersonalBudget, Doc_BudgetGuide, "human_verified")
+
+ServiceNormChain(S, N) :- ServiceDescribedIn(S, M, St), MentionsNorm(M, N, Obs, V, Ms).
+"#;
+
 /// Session undo/redo entry storing the network state and human-readable label.
 #[derive(Debug, Clone)]
 pub struct HistorySnapshot {
@@ -1218,9 +1301,15 @@ impl WorkspaceManager {
                 let src = fs::read_to_string(path)?;
                 load_ddl(&mut net, &src, false)?;
             }
+            "spec-matrix" => {
+                load_ddl(&mut net, PRESET_SPEC_MATRIX_DDL, true)?;
+            }
+            "doc-cartridge" => {
+                load_ddl(&mut net, PRESET_DOC_CARTRIDGE_DDL, true)?;
+            }
             other => {
                 return Err(AbrialError::Schema(format!(
-                    "unknown preset '{other}' (expected empty, calendar, family, banking, or roget)"
+                    "unknown preset '{other}' (expected empty, calendar, family, banking, roget, spec-matrix, or doc-cartridge)"
                 )));
             }
         }

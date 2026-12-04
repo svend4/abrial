@@ -8,6 +8,7 @@ pub mod explain;
 pub mod graph;
 pub mod ids;
 pub mod json;
+pub mod matrix_graph;
 pub mod merge;
 pub mod nav;
 pub mod neuro;
@@ -40,6 +41,12 @@ pub use explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 pub use json::{parse_json, JsonValue};
+pub use matrix_graph::{
+    cells_to_edges, compare_matrix_graphs, compute_denominator, edges_to_cells, AnchorImpactReport,
+    CoverageDenominator, EdgeKind, EpistemicStatus, MatrixGraphEdge, MatrixGraphFilter,
+    MatrixGraphProjection, MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport,
+    PairwiseVerdict, SourceAnchor,
+};
 pub use merge::{
     three_way_merge, MergeConflict, MergeConflictKind, MergeReport, MergeStats, MergeStrategy,
 };

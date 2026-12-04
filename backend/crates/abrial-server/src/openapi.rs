@@ -102,7 +102,11 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/matrix2d/combine": {{"post": {{"tags": ["Stage 9D: AI2DTab"], "summary": "Confidence-weighted composition of two entity cards with rule validation", "responses": {{"200": {{"description": "CombineCardsReport"}}}}}}}},
     "/kb/{{id}}/crdt/state": {{"get": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Inspect workspace Lamport-clock CRDT operation log", "responses": {{"200": {{"description": "CRDT state"}}}}}}}},
     "/kb/{{id}}/crdt/sync": {{"post": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Bidirectional Lamport-clock CRDT sync with rule-validated conflict detection", "responses": {{"200": {{"description": "CrdtSyncReport"}}}}}}}},
-    "/kb/{{id}}/events/stream": {{"get": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Server-Sent Events (SSE) live workspace revision & CRDT push stream", "responses": {{"200": {{"description": "text/event-stream"}}}}}}}}
+    "/kb/{{id}}/events/stream": {{"get": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Server-Sent Events (SSE) live workspace revision & CRDT push stream", "responses": {{"200": {{"description": "text/event-stream"}}}}}}}},
+    "/kb/{{id}}/matrix-graph/project": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Build lossless reversible Graph-Matrix projection (REAL + VIRT derived paths + honest denominators)", "responses": {{"200": {{"description": "MatrixGraphProjection"}}}}}}}},
+    "/kb/{{id}}/matrix-graph/verify": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Verify edges<->cells reversibility, anchor uniqueness, path compatibility, and independent reviewer rule", "responses": {{"200": {{"description": "MatrixVerifyReport"}}}}}}}},
+    "/kb/{{id}}/matrix-graph/impact": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Reverse impact analysis on source file/anchor change with optional transactional stale marking", "responses": {{"200": {{"description": "AnchorImpactReport"}}}}}}}},
+    "/kb/{{id}}/matrix-graph/compare": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Pairwise comparison matrix between two branches or timestamps (Match/Improved/Regression/Unmeasured)", "responses": {{"200": {{"description": "PairwiseCompareReport"}}}}}}}}
   }}
 }}"#
     )
