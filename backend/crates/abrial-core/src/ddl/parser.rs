@@ -127,6 +127,10 @@ impl Parser {
                         let name = single_segment(&path, start_span, "TEST")?;
                         self.parse_test_body(name, start_span)
                     }
+                    "PRIMITIVE" if matches!(self.peek().kind, TokenKind::LParen) => {
+                        let name = single_segment(&path, start_span, "PRIMITIVE")?;
+                        self.parse_primitive_body(name, start_span)
+                    }
                     _ => Ok(Statement::ObjectDecl(ObjectDeclAst {
                         path,
                         class_name: rhs,
@@ -673,6 +677,172 @@ impl Parser {
             name,
             actions,
             expects,
+            span,
+        }))
+    }
+
+    fn parse_primitive_body(&mut self, name: String, span: Span) -> AbrialResult<Statement> {
+        use crate::custom_prim::{CustomPrimitiveDef, PrimParamSpec};
+        use crate::ddl::ast::CustomPrimitiveAst;
+
+        self.expect(TokenKind::LParen, "'(' to start PRIMITIVE")?;
+        self.skip_newlines();
+
+        let mut inputs: Vec<PrimParamSpec> = Vec::new();
+        let mut output: Option<PrimParamSpec> = None;
+        let mut multi = false;
+        let mut expr: Option<String> = None;
+        let mut doc: Option<String> = None;
+        let mut version: i64 = 1;
+        let mut author: Option<String> = None;
+
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let item_span = self.peek().span;
+            let key = self.parse_name(false)?;
+            self.expect(TokenKind::Eq, &format!("'=' after PRIMITIVE field '{key}'"))?;
+            self.skip_newlines();
+            match key.to_ascii_uppercase().as_str() {
+                "IN" => {
+                    if matches!(self.peek().kind, TokenKind::LParen) {
+                        self.advance();
+                        self.skip_newlines();
+                        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                            let pname = self.parse_name(true)?;
+                            self.expect(TokenKind::Colon, "':' in PRIMITIVE IN parameter")?;
+                            let pdom = self.parse_name(true)?;
+                            inputs.push(PrimParamSpec {
+                                name: pname,
+                                domain_name: pdom,
+                            });
+                            self.skip_newlines();
+                            if matches!(self.peek().kind, TokenKind::Comma) {
+                                self.advance();
+                                self.skip_newlines();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(TokenKind::RParen, "')' to close PRIMITIVE IN=(...)")?;
+                    } else {
+                        let pname = self.parse_name(true)?;
+                        self.expect(TokenKind::Colon, "':' in PRIMITIVE IN parameter")?;
+                        let pdom = self.parse_name(true)?;
+                        inputs.push(PrimParamSpec {
+                            name: pname,
+                            domain_name: pdom,
+                        });
+                    }
+                }
+                "OUT" => {
+                    let pname = self.parse_name(true)?;
+                    self.expect(TokenKind::Colon, "':' in PRIMITIVE OUT parameter")?;
+                    let pdom = self.parse_name(true)?;
+                    output = Some(PrimParamSpec {
+                        name: pname,
+                        domain_name: pdom,
+                    });
+                }
+                "MULTI" => {
+                    let val = self.parse_name(false)?;
+                    match val.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => multi = true,
+                        "false" | "0" | "no" => multi = false,
+                        _ => {
+                            return Err(AbrialError::Parse {
+                                line: item_span.line,
+                                col: item_span.col,
+                                message: format!(
+                                    "invalid MULTI value '{val}' (expected true/false)"
+                                ),
+                            });
+                        }
+                    }
+                }
+                "EXPR" => match self.advance().kind {
+                    TokenKind::Str(s) => expr = Some(s),
+                    other => {
+                        return Err(AbrialError::Parse {
+                            line: item_span.line,
+                            col: item_span.col,
+                            message: format!("EXPR expects string literal, found {other:?}"),
+                        });
+                    }
+                },
+                "DOC" => match self.advance().kind {
+                    TokenKind::Str(s) => doc = Some(s),
+                    other => {
+                        return Err(AbrialError::Parse {
+                            line: item_span.line,
+                            col: item_span.col,
+                            message: format!("DOC expects string literal, found {other:?}"),
+                        });
+                    }
+                },
+                "AUTHOR" => match self.advance().kind {
+                    TokenKind::Str(s) => author = Some(s),
+                    other => {
+                        return Err(AbrialError::Parse {
+                            line: item_span.line,
+                            col: item_span.col,
+                            message: format!("AUTHOR expects string literal, found {other:?}"),
+                        });
+                    }
+                },
+                "VERSION" => match self.advance().kind {
+                    TokenKind::Int(v) => version = v,
+                    other => {
+                        return Err(AbrialError::Parse {
+                            line: item_span.line,
+                            col: item_span.col,
+                            message: format!("VERSION expects integer, found {other:?}"),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(AbrialError::Parse {
+                        line: item_span.line,
+                        col: item_span.col,
+                        message: format!(
+                            "unknown PRIMITIVE field '{key}' (expected IN, OUT, MULTI, EXPR, DOC, VERSION, AUTHOR)"
+                        ),
+                    });
+                }
+            }
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')' to close PRIMITIVE")?;
+        if matches!(self.peek().kind, TokenKind::Dot) {
+            self.advance();
+        }
+
+        let output = output.ok_or_else(|| AbrialError::Parse {
+            line: span.line,
+            col: span.col,
+            message: format!("PRIMITIVE '{name}' is missing required OUT=Name:Class"),
+        })?;
+        let expr = expr.ok_or_else(|| AbrialError::Parse {
+            line: span.line,
+            col: span.col,
+            message: format!("PRIMITIVE '{name}' is missing required EXPR=\"...\""),
+        })?;
+
+        Ok(Statement::CustomPrimitive(CustomPrimitiveAst {
+            def: CustomPrimitiveDef {
+                name,
+                inputs,
+                output,
+                multi,
+                expr,
+                doc,
+                version,
+                author,
+            },
             span,
         }))
     }

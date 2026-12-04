@@ -52,6 +52,7 @@ fn end_to_end_http_api_covers_all_abrial_capabilities() {
         load_demos: true,
         roget_path: Some(repo_root().join("class1.AB")),
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;
@@ -231,6 +232,7 @@ fn stage5_etag_headers_and_isa_categ_sync_via_facts_endpoint() {
         load_demos: false,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;
@@ -318,6 +320,7 @@ fn stage6_nav_endpoint_exposes_virtual_aspects_with_etag() {
         load_demos: true,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

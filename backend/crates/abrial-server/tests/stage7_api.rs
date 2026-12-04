@@ -54,6 +54,7 @@ fn stage7_rest_api_objects_rename_value_swap_clear_schema_and_scoped_export() {
         load_demos: true,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

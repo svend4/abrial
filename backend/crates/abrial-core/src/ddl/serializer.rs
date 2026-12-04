@@ -71,7 +71,11 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
     user_classes.sort_by_key(|c| c.id);
     let mut user_links: Vec<_> = net
         .links()
-        .filter(|l| !l.is_nucleo && l.ltype != LinkType::Event)
+        .filter(|l| {
+            !l.is_nucleo
+                && l.ltype != LinkType::Event
+                && !(l.ltype == LinkType::Prim && net.custom_primitive(&l.name).is_some())
+        })
         .collect();
     user_links.sort_by_key(|l| l.id);
 
@@ -121,6 +125,11 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                 }
             }
             out.push_str(&format!("{}:LINK({})\n", l.name, parts.join(",")));
+        }
+
+        // 2B. User DB-stored CUSTOM_PRIMITIVE declarations (omitted when empty for classic parity)
+        for cp in net.custom_primitives() {
+            out.push_str(&format!("{}\n", cp.format_ddl()));
         }
     }
 

@@ -64,6 +64,7 @@ pub struct HttpResponse {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub etag: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -74,6 +75,7 @@ impl HttpResponse {
             reason,
             content_type: "application/json; charset=utf-8",
             etag: None,
+            extra_headers: Vec::new(),
             body: body.into_bytes(),
         }
     }
@@ -92,6 +94,7 @@ impl HttpResponse {
             reason: "No Content",
             content_type: "text/plain; charset=utf-8",
             etag: None,
+            extra_headers: Vec::new(),
             body: Vec::new(),
         }
     }
@@ -102,6 +105,29 @@ impl HttpResponse {
             reason,
             content_type: "text/plain; charset=utf-8",
             etag: None,
+            extra_headers: Vec::new(),
+            body: body.into_bytes(),
+        }
+    }
+
+    pub fn html(status: u16, reason: &'static str, body: String) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "text/html; charset=utf-8",
+            etag: None,
+            extra_headers: Vec::new(),
+            body: body.into_bytes(),
+        }
+    }
+
+    pub fn prometheus(body: String) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            etag: None,
+            extra_headers: Vec::new(),
             body: body.into_bytes(),
         }
     }
@@ -109,6 +135,11 @@ impl HttpResponse {
     /// Attaches a quoted revision `ETag: "<rev>"` header matching `If-Match` optimistic locking.
     pub fn with_revision_etag(mut self, revision: u64) -> Self {
         self.etag = Some(format!("\"{revision}\""));
+        self
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
         self
     }
 
@@ -126,15 +157,20 @@ impl HttpResponse {
             Some(tag) => format!("ETag: {tag}\r\n"),
             None => String::new(),
         };
+        let mut extra = String::new();
+        for (k, v) in &self.extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
              {}\
+             {}\
              Access-Control-Allow-Origin: {}\r\n\
              Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, Authorization, If-Match\r\n\
-             Access-Control-Expose-Headers: ETag\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, If-Match\r\n\
+             Access-Control-Expose-Headers: ETag, Retry-After\r\n\
              X-Content-Type-Options: nosniff\r\n\
              Connection: close\r\n\
              \r\n",
@@ -143,6 +179,7 @@ impl HttpResponse {
             self.content_type,
             self.body.len(),
             etag_line,
+            extra,
             cors_origin,
         );
         stream.write_all(header.as_bytes())?;

@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod custom_prim;
 pub mod ddl;
 pub mod error;
 pub mod explain;
@@ -15,9 +16,14 @@ pub mod schema;
 pub mod sha256;
 pub mod storage;
 pub mod tx;
+pub mod ukif;
+pub mod views;
 pub mod vr;
 
 pub use analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
+pub use custom_prim::{
+    eval_custom_primitive, validate_custom_primitive, CustomPrimitiveDef, PrimParamSpec,
+};
 pub use ddl::{
     export_ddl, export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_query_atom,
     ExportScope, LoadReport,
@@ -42,4 +48,9 @@ pub use schema::{
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use storage::{AspectInput, Network, NetworkStats};
 pub use tx::{Savepoint, TxTraceEvent};
+pub use ukif::{export_ukif, import_ukif, UkifImportReport};
+pub use views::{
+    CellValue, ColumnViewSpec, FormFieldSpec, HypertablePage, HypertableQuery, HypertableRow,
+    ObjectFormSpec, RefCandidate,
+};
 pub use vr::{DerivationNode, QueryArg, QueryOptions, QueryResult, QueryRow};

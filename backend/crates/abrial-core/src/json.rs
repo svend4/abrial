@@ -1,4 +1,5 @@
 use crate::analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
+use crate::custom_prim::CustomPrimitiveDef;
 use crate::ddl::LoadReport;
 use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
@@ -10,6 +11,11 @@ use crate::rules::{TestCaseReport, TestSuiteReport, TxReport};
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
 use crate::tx::TxTraceEvent;
+use crate::ukif::UkifImportReport;
+use crate::views::{
+    CellValue, ColumnViewSpec, FormFieldSpec, HypertablePage, HypertableRow, ObjectFormSpec,
+    RefCandidate,
+};
 use crate::vr::{DerivationNode, QueryResult, QueryRow};
 use std::collections::BTreeMap;
 
@@ -362,14 +368,15 @@ pub fn value_to_json(v: &Value) -> String {
 
 pub fn load_report_to_json(r: &LoadReport) -> String {
     format!(
-        "{{\"classes_loaded\":{},\"links_loaded\":{},\"objects_loaded\":{},\"facts_loaded\":{},\"associations_loaded\":{},\"rules_loaded\":{},\"tests_loaded\":{}}}",
+        "{{\"classes_loaded\":{},\"links_loaded\":{},\"objects_loaded\":{},\"facts_loaded\":{},\"associations_loaded\":{},\"rules_loaded\":{},\"tests_loaded\":{},\"primitives_loaded\":{}}}",
         r.classes_loaded,
         r.links_loaded,
         r.objects_loaded,
         r.facts_loaded,
         r.associations_loaded,
         r.rules_loaded,
-        r.tests_loaded
+        r.tests_loaded,
+        r.primitives_loaded
     )
 }
 
@@ -946,5 +953,194 @@ pub fn merge_report_to_json(r: &MergeReport) -> String {
         r.stats.rules_merged,
         r.stats.tests_merged,
         json_opt_str(r.merged_ddl.as_deref())
+    )
+}
+
+fn json_opt_i64(v: Option<i64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_bool(v: Option<bool>) -> String {
+    match v {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_val(v: Option<&Value>) -> String {
+    match v {
+        Some(val) => value_to_json(val),
+        None => "null".to_string(),
+    }
+}
+
+pub fn column_view_spec_to_json(c: &ColumnViewSpec) -> String {
+    format!(
+        "{{\"key\":{},\"link_name\":{},\"link_type\":{},\"subject_aspect\":{},\"subject_index\":{},\"target_aspect\":{},\"target_index\":{},\"aspect_type\":{},\"domain_class\":{},\"domain_categ\":{},\"title\":{},\"reverse_title\":{},\"mask\":{},\"empty_text\":{},\"width\":{},\"wide_detail\":{},\"is_root_attr\":{},\"is_body_attr\":{},\"is_class_column\":{},\"editable\":{},\"arity\":{}}}",
+        json_str(&c.key),
+        json_str(&c.link_name),
+        json_str(&c.link_type),
+        json_str(&c.subject_aspect),
+        c.subject_index,
+        json_str(&c.target_aspect),
+        c.target_index,
+        json_str(&c.aspect_type),
+        json_str(&c.domain_class),
+        json_str(&c.domain_categ),
+        json_str(&c.title),
+        json_opt_str(c.reverse_title.as_deref()),
+        json_opt_str(c.mask.as_deref()),
+        json_opt_str(c.empty_text.as_deref()),
+        json_opt_i64(c.width),
+        json_opt_i64(c.wide_detail),
+        c.is_root_attr,
+        c.is_body_attr,
+        c.is_class_column,
+        c.editable,
+        c.arity
+    )
+}
+
+pub fn cell_value_to_json(c: &CellValue) -> String {
+    format!(
+        "{{\"fact_id\":{},\"object_id\":{},\"display\":{},\"raw_value\":{},\"is_object_ref\":{}}}",
+        json_opt_u64(c.fact_id),
+        json_opt_u64(c.object_id),
+        json_str(&c.display),
+        json_opt_val(c.raw_value.as_ref()),
+        c.is_object_ref
+    )
+}
+
+pub fn hypertable_row_to_json(r: &HypertableRow) -> String {
+    let cells: Vec<String> = r
+        .cells
+        .iter()
+        .map(|(k, vals)| {
+            let arr: Vec<String> = vals.iter().map(cell_value_to_json).collect();
+            format!("{}:[{}]", json_str(k), arr.join(","))
+        })
+        .collect();
+    format!(
+        "{{\"object_id\":{},\"name\":{},\"class_name\":{},\"value\":{},\"cells\":{{{}}}}}",
+        r.object_id,
+        json_str(&r.name),
+        json_str(&r.class_name),
+        json_opt_val(r.value.as_ref()),
+        cells.join(",")
+    )
+}
+
+pub fn hypertable_page_to_json(p: &HypertablePage) -> String {
+    let parents: Vec<String> = p.parents.iter().map(|s| json_str(s)).collect();
+    let subclasses: Vec<String> = p.subclasses.iter().map(|s| json_str(s)).collect();
+    let cols: Vec<String> = p.columns.iter().map(column_view_spec_to_json).collect();
+    let rows: Vec<String> = p.rows.iter().map(hypertable_row_to_json).collect();
+    format!(
+        "{{\"class_name\":{},\"class_categ\":{},\"parents\":[{}],\"subclasses\":[{}],\"columns\":[{}],\"rows\":[{}],\"total_rows\":{},\"offset\":{},\"limit\":{},\"has_ui_metadata\":{}}}",
+        json_str(&p.class_name),
+        json_str(&p.class_categ),
+        parents.join(","),
+        subclasses.join(","),
+        cols.join(","),
+        rows.join(","),
+        p.total_rows,
+        p.offset,
+        p.limit,
+        p.has_ui_metadata
+    )
+}
+
+pub fn ref_candidate_to_json(c: &RefCandidate) -> String {
+    format!(
+        "{{\"object_id\":{},\"label\":{},\"class_name\":{}}}",
+        c.object_id,
+        json_str(&c.label),
+        json_str(&c.class_name)
+    )
+}
+
+pub fn form_field_spec_to_json(f: &FormFieldSpec) -> String {
+    let vals: Vec<String> = f.values.iter().map(cell_value_to_json).collect();
+    let cands: Vec<String> = f.candidates.iter().map(ref_candidate_to_json).collect();
+    format!(
+        "{{\"section\":{},\"column\":{},\"values\":[{}],\"candidates\":[{}]}}",
+        json_str(&f.section),
+        column_view_spec_to_json(&f.column),
+        vals.join(","),
+        cands.join(",")
+    )
+}
+
+pub fn object_form_to_json(f: &ObjectFormSpec) -> String {
+    let root: Vec<String> = f.root_fields.iter().map(form_field_spec_to_json).collect();
+    let body: Vec<String> = f.body_fields.iter().map(form_field_spec_to_json).collect();
+    let other: Vec<String> = f.other_fields.iter().map(form_field_spec_to_json).collect();
+    format!(
+        "{{\"object_id\":{},\"name\":{},\"class_name\":{},\"class_categ\":{},\"value\":{},\"root_fields\":[{}],\"body_fields\":[{}],\"other_fields\":[{}]}}",
+        f.object_id,
+        json_str(&f.name),
+        json_str(&f.class_name),
+        json_str(&f.class_categ),
+        json_opt_val(f.value.as_ref()),
+        root.join(","),
+        body.join(","),
+        other.join(",")
+    )
+}
+
+pub fn custom_primitive_to_json(cp: &CustomPrimitiveDef) -> String {
+    let inputs: Vec<String> = cp
+        .inputs
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"name\":{},\"domain\":{}}}",
+                json_str(&p.name),
+                json_str(&p.domain_name)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"name\":{},\"inputs\":[{}],\"output\":{{\"name\":{},\"domain\":{}}},\"multi\":{},\"expr\":{},\"doc\":{},\"version\":{},\"author\":{},\"ddl\":{}}}",
+        json_str(&cp.name),
+        inputs.join(","),
+        json_str(&cp.output.name),
+        json_str(&cp.output.domain_name),
+        cp.multi,
+        json_str(&cp.expr),
+        json_opt_str(cp.doc.as_deref()),
+        cp.version,
+        json_opt_str(cp.author.as_deref()),
+        json_str(&cp.format_ddl())
+    )
+}
+
+pub fn ukif_import_report_to_json(r: &UkifImportReport) -> String {
+    let warnings: Vec<String> = r.warnings.iter().map(|w| json_str(w)).collect();
+    format!(
+        "{{\"ukif_version\":{},\"classes_imported\":{},\"links_imported\":{},\"custom_primitives_imported\":{},\"objects_imported\":{},\"facts_imported\":{},\"associations_imported\":{},\"rules_imported\":{},\"tests_imported\":{},\"provenances_restored\":{},\"checksum_verified\":{},\"warnings\":[{}]}}",
+        json_str(&r.ukif_version),
+        r.classes_imported,
+        r.links_imported,
+        r.custom_primitives_imported,
+        r.objects_imported,
+        r.facts_imported,
+        r.associations_imported,
+        r.rules_imported,
+        r.tests_imported,
+        r.provenances_restored,
+        json_opt_bool(r.checksum_verified),
+        warnings.join(",")
     )
 }

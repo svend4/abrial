@@ -68,6 +68,7 @@ fn thread_pool_concurrency_etag_consistency_if_match_delete_and_plus_macro_names
         load_demos: true,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;
@@ -208,6 +209,7 @@ fn http_header_limits_and_serve_static_windows_traversal_blocked() {
         load_demos: false,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn server with static_dir");
     let addr = srv.addr;

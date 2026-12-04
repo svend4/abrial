@@ -28,3 +28,11 @@ dependencies = [
  "abrial-core",
  "abrial-macro",
 ]
+
+[[package]]
+name = "abrial-wasm"
+version = "0.1.0"
+dependencies = [
+ "abrial-core",
+ "abrial-macro",
+]

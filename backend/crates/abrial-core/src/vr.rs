@@ -245,8 +245,80 @@ impl<'a> VrEvaluator<'a> {
         match ldef.ltype {
             LinkType::Real | LinkType::Event => self.eval_real_call(link_id, args),
             LinkType::Virt => self.eval_virt_call(link_id, args, depth),
-            LinkType::Prim => unreachable!("handled above"),
+            LinkType::Prim => self.eval_custom_prim_call(rel_name, args),
         }
+    }
+
+    fn eval_custom_prim_call(
+        &mut self,
+        rel_name: &str,
+        args: &[QueryArg],
+    ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
+        let Some(def) = self.net.custom_primitive(rel_name) else {
+            return Err(AbrialError::Query(format!(
+                "primitive '{rel_name}' has no executable implementation"
+            )));
+        };
+        let n_in = def.inputs.len();
+        if args.len() != n_in + 1 {
+            return Err(AbrialError::ArityMismatch {
+                relation: rel_name.to_string(),
+                expected: n_in + 1,
+                actual: args.len(),
+            });
+        }
+        let mut input_vals = Vec::with_capacity(n_in);
+        for arg in &args[..n_in] {
+            let val = match arg {
+                QueryArg::BoundVal(v) => v.clone(),
+                QueryArg::BoundObj(oid) => self
+                    .net
+                    .object(*oid)
+                    .and_then(|o| o.value.clone())
+                    .unwrap_or_else(|| Value::Str(self.net.display_object(*oid))),
+                QueryArg::Var(_) | QueryArg::Wildcard => {
+                    return Err(AbrialError::Query(format!(
+                        "custom primitive '{rel_name}' requires all {} input argument(s) to be bound",
+                        n_in
+                    )));
+                }
+            };
+            input_vals.push(val);
+        }
+
+        let outputs = crate::custom_prim::eval_custom_primitive(def, &input_vals)?;
+        let out_arg = &args[n_in];
+        let mut rows = Vec::new();
+        for out_val in outputs {
+            let mut frame = EvalFrame::new();
+            let matched = match out_arg {
+                QueryArg::Wildcard => true,
+                QueryArg::Var(v) => frame.unify_val(self.net, v, out_val),
+                QueryArg::BoundVal(expected) => values_equal(expected, &out_val),
+                QueryArg::BoundObj(oid) => self
+                    .net
+                    .object(*oid)
+                    .and_then(|o| o.value.as_ref())
+                    .is_some_and(|v| values_equal(v, &out_val)),
+            };
+            if matched {
+                let trace = if self.options.record_trace {
+                    let atom_terms: Vec<TermAst> = args.iter().map(query_arg_to_term).collect();
+                    let atom = CondAtomAst {
+                        quantifier: Quantifier::None,
+                        rel_name: rel_name.to_string(),
+                        args: atom_terms,
+                        arg_roles: Vec::new(),
+                        span: Default::default(),
+                    };
+                    self.make_trace(&atom, "CUSTOM_PRIM", &frame, Vec::new())
+                } else {
+                    None
+                };
+                rows.push((frame, trace));
+            }
+        }
+        Ok(rows)
     }
 
     fn eval_real_call(
@@ -899,7 +971,22 @@ impl<'a> VrEvaluator<'a> {
                     60 + (bound_non_target as u32).min(10)
                 }
             }
-            LinkType::Prim => 1,
+            LinkType::Prim => {
+                if let Some(cdef) = self.net.custom_primitive(&atom.rel_name) {
+                    let all_in_bound = atom
+                        .args
+                        .iter()
+                        .take(cdef.inputs.len())
+                        .all(|t| self.is_term_bound(t, frame));
+                    if all_in_bound {
+                        90
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                }
+            }
         };
 
         match atom.quantifier {

@@ -964,6 +964,78 @@ impl RuleRunner {
             }));
         }
 
+        // 1B. DB-stored CUSTOM_PRIMITIVE action (`Name:PRIMITIVE(...)`)
+        if let Some(cdef) = net.custom_primitive(&atom.rel_name).cloned() {
+            if atom.args.len() != cdef.arity() {
+                return Err(AbrialError::ArityMismatch {
+                    relation: cdef.name.clone(),
+                    expected: cdef.arity(),
+                    actual: atom.args.len(),
+                });
+            }
+            let n_in = cdef.inputs.len();
+            let mut input_vals = Vec::with_capacity(n_in);
+            for term in &atom.args[..n_in] {
+                let Some(val) = resolve_term_value_in_env(net, term, env) else {
+                    self.last_failure = format!(
+                        "custom primitive '{}' has unbound input in {} at depth {depth}",
+                        cdef.name,
+                        format_cond_atom(net, atom, env)
+                    );
+                    return Ok(None);
+                };
+                input_vals.push(val);
+            }
+            let outputs = match crate::custom_prim::eval_custom_primitive(&cdef, &input_vals) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.last_failure = e.to_string();
+                    return Ok(None);
+                }
+            };
+            let out_term = &atom.args[n_in];
+            let matched_val = if let Some(expected) = resolve_term_value_in_env(net, out_term, env)
+            {
+                outputs.into_iter().find(|v| values_equal(v, &expected))
+            } else {
+                outputs.into_iter().next()
+            };
+
+            if atom.quantifier == Quantifier::Neg {
+                if matched_val.is_some() {
+                    self.last_failure = format!(
+                        "negated custom primitive ~{} failed at depth {depth}",
+                        format_cond_atom(net, atom, env)
+                    );
+                    return Ok(None);
+                }
+                return Ok(Some(ActionOutcome {
+                    guards: guards.clone(),
+                    asserted: Vec::new(),
+                    retracted: Vec::new(),
+                }));
+            }
+
+            let Some(res_val) = matched_val else {
+                self.last_failure = format!(
+                    "custom primitive {} yielded no matching value at depth {depth}",
+                    format_cond_atom(net, atom, env)
+                );
+                return Ok(None);
+            };
+            if let Some(vname) = out_term.simple_ident() {
+                if vname != "_" && !env.contains_key(vname) {
+                    let val_oid = net.create_value_object(res_val);
+                    env.insert(vname.to_string(), val_oid);
+                }
+            }
+            return Ok(Some(ActionOutcome {
+                guards: guards.clone(),
+                asserted: Vec::new(),
+                retracted: Vec::new(),
+            }));
+        }
+
         // 2. Database fact or transient Event action
         let link_id = net.link_id(&atom.rel_name).ok_or_else(|| {
             AbrialError::Schema(format!(
@@ -1474,7 +1546,22 @@ impl RuleRunner {
                     60 + (bound_non_target as u32).min(10)
                 }
             }
-            LinkType::Prim => 1,
+            LinkType::Prim => {
+                if let Some(cdef) = net.custom_primitive(&atom.rel_name) {
+                    let all_in_bound = atom
+                        .args
+                        .iter()
+                        .take(cdef.inputs.len())
+                        .all(|t| Self::is_lhs_term_bound(t, env));
+                    if all_in_bound {
+                        90
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                }
+            }
         };
 
         match atom.quantifier {
@@ -3001,4 +3088,50 @@ fn format_test_expect_atom(atom: &CondAtomAst) -> String {
         })
         .collect();
     format!("{}({})", atom.rel_name, args.join(", "))
+}
+
+fn resolve_term_value_in_env(net: &Network, term: &TermAst, env: &RuleEnv) -> Option<Value> {
+    match term {
+        TermAst::Int(i) => Some(Value::Int(*i)),
+        TermAst::Num(n) => Some(Value::num(*n)),
+        TermAst::Str(s) => Some(Value::Str(s.clone())),
+        TermAst::StructId { id, .. } => {
+            ObjectId::new(*id).and_then(|oid| net.object(oid)).map(|o| {
+                o.value
+                    .clone()
+                    .unwrap_or_else(|| Value::Str(net.display_object(o.id)))
+            })
+        }
+        TermAst::Ident {
+            path,
+            class_qualifier,
+        } => {
+            if let Some(q) = class_qualifier {
+                let oid = resolve_qualified_ident_readonly(net, path, q)?;
+                return Some(
+                    net.object(oid)
+                        .and_then(|o| o.value.clone())
+                        .unwrap_or_else(|| Value::Str(net.display_object(oid))),
+                );
+            }
+            if path.len() == 1 {
+                let name = &path[0];
+                if name == "_" {
+                    return None;
+                }
+                let &oid = env.get(name)?;
+                return Some(
+                    net.object(oid)
+                        .and_then(|o| o.value.clone())
+                        .unwrap_or_else(|| Value::Str(net.display_object(oid))),
+                );
+            }
+            let oid = net.resolve_local_path_in_class(path, net.nucleo().tobj)?;
+            Some(
+                net.object(oid)
+                    .and_then(|o| o.value.clone())
+                    .unwrap_or_else(|| Value::Str(net.display_object(oid))),
+            )
+        }
+    }
 }

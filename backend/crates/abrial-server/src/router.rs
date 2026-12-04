@@ -1,21 +1,25 @@
 use crate::diff::diff_lines;
 use crate::http::{HttpRequest, HttpResponse};
+use crate::metrics::ServerMetrics;
+use crate::openapi::{openapi_spec_json, DOCS_HTML};
 use crate::persistence::verify_journal_chain;
 use crate::state::{BranchRecord, Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     analysis_report_to_json, aspect_summary_to_json, association_def_to_json, class_def_to_json,
-    fact_provenance_to_json, fact_record_to_json, graph_payload_to_json, impact_report_to_json,
-    json_opt_str, json_str, link_def_to_json, load_report_to_json, merge_report_to_json,
-    nav_virtual_tuple_to_json, query_plan_to_json, query_result_to_json, rule_def_to_json,
-    stats_to_json, test_suite_report_to_json, tx_report_to_json, tx_trace_event_to_json,
-    why_not_report_to_json,
+    custom_primitive_to_json, fact_provenance_to_json, fact_record_to_json, graph_payload_to_json,
+    hypertable_page_to_json, impact_report_to_json, json_opt_str, json_str, link_def_to_json,
+    load_report_to_json, merge_report_to_json, nav_virtual_tuple_to_json, object_form_to_json,
+    query_plan_to_json, query_result_to_json, rule_def_to_json, stats_to_json,
+    test_suite_report_to_json, tx_report_to_json, tx_trace_event_to_json,
+    ukif_import_report_to_json, why_not_report_to_json,
 };
 use abrial_core::{
-    export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_json, AbrialError, ExportScope,
-    FactId, GraphMode, GraphQuery, JsonValue, LinkType, MergeStrategy, Network, NucleoConfig,
-    ObjectId, QueryOptions, TxReport, Value,
+    export_ddl_scoped, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
+    AbrialError, CustomPrimitiveDef, ExportScope, FactId, GraphMode, GraphQuery, HypertableQuery,
+    JsonValue, LinkType, MergeStrategy, Network, NucleoConfig, ObjectId, PrimParamSpec,
+    QueryOptions, TxReport, Value,
 };
 use abrial_macro::{
     delete_db_macro, eval_method, eval_template, list_db_macros, upsert_db_macro, MacroError,
@@ -27,11 +31,21 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Routes an HTTP request against `/api/v1/*` (or optional static frontend files).
+/// Routes an HTTP request against `/api/v1/*`, `/metrics`, or optional static frontend files.
 pub fn handle_request(
     req: &HttpRequest,
     state: &Arc<RwLock<WorkspaceManager>>,
     static_dir: Option<&Path>,
+) -> HttpResponse {
+    handle_request_with_metrics(req, state, static_dir, None)
+}
+
+/// Routes an HTTP request with an optional live `ServerMetrics` collector for `GET /metrics`.
+pub fn handle_request_with_metrics(
+    req: &HttpRequest,
+    state: &Arc<RwLock<WorkspaceManager>>,
+    static_dir: Option<&Path>,
+    metrics: Option<&ServerMetrics>,
 ) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::no_content();
@@ -40,8 +54,12 @@ pub fn handle_request(
     let path = req.path.trim_end_matches('/');
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
+    if req.method == "GET" && segments.as_slice() == ["metrics"] {
+        return render_metrics_response(state, metrics);
+    }
+
     if segments.len() >= 2 && segments[0] == "api" && segments[1] == "v1" {
-        return handle_api_v1(req, &segments[2..], state);
+        return handle_api_v1(req, &segments[2..], state, metrics);
     }
 
     if let Some(dir) = static_dir {
@@ -53,12 +71,33 @@ pub fn handle_request(
     HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "Endpoint not found")
 }
 
+fn render_metrics_response(
+    state: &Arc<RwLock<WorkspaceManager>>,
+    metrics: Option<&ServerMetrics>,
+) -> HttpResponse {
+    let body = match metrics {
+        Some(m) => m.render_prometheus(state),
+        None => ServerMetrics::new().render_prometheus(state),
+    };
+    HttpResponse::prometheus(body)
+}
+
 fn handle_api_v1(
     req: &HttpRequest,
     segs: &[&str],
     state: &Arc<RwLock<WorkspaceManager>>,
+    metrics: Option<&ServerMetrics>,
 ) -> HttpResponse {
     match (req.method.as_str(), segs) {
+        // GET /api/v1/metrics
+        ("GET", ["metrics"]) => render_metrics_response(state, metrics),
+
+        // GET /api/v1/openapi.json
+        ("GET", ["openapi.json"]) => HttpResponse::ok_json(openapi_spec_json()),
+
+        // GET /api/v1/docs
+        ("GET", ["docs"]) => HttpResponse::html(200, "OK", DOCS_HTML.to_string()),
+
         // GET /api/v1/health
         ("GET", ["health"]) => {
             let ts = SystemTime::now()
@@ -340,6 +379,31 @@ fn handle_api_v1(
 
         // DELETE /api/v1/kb/{id}/branches/{name}
         ("DELETE", ["kb", id, "branches", name]) => handle_delete_branch(req, id, name, state),
+
+        // GET /api/v1/kb/{id}/views/class/{class_name}
+        ("GET", ["kb", id, "views", "class", class_name]) => {
+            handle_class_hypertable(req, id, class_name, state)
+        }
+
+        // GET /api/v1/kb/{id}/views/object/{oid}/form
+        ("GET", ["kb", id, "views", "object", oid_str, "form"]) => {
+            handle_object_form(id, oid_str, state)
+        }
+
+        // GET /api/v1/kb/{id}/primitives
+        ("GET", ["kb", id, "primitives"]) => handle_list_primitives(id, state),
+
+        // POST /api/v1/kb/{id}/primitives
+        ("POST", ["kb", id, "primitives"]) => handle_upsert_primitive(req, id, state),
+
+        // DELETE /api/v1/kb/{id}/primitives/{name}
+        ("DELETE", ["kb", id, "primitives", name]) => handle_delete_primitive(req, id, name, state),
+
+        // GET /api/v1/kb/{id}/ukif
+        ("GET", ["kb", id, "ukif"]) => handle_export_ukif(id, state),
+
+        // POST /api/v1/kb/{id}/ukif
+        ("POST", ["kb", id, "ukif"]) => handle_import_ukif(req, id, state),
 
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
@@ -2125,6 +2189,7 @@ fn serve_static(dir: &Path, req_path: &str) -> HttpResponse {
         reason: "OK",
         content_type,
         etag: None,
+        extra_headers: Vec::new(),
         body: bytes,
     }
 }
@@ -3071,4 +3136,392 @@ fn handle_delete_branch(
         ),
         Err(e) => map_abrial_error(e),
     }
+}
+
+// =============================================================================
+// Stage 9C Handlers: CQRS Views/Forms, DB Custom Primitives, UKIF v1.0
+// =============================================================================
+
+fn handle_class_hypertable(
+    req: &HttpRequest,
+    id: &str,
+    class_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let query = HypertableQuery {
+        search: req
+            .query
+            .get("search")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        sort_by: req
+            .query
+            .get("sort_by")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        sort_desc: req.query_bool("sort_desc", false),
+        offset: req.query_usize("offset", 0),
+        limit: req.query_usize("limit", 100),
+        include_subclasses: req.query_bool("include_subclasses", true),
+    };
+    match ws.network.class_hypertable(class_name, query) {
+        Ok(page) => {
+            HttpResponse::ok_json(hypertable_page_to_json(&page)).with_revision_etag(ws.revision)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_object_form(
+    id: &str,
+    oid_str: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let Ok(raw_id) = oid_str.parse::<u64>() else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_OBJECT_ID",
+            &format!("Invalid object id '{oid_str}'"),
+        );
+    };
+    let Some(oid) = ObjectId::new(raw_id) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_OBJECT_ID",
+            "Object id must be > 0",
+        );
+    };
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    match ws.network.object_form(oid) {
+        Ok(form) => {
+            HttpResponse::ok_json(object_form_to_json(&form)).with_revision_etag(ws.revision)
+        }
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_list_primitives(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let custom: Vec<String> = ws
+        .network
+        .custom_primitives()
+        .map(custom_primitive_to_json)
+        .collect();
+    let builtin: Vec<String> = ws
+        .network
+        .links()
+        .filter(|l| l.is_nucleo && l.ltype == LinkType::Prim)
+        .map(|l| json_str(&l.name))
+        .collect();
+    HttpResponse::ok_json(format!(
+        "{{\"custom\":[{}],\"builtin\":[{}],\"custom_count\":{},\"builtin_count\":{}}}",
+        custom.join(","),
+        builtin.join(","),
+        custom.len(),
+        builtin.len()
+    ))
+    .with_revision_etag(ws.revision)
+}
+
+fn handle_upsert_primitive(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_NAME",
+            "Field 'name' is required",
+        );
+    };
+    let Some(expr) = body
+        .get("expr")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_EXPR",
+            "Field 'expr' is required",
+        );
+    };
+    let inputs: Vec<PrimParamSpec> = body
+        .get("inputs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let pname = item.get("name")?.as_str()?.trim().to_string();
+                    if pname.is_empty() {
+                        return None;
+                    }
+                    let domain = item
+                        .get("domain")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("INT")
+                        .trim()
+                        .to_string();
+                    Some(PrimParamSpec {
+                        name: pname,
+                        domain_name: domain,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let output = body
+        .get("output")
+        .and_then(|o| {
+            let pname = o.get("name")?.as_str()?.trim().to_string();
+            let domain = o
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("INT")
+                .trim()
+                .to_string();
+            Some(PrimParamSpec {
+                name: pname,
+                domain_name: domain,
+            })
+        })
+        .unwrap_or(PrimParamSpec {
+            name: "Result".to_string(),
+            domain_name: "INT".to_string(),
+        });
+
+    let def = CustomPrimitiveDef {
+        name: name.to_string(),
+        inputs,
+        output,
+        multi: body.get("multi").and_then(|v| v.as_bool()).unwrap_or(false),
+        expr: expr.to_string(),
+        doc: body
+            .get("doc")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        version: body.get("version").and_then(|v| v.as_i64()).unwrap_or(1),
+        author: body
+            .get("author")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+    };
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some((current_rev, mut staged)) = mgr
+        .workspaces
+        .get(id)
+        .map(|ws| (ws.revision, ws.network.clone()))
+    else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+
+    if let Err(e) = staged.define_custom_primitive(def.clone()) {
+        return map_abrial_error(e);
+    }
+    let prim_json = custom_primitive_to_json(&def);
+    let rev = match mgr.commit_staged_mutation(
+        id,
+        staged,
+        "primitive_upsert",
+        format!("Define custom primitive '{}'", def.name),
+        0,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    HttpResponse::created_json(format!(
+        "{{\"ok\":true,\"revision\":{},\"primitive\":{}}}",
+        rev, prim_json
+    ))
+    .with_revision_etag(rev)
+}
+
+fn handle_delete_primitive(
+    req: &HttpRequest,
+    id: &str,
+    name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some((current_rev, mut staged)) = mgr
+        .workspaces
+        .get(id)
+        .map(|ws| (ws.revision, ws.network.clone()))
+    else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+    if let Err(e) = staged.delete_custom_primitive(name) {
+        return map_abrial_error(e);
+    }
+    let rev = match mgr.commit_staged_mutation(
+        id,
+        staged,
+        "primitive_delete",
+        format!("Delete custom primitive '{name}'"),
+        0,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"deleted\":{},\"revision\":{}}}",
+        json_str(name),
+        rev
+    ))
+    .with_revision_etag(rev)
+}
+
+fn handle_export_ukif(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let json = export_ukif(&ws.network, ts);
+    HttpResponse::ok_json(json).with_revision_etag(ws.revision)
+}
+
+fn handle_import_ukif(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("merge");
+    let run_rules = body
+        .get("run_rules")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Accept either `{ "ukif": "<json string>", "mode": ..., "run_rules": ... }`
+    // or a direct UKIF v1.0 JSON document passed as the request body!
+    let ukif_text = if let Some(s) = body.get("ukif").and_then(|v| v.as_str()) {
+        s.to_string()
+    } else if body.get("ukif_version").is_some() {
+        match req.body_str() {
+            Ok(raw) => raw.to_string(),
+            Err(e) => {
+                return HttpResponse::error_json(400, "Bad Request", "INVALID_UTF8", &e);
+            }
+        }
+    } else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_UKIF",
+            "Provide either a UKIF v1.0 document or field 'ukif' containing UKIF JSON",
+        );
+    };
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some((current_rev, existing_cfg, existing_net)) = mgr
+        .workspaces
+        .get(id)
+        .map(|ws| (ws.revision, ws.network.config(), ws.network.clone()))
+    else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+
+    let mut staged = if mode.eq_ignore_ascii_case("replace") {
+        match Network::with_config(existing_cfg) {
+            Ok(n) => n,
+            Err(e) => return map_abrial_error(e),
+        }
+    } else {
+        existing_net
+    };
+
+    let report = match import_ukif(&mut staged, &ukif_text, run_rules) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    let stats_json = stats_to_json(&staged.stats());
+    let rep_json = ukif_import_report_to_json(&report);
+    let rev = match mgr.commit_staged_mutation(
+        id,
+        staged,
+        "ukif_import",
+        format!(
+            "Import UKIF v{} (mode={}, classes={}, facts={})",
+            report.ukif_version, mode, report.classes_imported, report.facts_imported
+        ),
+        report.facts_imported,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"revision\":{},\"report\":{},\"stats\":{}}}",
+        rev, rep_json, stats_json
+    ))
+    .with_revision_etag(rev)
 }

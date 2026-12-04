@@ -169,3 +169,150 @@ TestBad:TEST(EVENT(Transfer(Alice, Bob, 500)), EXPECT_ROLLBACK)
     assert!(tst_str.contains("\"passed\":2"), "stdout: {tst_str}");
     let _ = std::fs::remove_file(&tmp_ab);
 }
+
+fn lsp_frame(json: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+}
+
+#[test]
+fn cli_ukif_roundtrip_and_lsp_stdio_session() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_s9c_{}.ab", std::process::id()));
+    let tmp_ukif =
+        std::env::temp_dir().join(format!("abrial_s9c_{}.ukif.json", std::process::id()));
+    let sample = r#"
+Account:CLASS()
+Balance:LINK(Acc:Account, Val:[INT])
+Fee:PRIMITIVE(IN=(Amt:INT), OUT=Res:INT, EXPR="round(Amt * 0.1)", DOC="10% fee")
+Alice:Account
+Balance(Alice, 200)
+"#;
+    std::fs::write(&tmp_ab, sample).unwrap();
+
+    // 1. `abrial ukif export` -> valid UKIF v1.0 JSON
+    let exp = Command::new(abrial_bin())
+        .args(["ukif", "export", tmp_ab.to_str().unwrap()])
+        .output()
+        .expect("run ukif export");
+    assert!(
+        exp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let ukif_out = String::from_utf8(exp.stdout).unwrap();
+    assert!(ukif_out.contains("\"ukif_version\":\"1.0\""));
+    assert!(ukif_out.contains("\"Fee\""));
+    std::fs::write(&tmp_ukif, &ukif_out).unwrap();
+
+    // 2. `abrial ukif import --json` -> checksum verified
+    let imp = Command::new(abrial_bin())
+        .args(["ukif", "import", tmp_ukif.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run ukif import");
+    assert!(
+        imp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    let imp_out = String::from_utf8(imp.stdout).unwrap();
+    assert!(
+        imp_out.contains("\"checksum_verified\":true"),
+        "imp_out: {imp_out}"
+    );
+    assert!(
+        imp_out.contains("\"custom_primitives_imported\":1"),
+        "imp_out: {imp_out}"
+    );
+
+    // 3. `abrial lsp` end-to-end JSON-RPC 2.0 over stdio
+    let mut child = Command::new(abrial_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn abrial lsp");
+
+    let doc_text = "Account:CLASS()\\nBalance:LINK(Acc:Account, Val:[INT])\\nFee:PRIMITIVE(IN=(Amt:INT), OUT=Res:INT, EXPR=\\\"Amt + 1\\\")\\nAlice:Account\\nBalance(Alice, 100)\\n";
+    let mut input = String::new();
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    ));
+    input.push_str(&lsp_frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///test.ab","languageId":"abrial","version":1,"text":"{doc_text}"}}}}}}"#
+    )));
+    // Hover on `Balance` at line 4, col 2
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///test.ab"},"position":{"line":4,"character":2}}}"#,
+    ));
+    // Context-aware completion inside `Balance(` at line 4, col 9
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///test.ab"},"position":{"line":4,"character":9}}}"#,
+    ));
+    // Go-to-definition of `Balance` from line 4 -> line 1
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///test.ab"},"position":{"line":4,"character":2}}}"#,
+    ));
+    // Document outline symbols
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///test.ab"}}}"#,
+    ));
+    // Syntax error diagnostic via didChange
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///test.ab","version":2},"contentChanges":[{"text":"Broken:LINK("}]}}"#,
+    ));
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+    ));
+    input.push_str(&lsp_frame(
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    ));
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait lsp");
+    assert!(
+        out.status.success(),
+        "lsp stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lsp_stdout = String::from_utf8(out.stdout).unwrap();
+
+    assert!(
+        lsp_stdout.contains("\"hoverProvider\":true"),
+        "init: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("\"diagnostics\":[]"),
+        "clean open: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("REAL LINK `Balance`"),
+        "hover: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("\"Acc=\""),
+        "role completion: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("\"line\":1,\"character\":0"),
+        "goto def: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("\"name\":\"Fee\""),
+        "doc symbols: {lsp_stdout}"
+    );
+    assert!(
+        lsp_stdout.contains("abrial-parser"),
+        "syntax diagnostic: {lsp_stdout}"
+    );
+
+    let _ = std::fs::remove_file(&tmp_ab);
+    let _ = std::fs::remove_file(&tmp_ukif);
+}

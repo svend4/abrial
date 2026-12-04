@@ -54,6 +54,7 @@ fn delete_fact_triggers_retraction_rules_and_rolls_back_on_violation() {
         load_demos: false,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

@@ -5,6 +5,7 @@ import {
   ApiError,
   BranchRecord,
   ChainVerification,
+  CustomPrimitiveDef,
   DiffResponse,
   ExportScope,
   HistoryResponse,
@@ -135,6 +136,18 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const [chainCheck, setChainCheck] = useState<ChainVerification | null>(null);
   const [chainLoading, setChainLoading] = useState(false);
 
+  // Stage 9C: DB-stored CUSTOM_PRIMITIVE plugins & UKIF v1.0 interchange
+  const [customPrims, setCustomPrims] = useState<CustomPrimitiveDef[]>([]);
+  const [primName, setPrimName] = useState('');
+  const [primInputs, setPrimInputs] = useState('X:INT');
+  const [primOutput, setPrimOutput] = useState('Y:INT');
+  const [primExpr, setPrimExpr] = useState('');
+  const [primMulti, setPrimMulti] = useState(false);
+  const [primBusy, setPrimBusy] = useState(false);
+  const [primMsg, setPrimMsg] = useState<string | null>(null);
+  const [ukifBusy, setUkifBusy] = useState(false);
+  const [ukifMsg, setUkifMsg] = useState<string | null>(null);
+
   const loadWorkspace = useCallback(async () => {
     if (!kbId) return;
     setIsLoading(true);
@@ -155,12 +168,16 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const loadHistoryAndRevisions = useCallback(async () => {
     if (!kbId) return;
     try {
-      const [h, revResp, brResp] = await Promise.all([
+      const [h, revResp, brResp, primResp] = await Promise.all([
         abrialApi.getHistory(kbId, 100),
         abrialApi.listRevisions(kbId).catch(() => null),
         abrialApi.listBranches(kbId).catch(() => null),
+        abrialApi.listPrimitives(kbId).catch(() => null),
       ]);
       setHistory(h);
+      if (primResp && Array.isArray(primResp.custom)) {
+        setCustomPrims(primResp.custom);
+      }
       const revs = revResp?.revisions ?? (h ? [h.revision] : []);
       setSavedRevisions(revs);
       if (revs.length > 0) {
@@ -506,6 +523,110 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
       setError(err instanceof Error ? err.message : 'Download failed');
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleSaveCustomPrimitive = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!kbId || !primName.trim() || !primExpr.trim()) return;
+    const parsedInputs = primInputs
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((pair) => {
+        const [n, d] = pair.split(':').map((x) => x.trim());
+        return { name: n || 'X', domain: d || 'INT' };
+      });
+    const [outName, outDom] = primOutput.split(':').map((x) => x.trim());
+    setPrimBusy(true);
+    setPrimMsg(null);
+    try {
+      await abrialApi.upsertPrimitive(
+        kbId,
+        {
+          name: primName.trim(),
+          inputs: parsedInputs.length > 0 ? parsedInputs : [{ name: 'X', domain: 'INT' }],
+          output: { name: outName || 'Result', domain: outDom || 'INT' },
+          multi: primMulti,
+          expr: primExpr.trim(),
+        },
+        detail?.revision,
+      );
+      setPrimMsg(`Saved CUSTOM_PRIMITIVE '${primName.trim()}'`);
+      setPrimName('');
+      setPrimExpr('');
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setPrimMsg(err instanceof Error ? err.message : 'Failed to save custom primitive');
+    } finally {
+      setPrimBusy(false);
+    }
+  };
+
+  const handleDeleteCustomPrimitive = async (name: string) => {
+    if (!kbId) return;
+    setPrimBusy(true);
+    setPrimMsg(null);
+    try {
+      await abrialApi.deletePrimitive(kbId, name, detail?.revision);
+      setPrimMsg(`Deleted CUSTOM_PRIMITIVE '${name}'`);
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setPrimMsg(err instanceof Error ? err.message : 'Failed to delete custom primitive');
+    } finally {
+      setPrimBusy(false);
+    }
+  };
+
+  const handleExportUkif = async (download: boolean) => {
+    if (!kbId) return;
+    setUkifBusy(true);
+    setUkifMsg(null);
+    try {
+      const jsonText = await abrialApi.exportUkif(kbId);
+      setExportedDdl(jsonText);
+      if (download) {
+        const filename = `${kbId}.ukif.json`;
+        const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        setUkifMsg(`Downloaded ${filename}`);
+      } else {
+        setUkifMsg('Exported UKIF v1.0 JSON');
+      }
+    } catch (err) {
+      setUkifMsg(err instanceof Error ? err.message : 'UKIF export failed');
+    } finally {
+      setUkifBusy(false);
+    }
+  };
+
+  const handleImportUkifFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !kbId) return;
+    setUkifBusy(true);
+    setUkifMsg(null);
+    try {
+      const text = await file.text();
+      const resp = await abrialApi.importUkif(kbId, text, 'merge', false, detail?.revision);
+      setUkifMsg(
+        `Imported UKIF v${resp.report.ukif_version}: ${resp.report.classes_imported} classes, ${resp.report.facts_imported} facts, ${resp.report.custom_primitives_imported} primitives`,
+      );
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setUkifMsg(err instanceof Error ? err.message : 'UKIF import failed');
+    } finally {
+      setUkifBusy(false);
+      e.target.value = '';
     }
   };
 
@@ -1296,6 +1417,77 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             )}
           </div>
         </div>
+
+        <div style={{ marginTop: 14, borderTop: '1px solid #e2e8f0', paddingTop: 12 }}>
+          <h3 style={{ marginTop: 0 }}>DB Custom Primitives (CUSTOM_PRIMITIVE)</h3>
+          <form onSubmit={handleSaveCustomPrimitive} className="pill-actions" style={{ flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              aria-label="Custom primitive name"
+              placeholder="Name (e.g. Tax20)"
+              value={primName}
+              onChange={(e) => setPrimName(e.target.value)}
+            />
+            <input
+              type="text"
+              aria-label="Custom primitive inputs"
+              placeholder="IN (e.g. Amt:INT)"
+              value={primInputs}
+              onChange={(e) => setPrimInputs(e.target.value)}
+            />
+            <input
+              type="text"
+              aria-label="Custom primitive output"
+              placeholder="OUT (e.g. Res:INT)"
+              value={primOutput}
+              onChange={(e) => setPrimOutput(e.target.value)}
+            />
+            <input
+              type="text"
+              aria-label="Custom primitive expression"
+              placeholder="EXPR (e.g. round(Amt * 0.2))"
+              value={primExpr}
+              onChange={(e) => setPrimExpr(e.target.value)}
+              style={{ minWidth: 200 }}
+            />
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={primMulti}
+                onChange={(e) => setPrimMulti(e.target.checked)}
+              />
+              MULTI
+            </label>
+            <button
+              type="submit"
+              className="btn-secondary"
+              disabled={primBusy || !primName.trim() || !primExpr.trim()}
+            >
+              Save Primitive
+            </button>
+          </form>
+          {primMsg && <p className="hint-inline">{primMsg}</p>}
+          {customPrims.length > 0 && (
+            <ul className="compact-list" style={{ marginTop: 8 }}>
+              {customPrims.map((cp) => (
+                <li key={cp.name} className="schema-list-row">
+                  <span>
+                    <code>{cp.ddl}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="mini-icon-btn danger"
+                    aria-label={`Delete primitive ${cp.name}`}
+                    disabled={primBusy}
+                    onClick={() => void handleDeleteCustomPrimitive(cp.name)}
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </section>
 
       <div className="two-col-grid">
@@ -1392,6 +1584,31 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
               >
                 Download .ab
               </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={ukifBusy}
+                onClick={() => void handleExportUkif(false)}
+              >
+                Export UKIF
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={ukifBusy}
+                onClick={() => void handleExportUkif(true)}
+              >
+                Download .ukif.json
+              </button>
+              <label className="file-upload-btn">
+                Import UKIF
+                <input
+                  type="file"
+                  aria-label="Import UKIF JSON file"
+                  accept=".json,.ukif.json"
+                  onChange={(e) => void handleImportUkifFile(e)}
+                />
+              </label>
               {exportedDdl !== null && (
                 <button type="button" className="btn-secondary" onClick={handleCopyExport}>
                   Copy
@@ -1400,6 +1617,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             </div>
           </div>
           {copyMessage && <p className="hint-inline">{copyMessage}</p>}
+          {ukifMsg && <p className="hint-inline">{ukifMsg}</p>}
           {exportedDdl !== null ? (
             <pre className="code-output">{exportedDdl}</pre>
           ) : (

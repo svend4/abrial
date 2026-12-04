@@ -1,3 +1,4 @@
+use crate::custom_prim::{validate_custom_primitive, CustomPrimitiveDef};
 use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermAst, TestCaseAst};
 use crate::ddl::{normalize_cond_atom, reorder_named_args};
 use crate::error::{AbrialError, AbrialResult};
@@ -143,6 +144,8 @@ pub struct Network {
     pub(crate) tests: BTreeMap<String, TestCaseAst>,
     /// Persistent rule-transaction provenance keyed by `FactId` (v3.5).
     pub(crate) fact_provenance: HashMap<FactId, FactProvenance>,
+    /// DB-stored `CUSTOM_PRIMITIVE` plugins (`Name:PRIMITIVE(...)`, Stage 9C / `B-8`).
+    pub(crate) custom_primitives: BTreeMap<String, CustomPrimitiveDef>,
 
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
@@ -190,6 +193,7 @@ impl Network {
             rule_ast_objects: HashMap::new(),
             tests: BTreeMap::new(),
             fact_provenance: HashMap::new(),
+            custom_primitives: BTreeMap::new(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),
@@ -1403,6 +1407,86 @@ impl Network {
     /// Removes a declarative embedded `TEST` case by name.
     pub fn delete_test(&mut self, name: &str) -> bool {
         self.tests.remove(name).is_some()
+    }
+
+    /// Registers or updates a DB-stored `CUSTOM_PRIMITIVE` plugin (`Name:PRIMITIVE(...)`),
+    /// materializing it as a `LinkType::Prim` relation in the Nucleo metamodel so it can be
+    /// queried directly and called from `VR` clauses and `RULE` LHS/RHS.
+    pub fn define_custom_primitive(&mut self, def: CustomPrimitiveDef) -> AbrialResult<ObjectId> {
+        if self.config.strict_v16 {
+            return Err(AbrialError::Schema(format!(
+                "CUSTOM_PRIMITIVE '{}' is disabled in strict_v16 mode",
+                def.name
+            )));
+        }
+        validate_custom_primitive(&def)?;
+        if PrimitiveOp::from_name(&def.name).is_some() {
+            return Err(AbrialError::Schema(format!(
+                "cannot redefine built-in primitive '{}'",
+                def.name
+            )));
+        }
+        // If updating an existing custom primitive, remove its previous LinkDef first.
+        if self.custom_primitives.contains_key(&def.name) {
+            let _ = self.delete_link(&def.name);
+        } else if let Some(existing_lid) = self.link_id(&def.name) {
+            let ltype = self.links[&existing_lid].ltype;
+            return Err(AbrialError::Schema(format!(
+                "relation '{}' already exists with type {}",
+                def.name, ltype
+            )));
+        }
+
+        let mut aspects = Vec::with_capacity(def.inputs.len() + 1);
+        for inp in &def.inputs {
+            let dom_id = self.ensure_class(&inp.domain_name)?;
+            aspects.push(AspectInput {
+                name: inp.name.clone(),
+                param_names: Vec::new(),
+                aspect_type: AspectType::Uniq,
+                hold: false,
+                is_ref: true,
+                is_source: true,
+                domain_class: dom_id,
+            });
+        }
+        let out_dom = self.ensure_class(&def.output.domain_name)?;
+        aspects.push(AspectInput {
+            name: def.output.name.clone(),
+            param_names: Vec::new(),
+            aspect_type: AspectType::Target,
+            hold: false,
+            is_ref: false,
+            is_source: false,
+            domain_class: out_dom,
+        });
+
+        let lid = self.define_link(&def.name, LinkType::Prim, aspects, Vec::new())?;
+        self.custom_primitives.insert(def.name.clone(), def);
+        Ok(lid)
+    }
+
+    /// Looks up a registered `CUSTOM_PRIMITIVE` plugin by name.
+    pub fn custom_primitive(&self, name: &str) -> Option<&CustomPrimitiveDef> {
+        self.custom_primitives.get(name)
+    }
+
+    /// Iterates over all DB-stored `CUSTOM_PRIMITIVE` plugins in deterministic name order.
+    pub fn custom_primitives(&self) -> impl Iterator<Item = &CustomPrimitiveDef> {
+        self.custom_primitives.values()
+    }
+
+    /// Deletes a registered `CUSTOM_PRIMITIVE` plugin and its `LinkType::Prim` descriptor.
+    pub fn delete_custom_primitive(&mut self, name: &str) -> AbrialResult<()> {
+        if self.custom_primitives.remove(name).is_none() {
+            return Err(AbrialError::Schema(format!(
+                "custom primitive '{name}' not found"
+            )));
+        }
+        if self.link_id(name).is_some() {
+            self.delete_link(name)?;
+        }
+        Ok(())
     }
 
     /// Records or updates the rule-transaction provenance for `fid`.

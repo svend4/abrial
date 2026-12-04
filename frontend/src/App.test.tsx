@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
 import FactList from './components/FactList';
+import HypertableView from './components/HypertableView';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import RuleDebugger from './components/RuleDebugger';
@@ -1707,5 +1708,204 @@ describe('Abrial Frontend UI', () => {
     fireEvent.change(screen.getByLabelText('New branch name'), { target: { value: 'exp' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create Branch' }));
     expect(await screen.findByText(/Created branch 'exp'/)).toBeInTheDocument();
+  });
+
+  it('renders Stage 9C CQRS Hypertable and Auto-Generated Object Form with Nucleo UI metadata', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/views/class/')) {
+        return jsonResponse({
+          class_name: 'Person',
+          class_categ: 'ITEM',
+          parents: [],
+          subclasses: ['Employee'],
+          columns: [
+            {
+              key: 'Age\\Who->Years',
+              link_name: 'Age',
+              link_type: 'REAL',
+              subject_aspect: 'Who',
+              subject_index: 0,
+              target_aspect: 'Years',
+              target_index: 1,
+              aspect_type: 'UNIQ',
+              domain_class: 'INT',
+              domain_categ: 'VALUE',
+              title: 'Возраст (лет)',
+              reverse_title: null,
+              mask: '00',
+              empty_text: 'Не указан',
+              width: 12,
+              wide_detail: null,
+              is_root_attr: true,
+              is_body_attr: false,
+              is_class_column: true,
+              editable: true,
+              arity: 2,
+            },
+          ],
+          rows: [
+            {
+              object_id: 77,
+              name: 'Alice',
+              class_name: 'Person',
+              value: null,
+              cells: {
+                'Age\\Who->Years': [
+                  {
+                    fact_id: 101,
+                    object_id: 88,
+                    display: '30',
+                    raw_value: 30,
+                    is_object_ref: false,
+                  },
+                ],
+              },
+            },
+          ],
+          total_rows: 1,
+          offset: 0,
+          limit: 50,
+          has_ui_metadata: true,
+        });
+      }
+      if (url.includes('/views/object/77/form')) {
+        return jsonResponse({
+          object_id: 77,
+          name: 'Alice',
+          class_name: 'Person',
+          class_categ: 'ITEM',
+          value: null,
+          root_fields: [
+            {
+              section: 'root',
+              column: {
+                key: 'Age\\Who->Years',
+                link_name: 'Age',
+                link_type: 'REAL',
+                subject_aspect: 'Who',
+                subject_index: 0,
+                target_aspect: 'Years',
+                target_index: 1,
+                aspect_type: 'UNIQ',
+                domain_class: 'INT',
+                domain_categ: 'VALUE',
+                title: 'Возраст (лет)',
+                reverse_title: null,
+                mask: '00',
+                empty_text: 'Не указан',
+                width: 12,
+                wide_detail: null,
+                is_root_attr: true,
+                is_body_attr: false,
+                is_class_column: true,
+                editable: true,
+                arity: 2,
+              },
+              values: [
+                {
+                  fact_id: 101,
+                  object_id: 88,
+                  display: '30',
+                  raw_value: 30,
+                  is_object_ref: false,
+                },
+              ],
+              candidates: [],
+            },
+          ],
+          body_fields: [],
+          other_fields: [],
+        });
+      }
+      return jsonResponse({
+        ...sampleWorkspaceDetail,
+        classes: [
+          {
+            id: 10,
+            name: 'Person',
+            categ: 'ITEM',
+            parents: [],
+            genlk: null,
+            is_nucleo: false,
+          },
+        ],
+      });
+    });
+
+    render(<HypertableView kbId="family" onWorkspaceMutated={vi.fn()} />);
+
+    expect(await screen.findByText('CQRS Hypertables & Auto-Generated Forms')).toBeInTheDocument();
+    expect(await screen.findByText('Nucleo UI Metadata Active')).toBeInTheDocument();
+    expect(await screen.findByText(/Возраст \(лет\)/)).toBeInTheDocument();
+    expect(screen.getByText('Alice')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Form' }));
+    expect(await screen.findByText('Root Attributes (ROOTATR)')).toBeInTheDocument();
+    expect(screen.getByText('MASK: 00')).toBeInTheDocument();
+  });
+
+  it('supports Stage 9C DB Custom Primitives and UKIF v1.0 export in WorkspaceOverview', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/primitives') && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            revision: 2,
+            primitive: {
+              name: 'Tax20',
+              inputs: [{ name: 'Amt', domain: 'INT' }],
+              output: { name: 'Res', domain: 'INT' },
+              multi: false,
+              expr: 'round(Amt * 0.2)',
+              doc: null,
+              version: 1,
+              author: null,
+              ddl: 'Tax20:PRIMITIVE(IN=(Amt:INT), OUT=Res:INT, EXPR="round(Amt * 0.2)")',
+            },
+          },
+          201,
+        );
+      }
+      if (url.includes('/primitives')) {
+        return jsonResponse({ custom: [], builtin: ['ADD'], custom_count: 0, builtin_count: 1 });
+      }
+      if (url.includes('/ukif')) {
+        return jsonResponse({ ukif_version: '1.0', ontology: { classes: [], links: [] } });
+      }
+      if (url.includes('/branches')) {
+        return jsonResponse({ id: 'family', active_branch: 'main', branches: [] });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 1,
+          can_undo: false,
+          can_redo: false,
+          undo_label: null,
+          redo_label: null,
+          total: 0,
+          entries: [],
+        });
+      }
+      if (url.includes('/revisions')) {
+        return jsonResponse({ id: 'family', current_revision: 1, revisions: [1] });
+      }
+      return jsonResponse({ ...sampleWorkspaceDetail, active_branch: 'main' });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={vi.fn()} />);
+    expect(await screen.findByText('DB Custom Primitives (CUSTOM_PRIMITIVE)')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Custom primitive name'), { target: { value: 'Tax20' } });
+    fireEvent.change(screen.getByLabelText('Custom primitive expression'), {
+      target: { value: 'round(X * 0.2)' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Primitive' }));
+    expect(await screen.findByText(/Saved CUSTOM_PRIMITIVE 'Tax20'/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export UKIF' }));
+    expect(await screen.findByText(/Exported UKIF v1.0 JSON/)).toBeInTheDocument();
   });
 });

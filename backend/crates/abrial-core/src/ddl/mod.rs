@@ -23,6 +23,7 @@ pub struct LoadReport {
     pub associations_loaded: usize,
     pub rules_loaded: usize,
     pub tests_loaded: usize,
+    pub primitives_loaded: usize,
 }
 
 /// Loads a `.AB` DDL source into `net` using Abrial's two-pass resolution:
@@ -81,6 +82,9 @@ pub fn load_statements(
             }
             net.define_link(&l.name, LinkType::Real, aspects, l.keys.clone())?;
             report.links_loaded += 1;
+        } else if let Statement::CustomPrimitive(cp) = stmt {
+            net.define_custom_primitive(cp.def.clone())?;
+            report.primitives_loaded += 1;
         }
     }
 

@@ -13,6 +13,7 @@ import {
   WorkspaceSummary,
 } from './api/client';
 import FactList from './components/FactList';
+import HypertableView from './components/HypertableView';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import SemanticSearch from './components/SemanticSearch';
@@ -278,6 +279,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/macro" className={({ isActive }) => (isActive ? 'active' : '')}>
           Abris Macro
         </NavLink>
+        <NavLink to="/views" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Views &amp; Forms
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -413,6 +417,17 @@ export const AppShell: React.FC = () => {
               <MacroStudio
                 kbId={selectedKbId}
                 preset={activeWorkspace?.preset ?? 'empty'}
+                currentRevision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/views"
+            element={
+              <HypertableView
+                kbId={selectedKbId}
                 currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}
                 onWorkspaceMutated={handleWorkspaceMutated}

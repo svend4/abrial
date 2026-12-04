@@ -1,12 +1,15 @@
+mod lsp;
+
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     analysis_report_to_json, impact_report_to_json, json_str, load_report_to_json,
     query_plan_to_json, query_result_to_json, stats_to_json, test_suite_report_to_json,
+    ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, load_ddl, load_statements, parse_ddl, DerivationNode, Network, NucleoConfig,
-    QueryOptions,
+    export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, DerivationNode,
+    Network, NucleoConfig, QueryOptions,
 };
 use std::collections::HashMap;
 use std::env;
@@ -39,6 +42,12 @@ COMMANDS:
       Load a .AB file executing all facts through the transactional rule engine.
   export <file>
       Canonicalize and export a .AB file (excluding immutable Nucleo).
+  ukif export <file.ab>
+      Export a .AB file into UKIF v1.0 JSON format.
+  ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
+      Import and verify a UKIF v1.0 JSON file (optionally exporting canonical .AB DDL).
+  lsp
+      Start a JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio for .AB files.
   macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
       Evaluate an Abris 1 macro template or OOP DB method against a .AB file.
   repl [file]
@@ -199,6 +208,29 @@ fn main() -> ExitCode {
                 cmd_export(config, PathBuf::from(&rest[0]))
             }
         }
+        "ukif" => {
+            if rest.len() != 2 {
+                Err(
+                    "usage: abrial ukif export <file.ab> | abrial ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]"
+                        .to_string(),
+                )
+            } else {
+                match rest[0].as_str() {
+                    "export" => cmd_ukif_export(config, PathBuf::from(&rest[1])),
+                    "import" => cmd_ukif_import(
+                        config,
+                        PathBuf::from(&rest[1]),
+                        has_flag("--export-ab"),
+                        has_flag("--run-rules"),
+                        has_flag("--json"),
+                    ),
+                    other => Err(format!(
+                        "unknown ukif subcommand '{other}' (expected 'export' or 'import')"
+                    )),
+                }
+            }
+        }
+        "lsp" => lsp::run_stdio_lsp(config),
         "macro" => {
             let obj_flag = flags
                 .iter()
@@ -496,6 +528,48 @@ fn cmd_run(config: NucleoConfig, file: PathBuf, export: bool, json: bool) -> Res
 fn cmd_export(config: NucleoConfig, file: PathBuf) -> Result<(), String> {
     let (net, _) = load_file_into_network(config, &file, false)?;
     print!("{}", export_ddl(&net));
+    Ok(())
+}
+
+fn cmd_ukif_export(config: NucleoConfig, file: PathBuf) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    println!("{}", export_ukif(&net, ts));
+    Ok(())
+}
+
+fn cmd_ukif_import(
+    config: NucleoConfig,
+    file: PathBuf,
+    export_ab: bool,
+    run_rules: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let src = fs::read_to_string(&file)
+        .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+    let mut net = Network::with_config(config).map_err(|e| e.to_string())?;
+    let report = import_ukif(&mut net, &src, run_rules).map_err(|e| e.to_string())?;
+    if export_ab {
+        print!("{}", export_ddl(&net));
+    } else if as_json {
+        println!("{}", ukif_import_report_to_json(&report));
+    } else {
+        println!(
+            "UKIF v{} imported: classes={}, links={}, primitives={}, objects={}, facts={}, rules={}, tests={} (checksum_verified={:?})",
+            report.ukif_version,
+            report.classes_imported,
+            report.links_imported,
+            report.custom_primitives_imported,
+            report.objects_imported,
+            report.facts_imported,
+            report.rules_imported,
+            report.tests_imported,
+            report.checksum_verified
+        );
+    }
     Ok(())
 }
 

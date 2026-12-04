@@ -7,7 +7,34 @@ use crate::primitives::PrimitiveOp;
 use crate::storage::Network;
 use crate::vr::{QueryArg, QueryOptions};
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ExplainTimer(Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExplainTimer {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+    fn elapsed_us(&self) -> u64 {
+        self.0.elapsed().as_micros() as u64
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ExplainTimer;
+
+#[cfg(target_arch = "wasm32")]
+impl ExplainTimer {
+    fn start() -> Self {
+        Self
+    }
+    fn elapsed_us(&self) -> u64 {
+        0
+    }
+}
 
 /// One scheduled step inside a `VIRT` clause execution plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,11 +107,11 @@ impl Network {
                 elapsed_us: None,
             };
             if analyze {
-                let t0 = Instant::now();
+                let t0 = ExplainTimer::start();
                 let (res, steps) = self.query_str_with_steps(expr, options)?;
                 plan.actual_rows = Some(res.rows.len());
                 plan.actual_steps = Some(steps);
-                plan.elapsed_us = Some(t0.elapsed().as_micros() as u64);
+                plan.elapsed_us = Some(t0.elapsed_us());
             }
             return Ok(plan);
         }
@@ -211,15 +238,36 @@ impl Network {
                     elapsed_us: None,
                 }
             }
-            LinkType::Prim => unreachable!(),
+            LinkType::Prim => {
+                let is_multi = self.custom_primitive(&ldef.name).is_some_and(|cp| cp.multi);
+                QueryPlan {
+                    expr: expr.to_string(),
+                    relation: ldef.name.clone(),
+                    relation_type: "CUSTOM_PRIM".to_string(),
+                    strategy: if is_multi {
+                        "CustomPrimitiveSandbox(Multi)".to_string()
+                    } else {
+                        "CustomPrimitiveSandbox".to_string()
+                    },
+                    selected_slot: None,
+                    estimated_rows: 1,
+                    uses_tabling: false,
+                    clauses: Vec::new(),
+                    recommendations,
+                    analyzed: analyze,
+                    actual_rows: None,
+                    actual_steps: None,
+                    elapsed_us: None,
+                }
+            }
         };
 
         if analyze {
-            let t0 = Instant::now();
+            let t0 = ExplainTimer::start();
             let (res, steps) = self.query_str_with_steps(expr, options)?;
             plan.actual_rows = Some(res.rows.len());
             plan.actual_steps = Some(steps);
-            plan.elapsed_us = Some(t0.elapsed().as_micros() as u64);
+            plan.elapsed_us = Some(t0.elapsed_us());
         }
 
         Ok(plan)
@@ -431,7 +479,22 @@ impl Network {
                     60 + (bound_non_target as u32).min(10)
                 }
             }
-            LinkType::Prim => 1,
+            LinkType::Prim => {
+                if let Some(cdef) = self.custom_primitive(&atom.rel_name) {
+                    let all_in_bound = atom
+                        .args
+                        .iter()
+                        .take(cdef.inputs.len())
+                        .all(|t| is_bound(t));
+                    if all_in_bound {
+                        90
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                }
+            }
         };
 
         match atom.quantifier {

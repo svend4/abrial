@@ -49,6 +49,7 @@ fn stage8c_macro_eval_db_library_oop_dispatch_and_atomic_mutations() {
         load_demos: true,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

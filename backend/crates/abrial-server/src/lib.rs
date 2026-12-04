@@ -1,19 +1,25 @@
 pub mod diff;
 pub mod http;
+pub mod metrics;
+pub mod openapi;
 pub mod persistence;
 pub mod router;
+pub mod security;
 pub mod state;
 
 use crate::http::{read_http_request, HttpResponse};
-use crate::router::handle_request;
+use crate::metrics::ServerMetrics;
+use crate::router::handle_request_with_metrics;
+use crate::security::{check_auth, RateLimiter, Role};
 use crate::state::WorkspaceManager;
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Number of HTTP worker threads serving concurrent client connections.
 pub const SERVER_WORKER_THREADS: usize = 16;
@@ -29,6 +35,14 @@ pub struct ServerConfig {
     pub load_demos: bool,
     pub roget_path: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
+    /// Optional API tokens -> RBAC Role map. Empty = auth disabled (opt-in).
+    pub auth_tokens: BTreeMap<String, Role>,
+    /// Optional per-IP rate limit in requests/sec (`None` = disabled).
+    pub rate_limit_rps: Option<u32>,
+    /// Burst size for token-bucket rate limiter (defaults to `max(rps, 10)`).
+    pub rate_limit_burst: u32,
+    /// Enable structured one-line HTTP access logs to stderr.
+    pub access_log: bool,
 }
 
 impl Default for ServerConfig {
@@ -41,6 +55,10 @@ impl Default for ServerConfig {
             load_demos: true,
             roget_path: state::discover_roget_path(),
             data_dir: None,
+            auth_tokens: BTreeMap::new(),
+            rate_limit_rps: None,
+            rate_limit_burst: 20,
+            access_log: false,
         }
     }
 }
@@ -87,11 +105,10 @@ pub fn spawn_server(config: ServerConfig) -> Result<RunningServer, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
-    let cors = config.cors_origin.clone();
-    let static_dir = config.static_dir.clone();
+    let runtime = Arc::new(ServerRuntime::from_config(&config));
 
     let join = thread::spawn(move || {
-        serve_loop(listener, state, cors, static_dir, shutdown_bg);
+        serve_loop(listener, state, runtime, shutdown_bg);
     });
 
     Ok(RunningServer {
@@ -114,30 +131,59 @@ pub fn run_blocking(config: ServerConfig) -> Result<(), String> {
         Some(dir) => format!(", persisted in {}", dir.display()),
         None => ", in-memory".to_string(),
     };
+    let auth_msg = if config.auth_tokens.is_empty() {
+        ""
+    } else {
+        ", auth=RBAC"
+    };
+    let rl_msg = match config.rate_limit_rps {
+        Some(rps) => format!(", rate_limit={rps}rps"),
+        None => String::new(),
+    };
     let state = Arc::new(RwLock::new(mgr));
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener =
         TcpListener::bind(&bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     println!(
-        "Abrial Semantic Server listening on http://{addr} ({ws_count} workspace(s) ready{persistence_msg})"
+        "Abrial Semantic Server listening on http://{addr} ({ws_count} workspace(s) ready{persistence_msg}{auth_msg}{rl_msg})"
     );
     let shutdown = Arc::new(AtomicBool::new(false));
-    serve_loop(
-        listener,
-        state,
-        config.cors_origin,
-        config.static_dir,
-        shutdown,
-    );
+    let runtime = Arc::new(ServerRuntime::from_config(&config));
+    serve_loop(listener, state, runtime, shutdown);
     Ok(())
+}
+
+struct ServerRuntime {
+    cors: String,
+    static_dir: Option<PathBuf>,
+    auth_tokens: BTreeMap<String, Role>,
+    rate_limiter: Option<RateLimiter>,
+    metrics: Arc<ServerMetrics>,
+    access_log: bool,
+}
+
+impl ServerRuntime {
+    fn from_config(cfg: &ServerConfig) -> Self {
+        let rate_limiter = cfg
+            .rate_limit_rps
+            .filter(|&r| r > 0)
+            .map(|rps| RateLimiter::new(rps, cfg.rate_limit_burst));
+        Self {
+            cors: cfg.cors_origin.clone(),
+            static_dir: cfg.static_dir.clone(),
+            auth_tokens: cfg.auth_tokens.clone(),
+            rate_limiter,
+            metrics: Arc::new(ServerMetrics::new()),
+            access_log: cfg.access_log,
+        }
+    }
 }
 
 struct ConnectionJob {
     stream: TcpStream,
     state: Arc<RwLock<WorkspaceManager>>,
-    cors: String,
-    static_dir: Option<PathBuf>,
+    runtime: Arc<ServerRuntime>,
 }
 
 struct ThreadPool {
@@ -183,6 +229,7 @@ impl ThreadPool {
             let mut rejected = match err {
                 TrySendError::Full(j) | TrySendError::Disconnected(j) => j,
             };
+            rejected.runtime.metrics.inc_queue_rejected();
             let _ = rejected
                 .stream
                 .set_write_timeout(Some(Duration::from_secs(2)));
@@ -192,7 +239,7 @@ impl ThreadPool {
                 "SERVER_BUSY",
                 "Server worker queue is full; please retry shortly",
             );
-            let _ = resp.write_to(&mut rejected.stream, &rejected.cors);
+            let _ = resp.write_to(&mut rejected.stream, &rejected.runtime.cors);
         }
     }
 }
@@ -208,21 +255,97 @@ impl Drop for ThreadPool {
 }
 
 fn handle_connection(mut job: ConnectionJob) {
+    let started = Instant::now();
+    let peer = job
+        .stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     let _ = job.stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = job.stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut req_method = String::from("?");
+    let mut req_path = String::from("?");
+
     let resp = match read_http_request(&job.stream) {
-        Ok(Some(req)) => handle_request(&req, &job.state, job.static_dir.as_deref()),
+        Ok(Some(req)) => {
+            req_method = req.method.clone();
+            req_path = req.path.clone();
+
+            // 1. Optional per-IP rate limiting (never blocks healthcheck)
+            if let Some(ref rl) = job.runtime.rate_limiter {
+                let is_health =
+                    req.method == "GET" && req.path.trim_end_matches('/') == "/api/v1/health";
+                if !is_health && !rl.check(&peer) {
+                    job.runtime.metrics.inc_rate_limited();
+                    let resp = HttpResponse::error_json(
+                        429,
+                        "Too Many Requests",
+                        "RATE_LIMITED",
+                        "Rate limit exceeded; please retry shortly",
+                    )
+                    .with_header("Retry-After", "1");
+                    let dur = started.elapsed().as_millis() as u64;
+                    job.runtime.metrics.record_request(resp.status, dur);
+                    let _ = resp.write_to(&mut job.stream, &job.runtime.cors);
+                    return;
+                }
+            }
+
+            // 2. Optional Auth & RBAC
+            if let Err((status, reason, code, msg)) = check_auth(
+                &job.runtime.auth_tokens,
+                &req.method,
+                &req.path,
+                &req.headers,
+            ) {
+                job.runtime.metrics.inc_auth_rejected();
+                let mut resp = HttpResponse::error_json(status, reason, code, msg);
+                if status == 401 {
+                    resp = resp.with_header("WWW-Authenticate", "Bearer");
+                }
+                let dur = started.elapsed().as_millis() as u64;
+                job.runtime.metrics.record_request(resp.status, dur);
+                let _ = resp.write_to(&mut job.stream, &job.runtime.cors);
+                return;
+            }
+
+            let resp = handle_request_with_metrics(
+                &req,
+                &job.state,
+                job.runtime.static_dir.as_deref(),
+                Some(&job.runtime.metrics),
+            );
+            if req.method == "POST"
+                && (req.path.ends_with("/facts") || req.path.ends_with("/events"))
+            {
+                if resp.status == 201 {
+                    job.runtime.metrics.inc_rule_tx_committed();
+                } else if resp.status == 409 {
+                    job.runtime.metrics.inc_rule_tx_rolled_back();
+                }
+            }
+            resp
+        }
         Ok(None) => return,
         Err((status, reason, msg)) => HttpResponse::error_json(status, reason, "HTTP_ERROR", &msg),
     };
-    let _ = resp.write_to(&mut job.stream, &job.cors);
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    job.runtime.metrics.record_request(resp.status, duration_ms);
+    if job.runtime.access_log {
+        eprintln!(
+            "http peer={peer} method={req_method} path={req_path} status={} duration_ms={duration_ms}",
+            resp.status
+        );
+    }
+    let _ = resp.write_to(&mut job.stream, &job.runtime.cors);
 }
 
 fn serve_loop(
     listener: TcpListener,
     state: Arc<RwLock<WorkspaceManager>>,
-    cors_origin: String,
-    static_dir: Option<PathBuf>,
+    runtime: Arc<ServerRuntime>,
     shutdown: Arc<AtomicBool>,
 ) {
     let pool = ThreadPool::new(SERVER_WORKER_THREADS, SERVER_MAX_QUEUED_CONNECTIONS);
@@ -236,8 +359,7 @@ fn serve_loop(
         pool.try_submit(ConnectionJob {
             stream: conn,
             state: Arc::clone(&state),
-            cors: cors_origin.clone(),
-            static_dir: static_dir.clone(),
+            runtime: Arc::clone(&runtime),
         });
     }
     // Dropping `pool` here gracefully joins all in-flight worker threads before exiting.

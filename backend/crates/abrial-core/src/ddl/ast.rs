@@ -1,3 +1,4 @@
+use crate::custom_prim::CustomPrimitiveDef;
 use crate::ids::AspectType;
 
 /// 1-based source position in a `.AB` DDL file.
@@ -18,6 +19,14 @@ pub enum Statement {
     Association(AssociationClause),
     Rule(RuleAst),
     Test(TestCaseAst),
+    CustomPrimitive(CustomPrimitiveAst),
+}
+
+/// Declarative DB-stored custom primitive (`Name:PRIMITIVE(...)`, Stage 9C / `B-8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomPrimitiveAst {
+    pub def: CustomPrimitiveDef,
+    pub span: Span,
 }
 
 /// Anonymous DATA/STRUCT declaration: `#42:ClassName`

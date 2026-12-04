@@ -1,0 +1,149 @@
+//! OpenAPI 3.1.0 specification (`GET /api/v1/openapi.json`) and self-contained offline
+//! interactive API docs (`GET /api/v1/docs`) with zero external dependencies or CDN calls.
+
+/// Returns a complete, valid OpenAPI 3.1.0 JSON specification of the Abrial HTTP API.
+pub fn openapi_spec_json() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    format!(
+        r#"{{
+  "openapi": "3.1.0",
+  "info": {{
+    "title": "Abrial Semantic Active Database API",
+    "version": "{ver}",
+    "description": "Zero-dependency Rust semantic active database engine (Abrial v3.5): n-ary LINKs, reflexive Nucleo, VR associations, backtracking RULEs, CQRS Hypertables/Forms, DB-stored CUSTOM_PRIMITIVE plugins, UKIF v1.0, SHA-256 provenance, branches, and Prometheus metrics."
+  }},
+  "servers": [{{"url": "/api/v1", "description": "Default API v1 base"}}],
+  "components": {{
+    "securitySchemes": {{
+      "bearerAuth": {{"type": "http", "scheme": "bearer"}},
+      "apiKeyAuth": {{"type": "apiKey", "in": "header", "name": "X-API-Key"}}
+    }}
+  }},
+  "paths": {{
+    "/health": {{"get": {{"tags": ["System"], "summary": "Server health & workspace count", "responses": {{"200": {{"description": "Healthy"}}}}}}}},
+    "/metrics": {{"get": {{"tags": ["System"], "summary": "Prometheus text exposition metrics (also at /metrics)", "responses": {{"200": {{"description": "Prometheus metrics"}}}}}}}},
+    "/openapi.json": {{"get": {{"tags": ["System"], "summary": "OpenAPI 3.1.0 specification", "responses": {{"200": {{"description": "OpenAPI JSON"}}}}}}}},
+    "/docs": {{"get": {{"tags": ["System"], "summary": "Offline interactive API documentation", "responses": {{"200": {{"description": "HTML docs"}}}}}}}},
+    "/kb": {{
+      "get": {{"tags": ["Knowledge Bases"], "summary": "List all knowledge bases", "responses": {{"200": {{"description": "Workspace list"}}}}}},
+      "post": {{"tags": ["Knowledge Bases"], "summary": "Create a new knowledge base (Admin)", "responses": {{"201": {{"description": "Created"}}}}}}
+    }},
+    "/kb/{{id}}": {{
+      "get": {{"tags": ["Knowledge Bases"], "summary": "Inspect workspace schema, rules, stats", "responses": {{"200": {{"description": "Workspace detail"}}}}}},
+      "delete": {{"tags": ["Knowledge Bases"], "summary": "Delete workspace (Admin)", "responses": {{"200": {{"description": "Deleted"}}}}}}
+    }},
+    "/kb/{{id}}/ddl": {{
+      "get": {{"tags": ["DDL & UKIF"], "summary": "Export canonical .AB DDL (optional ?scope=all|struct|data|classes|links)", "responses": {{"200": {{"description": "DDL text"}}}}}},
+      "post": {{"tags": ["DDL & UKIF"], "summary": "Load .AB DDL statements into workspace", "responses": {{"200": {{"description": "Load report"}}}}}}
+    }},
+    "/kb/{{id}}/ukif": {{
+      "get": {{"tags": ["DDL & UKIF"], "summary": "Export workspace as UKIF v1.0 JSON", "responses": {{"200": {{"description": "UKIF v1.0 JSON"}}}}}},
+      "post": {{"tags": ["DDL & UKIF"], "summary": "Import UKIF v1.0 JSON (merge or replace)", "responses": {{"200": {{"description": "Import report"}}}}}}
+    }},
+    "/kb/{{id}}/views/class/{{class_name}}": {{
+      "get": {{"tags": ["CQRS Views"], "summary": "Paginated CQRS hypertable driven by CLASS/LINK + 8 Nucleo UI links", "responses": {{"200": {{"description": "HypertablePage"}}}}}}
+    }},
+    "/kb/{{id}}/views/object/{{oid}}/form": {{
+      "get": {{"tags": ["CQRS Views"], "summary": "Auto-generated editable object form grouped by ROOTATR/BODYATR", "responses": {{"200": {{"description": "ObjectFormSpec"}}}}}}
+    }},
+    "/kb/{{id}}/primitives": {{
+      "get": {{"tags": ["Plugins"], "summary": "List built-in and DB-stored CUSTOM_PRIMITIVE plugins", "responses": {{"200": {{"description": "Primitives list"}}}}}},
+      "post": {{"tags": ["Plugins"], "summary": "Register or update a DB-stored CUSTOM_PRIMITIVE", "responses": {{"201": {{"description": "Primitive saved"}}}}}}
+    }},
+    "/kb/{{id}}/primitives/{{name}}": {{
+      "delete": {{"tags": ["Plugins"], "summary": "Delete a DB-stored CUSTOM_PRIMITIVE", "responses": {{"200": {{"description": "Deleted"}}}}}}
+    }},
+    "/kb/{{id}}/graph": {{"get": {{"tags": ["Graph & Data"], "summary": "Filtered hypergraph projection (ego-graph, hops, search)", "responses": {{"200": {{"description": "Graph payload"}}}}}}}},
+    "/kb/{{id}}/facts": {{
+      "get": {{"tags": ["Graph & Data"], "summary": "List ground facts", "responses": {{"200": {{"description": "Facts list"}}}}}},
+      "post": {{"tags": ["Graph & Data"], "summary": "Assert ground fact through transactional rule engine", "responses": {{"201": {{"description": "TxReport"}}}}}}
+    }},
+    "/kb/{{id}}/facts/{{fid}}": {{"delete": {{"tags": ["Graph & Data"], "summary": "Retract fact (with HOLD cascade & rule checks)", "responses": {{"200": {{"description": "Retracted"}}}}}}}},
+    "/kb/{{id}}/facts/{{fid}}/why": {{"get": {{"tags": ["Explainability"], "summary": "Persistent rule provenance for a derived fact", "responses": {{"200": {{"description": "FactProvenance"}}}}}}}},
+    "/kb/{{id}}/events": {{"post": {{"tags": ["Graph & Data"], "summary": "Emit transient production rule event", "responses": {{"201": {{"description": "TxReport"}}}}}}}},
+    "/kb/{{id}}/objects": {{
+      "get": {{"tags": ["Graph & Data"], "summary": "List objects", "responses": {{"200": {{"description": "Objects list"}}}}}},
+      "post": {{"tags": ["Graph & Data"], "summary": "Create named or anonymous object", "responses": {{"201": {{"description": "Created"}}}}}}
+    }},
+    "/kb/{{id}}/objects/{{oid}}": {{
+      "patch": {{"tags": ["Graph & Data"], "summary": "Rename or update scalar value of an object", "responses": {{"200": {{"description": "Updated"}}}}}},
+      "delete": {{"tags": ["Graph & Data"], "summary": "Delete object and cascading links", "responses": {{"200": {{"description": "Deleted"}}}}}}
+    }},
+    "/kb/{{id}}/query": {{"post": {{"tags": ["Query & Logic"], "summary": "Evaluate REAL / VIRT / PRIM / CUSTOM_PRIM query with optional derivation trace", "responses": {{"200": {{"description": "QueryResult"}}}}}}}},
+    "/kb/{{id}}/explain": {{"post": {{"tags": ["Explainability"], "summary": "EXPLAIN / EXPLAIN ANALYZE query planner diagnostics", "responses": {{"200": {{"description": "QueryPlan"}}}}}}}},
+    "/kb/{{id}}/why-not": {{"post": {{"tags": ["Explainability"], "summary": "Counterfactual Why-Not / What-If rollback analysis", "responses": {{"200": {{"description": "WhyNotReport"}}}}}}}},
+    "/kb/{{id}}/analysis": {{"get": {{"tags": ["Static Analysis"], "summary": "Stratification, conflict detection, rule cycles, optional ?impact=<rel>", "responses": {{"200": {{"description": "AnalysisReport"}}}}}}}},
+    "/kb/{{id}}/tests/run": {{"post": {{"tags": ["Static Analysis"], "summary": "Run all embedded Name:TEST(...) verification cases on clones", "responses": {{"200": {{"description": "TestSuiteReport"}}}}}}}},
+    "/kb/{{id}}/rules/{{name}}": {{"patch": {{"tags": ["Query & Logic"], "summary": "Update rule priority or enabled state", "responses": {{"200": {{"description": "Updated rule"}}}}}}}},
+    "/kb/{{id}}/provenance/verify": {{"get": {{"tags": ["Explainability"], "summary": "Verify SHA-256 hash-chain integrity of workspace journal", "responses": {{"200": {{"description": "ChainVerification"}}}}}}}},
+    "/kb/{{id}}/branches": {{
+      "get": {{"tags": ["Branches & Merge"], "summary": "List logical branches", "responses": {{"200": {{"description": "Branches"}}}}}},
+      "post": {{"tags": ["Branches & Merge"], "summary": "Create new logical branch", "responses": {{"201": {{"description": "Created"}}}}}}
+    }},
+    "/kb/{{id}}/branches/merge": {{"post": {{"tags": ["Branches & Merge"], "summary": "Semantic 3-way merge of a branch into active KB", "responses": {{"200": {{"description": "MergeReport"}}}}}}}},
+    "/kb/{{id}}/branches/{{name}}/checkout": {{"post": {{"tags": ["Branches & Merge"], "summary": "Switch active branch", "responses": {{"200": {{"description": "Checked out"}}}}}}}},
+    "/kb/{{id}}/branches/{{name}}": {{"delete": {{"tags": ["Branches & Merge"], "summary": "Delete branch", "responses": {{"200": {{"description": "Deleted"}}}}}}}},
+    "/kb/{{id}}/macro/eval": {{"post": {{"tags": ["Macros"], "summary": "Evaluate Abris 1 macro template or OOP method", "responses": {{"200": {{"description": "Macro output"}}}}}}}},
+    "/kb/{{id}}/macros": {{"get": {{"tags": ["Macros"], "summary": "List DB-stored macros", "responses": {{"200": {{"description": "Macros"}}}}}}}},
+    "/kb/{{id}}/history": {{"get": {{"tags": ["History"], "summary": "List workspace revision journal", "responses": {{"200": {{"description": "Journal entries"}}}}}}}},
+    "/kb/{{id}}/undo": {{"post": {{"tags": ["History"], "summary": "Undo last revision (Admin)", "responses": {{"200": {{"description": "Reverted"}}}}}}}},
+    "/kb/{{id}}/redo": {{"post": {{"tags": ["History"], "summary": "Redo reverted revision (Admin)", "responses": {{"200": {{"description": "Restored"}}}}}}}}
+  }}
+}}"#
+    )
+}
+
+/// Self-contained zero-CDN HTML interactive OpenAPI explorer (`GET /api/v1/docs`).
+pub const DOCS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Abrial Semantic API Docs (OpenAPI 3.1)</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;line-height:1.5}
+    .wrap{max-width:1040px;margin:0 auto}
+    h1{margin:0 0 8px;font-size:1.6rem;color:#f8fafc}
+    .sub{color:#94a3b8;margin-bottom:20px;font-size:.95rem}
+    .bar{display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap}
+    input{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:8px 12px;font-size:.9rem}
+    .ep{background:#1e293b;border:1px solid #334155;border-radius:8px;margin-bottom:10px;padding:12px 14px}
+    .ep-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    .m{font-weight:700;font-size:.78rem;padding:3px 8px;border-radius:4px;min-width:56px;text-align:center}
+    .GET{background:#0284c7;color:#fff}.POST{background:#16a34a;color:#fff}.PATCH{background:#d97706;color:#fff}.PUT{background:#7c3aed;color:#fff}.DELETE{background:#dc2626;color:#fff}
+    .p{font-family:ui-monospace,monospace;font-size:.92rem;color:#f8fafc}
+    .tag{font-size:.74rem;background:#334155;color:#cbd5e1;padding:2px 7px;border-radius:99px;margin-left:auto}
+    .sum{color:#94a3b8;font-size:.86rem;margin-top:4px}
+    a{color:#38bdf8}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Abrial Semantic Active Database API</h1>
+    <div class="sub">OpenAPI 3.1.0 offline explorer &mdash; raw spec: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a> &middot; metrics: <a href="/metrics">/metrics</a></div>
+    <div class="bar">
+      <input id="filter" placeholder="Filter endpoints..." style="flex:1;min-width:220px" />
+    </div>
+    <div id="list">Loading OpenAPI 3.1 specification...</div>
+  </div>
+  <script>
+    fetch('/api/v1/openapi.json').then(r=>r.json()).then(spec=>{
+      const items=[];
+      for(const [path,methods] of Object.entries(spec.paths||{})){
+        for(const [m,op] of Object.entries(methods)){
+          items.push({method:m.toUpperCase(),path,summary:op.summary||'',tag:(op.tags&&op.tags[0])||'General'});
+        }
+      }
+      const list=document.getElementById('list');
+      const render=(q)=>{
+        const needle=(q||'').toLowerCase();
+        const filtered=items.filter(x=>!needle||x.path.toLowerCase().includes(needle)||x.summary.toLowerCase().includes(needle)||x.tag.toLowerCase().includes(needle));
+        list.innerHTML=filtered.map(x=>`<div class="ep"><div class="ep-head"><span class="m ${x.method}">${x.method}</span><span class="p">/api/v1${x.path}</span><span class="tag">${x.tag}</span></div><div class="sum">${x.summary}</div></div>`).join('');
+      };
+      render('');
+      document.getElementById('filter').addEventListener('input',e=>render(e.target.value));
+    }).catch(err=>{document.getElementById('list').textContent='Failed to load spec: '+err;});
+  </script>
+</body>
+</html>
+"#;

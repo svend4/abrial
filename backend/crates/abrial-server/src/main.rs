@@ -1,4 +1,7 @@
-use abrial_server::{run_blocking, state::discover_roget_path, ServerConfig};
+use abrial_server::{
+    run_blocking, security::parse_api_keys, state::discover_roget_path, ServerConfig,
+};
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -25,6 +28,9 @@ OPTIONS:
   --static-dir <PATH>     Optional directory for built frontend SPA files
   --roget-path <PATH>     Optional path to class1.AB for the roget preset
   --data-dir <PATH>       Optional directory for persistent workspace snapshots/WAL (env: DATA_DIR)
+  --api-keys <SPEC>       Optional RBAC keys 'tok1:admin,tok2:editor,tok3:viewer' (env: ABRIAL_API_KEYS)
+  --rate-limit-rps <N>    Optional per-IP rate limit in req/sec (env: ABRIAL_RATE_LIMIT_RPS)
+  --access-log            Log each HTTP request to stderr (env: ABRIAL_ACCESS_LOG=1)
   --no-demos              Start with empty workspace registry
   --healthcheck [ADDR]    Probe GET /api/v1/health and exit 0 on HTTP 200",
             env!("CARGO_PKG_VERSION")
@@ -43,6 +49,32 @@ OPTIONS:
         return run_healthcheck(&addr);
     }
 
+    let auth_tokens = match env::var("ABRIAL_API_KEYS") {
+        Ok(spec) if !spec.trim().is_empty() => match parse_api_keys(&spec) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: invalid ABRIAL_API_KEYS: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => BTreeMap::new(),
+    };
+    let rate_limit_rps = env::var("ABRIAL_RATE_LIMIT_RPS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    let rate_limit_burst = env::var("ABRIAL_RATE_LIMIT_BURST")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| {
+            rate_limit_rps
+                .map(|r| r.saturating_mul(2).max(10))
+                .unwrap_or(20)
+        });
+    let access_log = env::var("ABRIAL_ACCESS_LOG")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
     let mut cfg = ServerConfig {
         host: env::var("API_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
         port: env::var("API_PORT")
@@ -60,6 +92,10 @@ OPTIONS:
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from),
+        auth_tokens,
+        rate_limit_rps,
+        rate_limit_burst,
+        access_log,
     };
 
     let mut i = 0;
@@ -94,6 +130,33 @@ OPTIONS:
             "--data-dir" if i + 1 < args.len() => {
                 cfg.data_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--api-keys" if i + 1 < args.len() => {
+                match parse_api_keys(&args[i + 1]) {
+                    Ok(m) => cfg.auth_tokens = m,
+                    Err(e) => {
+                        eprintln!("error: invalid --api-keys: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--rate-limit-rps" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u32>() {
+                    Ok(r) if r > 0 => {
+                        cfg.rate_limit_rps = Some(r);
+                        cfg.rate_limit_burst = r.saturating_mul(2).max(10);
+                    }
+                    _ => {
+                        eprintln!("error: invalid --rate-limit-rps '{}'", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--access-log" => {
+                cfg.access_log = true;
+                i += 1;
             }
             "--no-demos" => {
                 cfg.load_demos = false;

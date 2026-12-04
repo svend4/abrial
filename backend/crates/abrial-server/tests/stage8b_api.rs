@@ -44,6 +44,7 @@ fn stage8b_meta_queries_over_rest_api_keep_user_endpoints_clean() {
         load_demos: true,
         roget_path: None,
         data_dir: None,
+        ..ServerConfig::default()
     })
     .expect("spawn abrial-server");
     let addr = srv.addr;

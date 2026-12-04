@@ -5,6 +5,7 @@ members = [
     "crates/abrial-macro",
     "crates/abrial-cli",
     "crates/abrial-server",
+    "crates/abrial-wasm",
 ]
 
 [workspace.package]

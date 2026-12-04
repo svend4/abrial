@@ -1221,4 +1221,228 @@ export const abrialApi = {
       headers: revisionHeaders(expectedRevision),
     });
   },
+
+  // Stage 9C: CQRS Hypertables & Auto-Generated Forms
+  getClassHypertable(
+    kbId: string,
+    className: string,
+    options: {
+      search?: string;
+      sortBy?: string;
+      sortDesc?: boolean;
+      offset?: number;
+      limit?: number;
+      includeSubclasses?: boolean;
+    } = {},
+  ): Promise<HypertablePage> {
+    const params = new URLSearchParams();
+    if (options.search?.trim()) params.set('search', options.search.trim());
+    if (options.sortBy) params.set('sort_by', options.sortBy);
+    if (options.sortDesc) params.set('sort_desc', 'true');
+    if (options.offset !== undefined) params.set('offset', String(options.offset));
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.includeSubclasses !== undefined) {
+      params.set('include_subclasses', options.includeSubclasses ? 'true' : 'false');
+    }
+    const qs = params.toString();
+    return requestJson<HypertablePage>(
+      `/kb/${encodeId(kbId)}/views/class/${encodeId(className)}${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  getObjectForm(kbId: string, objectId: number): Promise<ObjectFormSpec> {
+    return requestJson<ObjectFormSpec>(`/kb/${encodeId(kbId)}/views/object/${objectId}/form`);
+  },
+
+  // Stage 9C: DB-stored CUSTOM_PRIMITIVE plugins
+  listPrimitives(kbId: string): Promise<PrimitivesListResponse> {
+    return requestJson<PrimitivesListResponse>(`/kb/${encodeId(kbId)}/primitives`);
+  },
+
+  upsertPrimitive(
+    kbId: string,
+    payload: UpsertPrimitiveInput,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; revision: number; primitive: CustomPrimitiveDef }> {
+    return requestJson<{ ok: boolean; revision: number; primitive: CustomPrimitiveDef }>(
+      `/kb/${encodeId(kbId)}/primitives`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  deletePrimitive(
+    kbId: string,
+    name: string,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; deleted: string; revision: number }> {
+    return requestJson<{ ok: boolean; deleted: string; revision: number }>(
+      `/kb/${encodeId(kbId)}/primitives/${encodeId(name)}`,
+      {
+        method: 'DELETE',
+        headers: revisionHeaders(expectedRevision),
+      },
+    );
+  },
+
+  // Stage 9C: UKIF v1.0 Interchange Format
+  async exportUkif(kbId: string): Promise<string> {
+    const response = await fetch(`${API_BASE}/kb/${encodeId(kbId)}/ukif`, {
+      headers: { Accept: 'application/json' },
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new ApiError(response.status, `HTTP_${response.status}`, text || 'UKIF export failed');
+    }
+    return text;
+  },
+
+  importUkif(
+    kbId: string,
+    ukif: string,
+    mode: 'merge' | 'replace' = 'merge',
+    runRules = false,
+    expectedRevision?: number,
+  ): Promise<UkifImportResponse> {
+    return requestJson<UkifImportResponse>(`/kb/${encodeId(kbId)}/ukif`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify({ ukif, mode, run_rules: runRules }),
+    });
+  },
 };
+
+export interface ColumnViewSpec {
+  key: string;
+  link_name: string;
+  link_type: string;
+  subject_aspect: string;
+  subject_index: number;
+  target_aspect: string;
+  target_index: number;
+  aspect_type: string;
+  domain_class: string;
+  domain_categ: string;
+  title: string;
+  reverse_title: string | null;
+  mask: string | null;
+  empty_text: string | null;
+  width: number | null;
+  wide_detail: number | null;
+  is_root_attr: boolean;
+  is_body_attr: boolean;
+  is_class_column: boolean;
+  editable: boolean;
+  arity: number;
+}
+
+export interface CellValue {
+  fact_id: number | null;
+  object_id: number | null;
+  display: string;
+  raw_value: string | number | null;
+  is_object_ref: boolean;
+}
+
+export interface HypertableRow {
+  object_id: number;
+  name: string;
+  class_name: string;
+  value: string | number | null;
+  cells: Record<string, CellValue[]>;
+}
+
+export interface HypertablePage {
+  class_name: string;
+  class_categ: string;
+  parents: string[];
+  subclasses: string[];
+  columns: ColumnViewSpec[];
+  rows: HypertableRow[];
+  total_rows: number;
+  offset: number;
+  limit: number;
+  has_ui_metadata: boolean;
+}
+
+export interface RefCandidate {
+  object_id: number;
+  label: string;
+  class_name: string;
+}
+
+export interface FormFieldSpec {
+  section: string;
+  column: ColumnViewSpec;
+  values: CellValue[];
+  candidates: RefCandidate[];
+}
+
+export interface ObjectFormSpec {
+  object_id: number;
+  name: string;
+  class_name: string;
+  class_categ: string;
+  value: string | number | null;
+  root_fields: FormFieldSpec[];
+  body_fields: FormFieldSpec[];
+  other_fields: FormFieldSpec[];
+}
+
+export interface CustomPrimitiveParam {
+  name: string;
+  domain: string;
+}
+
+export interface CustomPrimitiveDef {
+  name: string;
+  inputs: CustomPrimitiveParam[];
+  output: CustomPrimitiveParam;
+  multi: boolean;
+  expr: string;
+  doc: string | null;
+  version: number;
+  author: string | null;
+  ddl: string;
+}
+
+export interface UpsertPrimitiveInput {
+  name: string;
+  inputs: CustomPrimitiveParam[];
+  output: CustomPrimitiveParam;
+  multi?: boolean;
+  expr: string;
+  doc?: string;
+}
+
+export interface PrimitivesListResponse {
+  custom: CustomPrimitiveDef[];
+  builtin: string[];
+  custom_count: number;
+  builtin_count: number;
+}
+
+export interface UkifImportReport {
+  ukif_version: string;
+  classes_imported: number;
+  links_imported: number;
+  custom_primitives_imported: number;
+  objects_imported: number;
+  facts_imported: number;
+  associations_imported: number;
+  rules_imported: number;
+  tests_imported: number;
+  provenances_restored: number;
+  checksum_verified: boolean | null;
+  warnings: string[];
+}
+
+export interface UkifImportResponse {
+  ok: boolean;
+  revision: number;
+  report: UkifImportReport;
+  stats: NetworkStats;
+}
