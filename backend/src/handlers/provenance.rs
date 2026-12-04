@@ -4,6 +4,7 @@ use serde_json::json;
 use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use sha2::{Sha256, Digest};
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct ProvenanceChain {
@@ -66,12 +67,33 @@ pub async fn add_provenance_level(
 
     let id = Uuid::new_v4();
     let now = Utc::now();
-    let hash = format!("{:x}", id);
+
+    // Get the previous hash in this chain (highest level for this fact_id)
+    let previous_hash: Option<String> = sqlx::query_scalar(
+        "SELECT hash FROM provenance_chains WHERE fact_id = $1 ORDER BY level DESC LIMIT 1"
+    )
+    .bind(req.fact_id)
+    .fetch_optional(pool.get_ref())
+    .await
+    .unwrap_or(None);
+
+    // Compute real SHA256 hash of the content, chaining to previous
+    let content = format!(
+        "{}:{}:{}:{:.6}:{}",
+        req.level,
+        req.source,
+        req.reasoning,
+        req.confidence,
+        previous_hash.as_deref().unwrap_or("genesis")
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let hash = format!("{:x}", hasher.finalize());
 
     let result = sqlx::query_as::<_, ProvenanceChain>(
         r#"
-        INSERT INTO provenance_chains (id, fact_id, level, source, reasoning, confidence, hash, created_by, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO provenance_chains (id, fact_id, level, source, reasoning, confidence, hash, previous_hash, created_by, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING id, fact_id, level, source, reasoning, confidence, hash, previous_hash, created_by, created_at
         "#
     )
@@ -82,6 +104,7 @@ pub async fn add_provenance_level(
     .bind(&req.reasoning)
     .bind(req.confidence)
     .bind(&hash)
+    .bind(&previous_hash)
     .bind(&req.created_by)
     .bind(now)
     .fetch_one(pool.get_ref())

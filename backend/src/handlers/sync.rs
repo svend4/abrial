@@ -4,6 +4,7 @@ use serde_json::json;
 use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct CRDTState {
@@ -23,6 +24,8 @@ pub struct ApplyCRDTOperationRequest {
     pub timestamp_ms: i64,
     pub replica_id: String,
     pub data: serde_json::Value,
+    /// Optional vector clock for causal ordering: { "replica_id": lamport_clock }
+    pub vector_clock: Option<HashMap<String, i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,35 +34,61 @@ pub struct ResolveConflictRequest {
     pub replica_id: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ConflictAnalysis {
+    pub fact_id: Uuid,
+    pub concurrent_ops: Vec<CRDTState>,
+    pub resolved_state: Option<serde_json::Value>,
+    pub strategy: String,
+    pub conflict_detected: bool,
+}
+
+/// Detect if two operations are causally concurrent using vector clocks.
+/// Two ops are concurrent if neither happened-before the other.
+fn are_concurrent(vc1: &HashMap<String, i64>, vc2: &HashMap<String, i64>) -> bool {
+    let r1_dominates = vc1.iter().any(|(k, v)| vc2.get(k).map_or(true, |v2| v > v2));
+    let r2_dominates = vc2.iter().any(|(k, v)| vc1.get(k).map_or(true, |v2| v > v2));
+    r1_dominates && r2_dominates
+}
+
+/// Last-write-wins merge: return the operation with the highest timestamp_ms.
+/// For equal timestamps, prefer the lexicographically larger replica_id (deterministic).
+fn lww_merge(ops: &[CRDTState]) -> Option<&CRDTState> {
+    ops.iter().max_by(|a, b| {
+        a.timestamp_ms
+            .cmp(&b.timestamp_ms)
+            .then_with(|| a.replica_id.cmp(&b.replica_id))
+    })
+}
+
 pub async fn get_sync_state(
     pool: web::Data<PgPool>,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
-    let replica_id = query.get("replica_id").cloned();
-
-    if replica_id.is_none() {
-        return HttpResponse::BadRequest().json(json!({
+    let replica_id = match query.get("replica_id") {
+        Some(r) => r.clone(),
+        None => return HttpResponse::BadRequest().json(json!({
             "error": "replica_id query parameter required"
-        }));
-    }
+        })),
+    };
 
     let result = sqlx::query_as::<_, CRDTState>(
-        "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at FROM crdt_state WHERE replica_id = $1 LIMIT 100"
+        "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at \
+         FROM crdt_state WHERE replica_id = $1 ORDER BY timestamp_ms DESC LIMIT 100"
     )
-    .bind(replica_id.unwrap())
+    .bind(&replica_id)
     .fetch_all(pool.get_ref())
     .await;
 
     match result {
         Ok(states) => HttpResponse::Ok().json(json!({
             "crdt_state": states,
-            "count": states.len()
+            "count": states.len(),
+            "replica_id": replica_id
         })),
         Err(e) => {
             tracing::error!("Failed to get sync state: {}", e);
-            HttpResponse::InternalServerError().json(json!({
-                "error": "Failed to get sync state"
-            }))
+            HttpResponse::InternalServerError().json(json!({ "error": "Failed to get sync state" }))
         }
     }
 }
@@ -72,6 +101,26 @@ pub async fn apply_crdt_operation(
         return HttpResponse::BadRequest().json(json!({
             "error": "Operation must be insert, update, or delete"
         }));
+    }
+
+    // Advance Lamport clock: use max(incoming, local_max) + 1
+    let local_max: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(timestamp_ms), 0) FROM crdt_state WHERE fact_id = $1"
+    )
+    .bind(req.fact_id)
+    .fetch_one(pool.get_ref())
+    .await
+    .unwrap_or(0);
+
+    let lamport_ts = req.timestamp_ms.max(local_max) + 1;
+
+    // Enrich data with vector clock if provided
+    let mut data = req.data.clone();
+    if let Some(vc) = &req.vector_clock {
+        if let serde_json::Value::Object(ref mut map) = data {
+            map.insert("_vector_clock".to_string(), json!(vc));
+            map.insert("_lamport_ts".to_string(), json!(lamport_ts));
+        }
     }
 
     let id = Uuid::new_v4();
@@ -87,20 +136,22 @@ pub async fn apply_crdt_operation(
     .bind(id)
     .bind(req.fact_id)
     .bind(&req.operation)
-    .bind(req.timestamp_ms)
+    .bind(lamport_ts)
     .bind(&req.replica_id)
-    .bind(&req.data)
+    .bind(&data)
     .bind(now)
     .fetch_one(pool.get_ref())
     .await;
 
     match result {
-        Ok(state) => HttpResponse::Created().json(state),
+        Ok(state) => HttpResponse::Created().json(json!({
+            "state": state,
+            "lamport_ts": lamport_ts,
+            "note": "Lamport clock advanced to ensure causal ordering"
+        })),
         Err(e) => {
             tracing::error!("Failed to apply CRDT operation: {}", e);
-            HttpResponse::InternalServerError().json(json!({
-                "error": "Failed to apply CRDT operation"
-            }))
+            HttpResponse::InternalServerError().json(json!({ "error": "Failed to apply CRDT operation" }))
         }
     }
 }
@@ -109,40 +160,51 @@ pub async fn get_changes_since(
     pool: web::Data<PgPool>,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
-    let replica_id = query.get("replica_id").cloned();
-    let since_str = query.get("since").cloned();
-
-    if replica_id.is_none() || since_str.is_none() {
-        return HttpResponse::BadRequest().json(json!({
+    let replica_id = match query.get("replica_id") {
+        Some(r) => r.clone(),
+        None => return HttpResponse::BadRequest().json(json!({
             "error": "replica_id and since query parameters required"
-        }));
-    }
+        })),
+    };
+    let since_str = match query.get("since") {
+        Some(s) => s.clone(),
+        None => return HttpResponse::BadRequest().json(json!({
+            "error": "replica_id and since query parameters required"
+        })),
+    };
 
-    if let Ok(since_ms) = since_str.unwrap().parse::<i64>() {
-        let result = sqlx::query_as::<_, CRDTState>(
-            "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at FROM crdt_state WHERE replica_id = $1 AND timestamp_ms > $2 LIMIT 1000"
-        )
-        .bind(replica_id.unwrap())
-        .bind(since_ms)
-        .fetch_all(pool.get_ref())
-        .await;
+    let since_ms = match since_str.parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => return HttpResponse::BadRequest().json(json!({
+            "error": "Invalid since timestamp — must be integer milliseconds"
+        })),
+    };
 
-        match result {
-            Ok(changes) => HttpResponse::Ok().json(json!({
-                "changes": changes,
-                "count": changes.len()
-            })),
-            Err(e) => {
-                tracing::error!("Failed to get changes: {}", e);
-                HttpResponse::InternalServerError().json(json!({
-                    "error": "Failed to get changes"
-                }))
-            }
+    // Return all operations after `since` from ALL replicas except the requesting one
+    // so it can catch up with concurrent changes
+    let result = sqlx::query_as::<_, CRDTState>(
+        "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at \
+         FROM crdt_state \
+         WHERE timestamp_ms > $1 AND replica_id != $2 \
+         ORDER BY timestamp_ms ASC \
+         LIMIT 1000"
+    )
+    .bind(since_ms)
+    .bind(&replica_id)
+    .fetch_all(pool.get_ref())
+    .await;
+
+    match result {
+        Ok(changes) => HttpResponse::Ok().json(json!({
+            "changes": changes,
+            "count": changes.len(),
+            "since_ms": since_ms,
+            "requesting_replica": replica_id
+        })),
+        Err(e) => {
+            tracing::error!("Failed to get changes: {}", e);
+            HttpResponse::InternalServerError().json(json!({ "error": "Failed to get changes" }))
         }
-    } else {
-        HttpResponse::BadRequest().json(json!({
-            "error": "Invalid since timestamp format"
-        }))
     }
 }
 
@@ -150,30 +212,45 @@ pub async fn resolve_conflict(
     pool: web::Data<PgPool>,
     req: web::Json<ResolveConflictRequest>,
 ) -> HttpResponse {
-    // Placeholder for semantic conflict resolution
-    // In real implementation, this would apply rules to merge operations
-
-    let result = sqlx::query_as::<_, CRDTState>(
-        "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at FROM crdt_state WHERE fact_id = $1 ORDER BY timestamp_ms DESC LIMIT 1"
+    // Fetch all ops for this fact across all replicas
+    let ops = sqlx::query_as::<_, CRDTState>(
+        "SELECT id, fact_id, operation, timestamp_ms, replica_id, data, created_at \
+         FROM crdt_state WHERE fact_id = $1 ORDER BY timestamp_ms ASC"
     )
     .bind(req.fact_id)
-    .fetch_optional(pool.get_ref())
+    .fetch_all(pool.get_ref())
     .await;
 
-    match result {
-        Ok(Some(state)) => HttpResponse::Ok().json(json!({
-            "resolved": true,
-            "winning_state": state,
-            "strategy": "last_write_wins"
-        })),
-        Ok(None) => HttpResponse::NotFound().json(json!({
-            "error": "No conflicts to resolve"
+    match ops {
+        Ok(all_ops) if !all_ops.is_empty() => {
+            // Check for concurrent operations (same lamport tick, different replicas)
+            let max_ts = all_ops.iter().map(|o| o.timestamp_ms).max().unwrap_or(0);
+            let concurrent: Vec<&CRDTState> = all_ops
+                .iter()
+                .filter(|o| o.timestamp_ms == max_ts)
+                .collect();
+
+            let conflict_detected = concurrent.len() > 1;
+
+            // Apply LWW merge to get the winning state
+            let winner = lww_merge(&all_ops);
+
+            HttpResponse::Ok().json(json!({
+                "fact_id": req.fact_id,
+                "conflict_detected": conflict_detected,
+                "concurrent_ops": concurrent.len(),
+                "total_ops": all_ops.len(),
+                "winning_state": winner,
+                "strategy": if conflict_detected { "last_write_wins_with_replica_tiebreak" } else { "causal_ordering" },
+                "resolved": true
+            }))
+        }
+        Ok(_) => HttpResponse::NotFound().json(json!({
+            "error": "No operations found for this fact"
         })),
         Err(e) => {
             tracing::error!("Failed to resolve conflict: {}", e);
-            HttpResponse::InternalServerError().json(json!({
-                "error": "Failed to resolve conflict"
-            }))
+            HttpResponse::InternalServerError().json(json!({ "error": "Failed to resolve conflict" }))
         }
     }
 }

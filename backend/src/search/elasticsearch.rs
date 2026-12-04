@@ -82,29 +82,49 @@ impl ElasticsearchClient {
             _ => {}
         }
 
+        // Shared analysis block: bilingual Russian+English analyzer
+        let bilingual_analysis = json!({
+            "analyzer": {
+                "default": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "russian_stop", "english_stop", "russian_stemmer"]
+                },
+                "russian_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "russian_stop", "russian_stemmer"]
+                },
+                "english_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "english_stop", "english_stemmer"]
+                }
+            },
+            "filter": {
+                "russian_stop": { "type": "stop", "stopwords": "_russian_" },
+                "english_stop": { "type": "stop", "stopwords": "_english_" },
+                "russian_stemmer": { "type": "stemmer", "language": "russian" },
+                "english_stemmer": { "type": "stemmer", "language": "english" }
+            }
+        });
+
         let body = match index_name {
             "facts" => json!({
                 "settings": {
                     "number_of_shards": 1,
                     "number_of_replicas": 0,
-                    "analysis": {
-                        "analyzer": {
-                            "default": {
-                                "type": "standard",
-                                "stopwords": "_english_"
-                            }
-                        }
-                    }
+                    "analysis": bilingual_analysis
                 },
                 "mappings": {
                     "properties": {
                         "entity_id": { "type": "keyword" },
                         "property": { "type": "keyword" },
-                        "value": { "type": "text", "analyzer": "default" },
+                        "value": { "type": "text", "analyzer": "default", "fields": { "ru": { "type": "text", "analyzer": "russian_analyzer" } } },
                         "confidence": { "type": "float" },
                         "provenance": { "type": "text" },
                         "kb_id": { "type": "keyword" },
-                        "content": { "type": "text", "analyzer": "default" },
+                        "content": { "type": "text", "analyzer": "default", "fields": { "ru": { "type": "text", "analyzer": "russian_analyzer" } } },
                         "timestamp": { "type": "date" }
                     }
                 }
@@ -113,20 +133,13 @@ impl ElasticsearchClient {
                 "settings": {
                     "number_of_shards": 1,
                     "number_of_replicas": 0,
-                    "analysis": {
-                        "analyzer": {
-                            "default": {
-                                "type": "standard",
-                                "stopwords": "_english_"
-                            }
-                        }
-                    }
+                    "analysis": bilingual_analysis
                 },
                 "mappings": {
                     "properties": {
-                        "name": { "type": "text", "analyzer": "default" },
-                        "description": { "type": "text", "analyzer": "default" },
-                        "content": { "type": "text", "analyzer": "default" },
+                        "name": { "type": "text", "analyzer": "default", "fields": { "ru": { "type": "text", "analyzer": "russian_analyzer" } } },
+                        "description": { "type": "text", "analyzer": "default", "fields": { "ru": { "type": "text", "analyzer": "russian_analyzer" } } },
+                        "content": { "type": "text", "analyzer": "default", "fields": { "ru": { "type": "text", "analyzer": "russian_analyzer" } } },
                         "timestamp": { "type": "date" }
                     }
                 }
@@ -241,18 +254,20 @@ impl ElasticsearchClient {
         query: &str,
         limit: usize,
     ) -> Result<SearchResponse, String> {
+        // Query both default (bilingual) and Russian-stemmed subfields
         let search_body = json!({
             "size": limit,
             "query": {
                 "multi_match": {
                     "query": query,
-                    "fields": ["content^2", "entity_id", "property", "value"],
+                    "fields": ["content^2", "content.ru^3", "entity_id", "property", "value", "value.ru^2"],
                     "type": "best_fields"
                 }
             },
             "highlight": {
                 "fields": {
                     "content": {},
+                    "content.ru": {},
                     "value": {}
                 }
             }
@@ -267,20 +282,44 @@ impl ElasticsearchClient {
         query: &str,
         limit: usize,
     ) -> Result<SearchResponse, String> {
+        // Fuzzy match across both default and Russian-stemmed fields
         let search_body = json!({
             "size": limit,
             "query": {
-                "match": {
-                    "content": {
-                        "query": query,
-                        "fuzziness": "AUTO",
-                        "boost": 2.0
-                    }
+                "bool": {
+                    "should": [
+                        {
+                            "match": {
+                                "content": {
+                                    "query": query,
+                                    "fuzziness": "AUTO",
+                                    "boost": 2.0
+                                }
+                            }
+                        },
+                        {
+                            "match": {
+                                "content.ru": {
+                                    "query": query,
+                                    "boost": 3.0
+                                }
+                            }
+                        },
+                        {
+                            "match": {
+                                "value.ru": {
+                                    "query": query,
+                                    "boost": 2.0
+                                }
+                            }
+                        }
+                    ]
                 }
             },
             "highlight": {
                 "fields": {
-                    "content": {}
+                    "content": {},
+                    "content.ru": {}
                 }
             }
         });
