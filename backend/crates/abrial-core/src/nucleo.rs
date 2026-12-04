@@ -87,6 +87,16 @@ pub struct NucleoIds {
     pub rel_once: ObjectId,
     pub rel_rep: ObjectId,
 
+    // Core UI/presentation metadata REAL relations (`nucleo.htm:870-910`)
+    pub rel_bodyatr: ObjectId,
+    pub rel_rootatr: ObjectId,
+    pub rel_title: ObjectId,
+    pub rel_titlr: ObjectId,
+    pub rel_mask: ObjectId,
+    pub rel_no_txt: ObjectId,
+    pub rel_wide: ObjectId,
+    pub rel_wider: ObjectId,
+
     // Optional Abrial 3.0 metadata relations (disabled when `strict_v16 = true`)
     pub rel_nickname: Option<ObjectId>,
     pub rel_comment: Option<ObjectId>,
@@ -141,6 +151,65 @@ impl NucleoIds {
             LinkType::Prim => self.ltype_prim,
             LinkType::Event => self.ltype_event,
         }
+    }
+
+    /// Returns `true` if `cid` is a Nucleo schema or AST descriptor class (`CLASS`, `LINK`, `SLOT`,
+    /// `RULE`, `KEY_`, `ALT`, `COND`, `RALT`, `RCOND`, `VARI`, `RVAR`, `REF`, `LITER`).
+    pub fn is_meta_class(&self, cid: ObjectId) -> bool {
+        cid == self.class
+            || cid == self.link
+            || cid == self.slot
+            || cid == self.rule
+            || cid == self.key_cls
+            || cid == self.alt
+            || cid == self.cond
+            || cid == self.ralt
+            || cid == self.rcond
+            || cid == self.vari
+            || cid == self.rvar
+            || cid == self.ref_cls
+            || cid == self.liter
+    }
+
+    /// Returns `true` if `lid` is an automatically materialized reflexive metamodel link
+    /// (excluded from user `.AB` data export and default user `GET /facts`/`GET /graph` views,
+    /// while remaining fully queryable via `query_str` / `include_nucleo=true`).
+    /// Note: User-authored metadata links (`NICKNAME`, `COMMENT`, `TITLE`, `MASK`, `WIDE`, etc.)
+    /// return `false` so their user facts round-trip losslessly in `.AB` exports.
+    pub fn is_auto_reflexive_link(&self, lid: ObjectId) -> bool {
+        lid == self.rel_name
+            || lid == self.rel_genlk
+            || lid == self.rel_domain
+            || lid == self.rel_isa
+            || lid == self.rel_categ
+            || lid == self.rel_ltype
+            || lid == self.rel_aname
+            || lid == self.rel_sl_lk
+            || lid == self.rel_keys
+            || lid == self.rel_aspkey
+            || lid == self.rel_atype
+            || lid == self.rel_hold
+            || lid == self.rel_poly
+            || lid == self.rel_local
+            || lid == self.rel_sour
+            || lid == self.rel_alts
+            || lid == self.rel_alva
+            || lid == self.rel_vname
+            || lid == self.rel_varis
+            || lid == self.rel_condi
+            || lid == self.rel_pred
+            || lid == self.rel_mems
+            || lid == self.rel_robj
+            || lid == self.rel_lval
+            || lid == self.rel_rconds
+            || lid == self.rel_ralts
+            || lid == self.rel_rvars
+            || lid == self.rel_rargs
+            || lid == self.rel_rpred
+            || lid == self.rel_racts
+            || lid == self.rel_neg
+            || lid == self.rel_once
+            || lid == self.rel_rep
     }
 }
 
@@ -314,28 +383,32 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         slot,
         "ANAME",
         LinkType::Real,
-        vec![ref_uniq("SLOT", slot), target("NAME", str_cls)],
+        vec![
+            ref_set("ASPECTS", link),
+            target("ANAM2", str_cls),
+            ref_uniq("ASPOFLK", slot),
+        ],
     );
     let rel_sl_lk = net.register_bootstrap_link(
         link,
         slot,
         "SL_LK",
         LinkType::Real,
-        vec![ref_uniq("SLOT", slot), ref_list("LINK", link)],
+        vec![ref_list("LINK_SLOTS", link), ref_uniq("SLOT_LINK", slot)],
     );
     let rel_keys = net.register_bootstrap_link(
         link,
         slot,
         "KEYS",
         LinkType::Real,
-        vec![ref_set("LINK", link), ref_uniq("KEY", akey)],
+        vec![ref_list("KEYS", link), ref_uniq("RELAT", akey)],
     );
     let rel_aspkey = net.register_bootstrap_link(
         link,
         slot,
         "ASPKEY",
         LinkType::Real,
-        vec![ref_set("KEY", akey), ref_set("SLOT", slot)],
+        vec![ref_set("ASPKEY", slot), ref_list("KEYASP", akey)],
     );
     let rel_atype = net.register_bootstrap_link(
         link,
@@ -391,14 +464,18 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         slot,
         "VNAME",
         LinkType::Real,
-        vec![ref_uniq("VARI", vari), target("NAME", str_cls)],
+        vec![
+            ref_set("VARIABLES", link),
+            target("VNAM2", str_cls),
+            ref_uniq("VAR_OF_REL", vari),
+        ],
     );
     let rel_varis = net.register_bootstrap_link(
         link,
         slot,
         "VARIS",
         LinkType::Real,
-        vec![ref_set("LINK", link), ref_uniq("VARI", vari)],
+        vec![ref_list("VARIS", slot), ref_set("VAR_OF", vari)],
     );
     let rel_condi = net.register_bootstrap_link(
         link,
@@ -454,7 +531,11 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         slot,
         "RVARS",
         LinkType::Real,
-        vec![ref_set("RULE", rule), ref_uniq("RVAR", rvar)],
+        vec![
+            ref_set("VARS", rule),
+            target("VNAME", str_cls),
+            ref_uniq("RULE", rvar),
+        ],
     );
     let rel_rargs = net.register_bootstrap_link(
         link,
@@ -498,6 +579,69 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         LinkType::Real,
         vec![ref_set("ACOND", acond)],
     );
+
+    // Core UI/presentation metadata REAL relations (`nucleo.htm:870-910`).
+    let rel_bodyatr = net.register_bootstrap_link(
+        link,
+        slot,
+        "BODYATR",
+        LinkType::Real,
+        vec![ref_uniq("BODYATR", class), ref_set("BODY_OF", slot)],
+    );
+    let rel_rootatr = net.register_bootstrap_link(
+        link,
+        slot,
+        "ROOTATR",
+        LinkType::Real,
+        vec![ref_uniq("ROOTATR", class), ref_set("ROOT_OF", slot)],
+    );
+    let rel_title = net.register_bootstrap_link(
+        link,
+        slot,
+        "TITLE",
+        LinkType::Real,
+        vec![ref_uniq("TITLE", slot), ref_uniq("TITLE_OF", str_cls)],
+    );
+    let rel_titlr = net.register_bootstrap_link(
+        link,
+        slot,
+        "TITLR",
+        LinkType::Real,
+        vec![ref_uniq("TITLER", slot), ref_uniq("TITLEROF", str_cls)],
+    );
+    let rel_mask = net.register_bootstrap_link(
+        link,
+        slot,
+        "MASK",
+        LinkType::Real,
+        vec![ref_uniq("MASK", slot), ref_uniq("MASK_OF", str_cls)],
+    );
+    let rel_no_txt = net.register_bootstrap_link(
+        link,
+        slot,
+        "NO_TXT",
+        LinkType::Real,
+        vec![ref_uniq("NO_TXT", slot), ref_uniq("NO_TXT_OF", str_cls)],
+    );
+    let rel_wide = net.register_bootstrap_link(
+        link,
+        slot,
+        "WIDE",
+        LinkType::Real,
+        vec![ref_uniq("WIDE", slot), ref_uniq("WIDE_OF", int)],
+    );
+    let rel_wider = net.register_bootstrap_link(
+        link,
+        slot,
+        "WIDER",
+        LinkType::Real,
+        vec![ref_uniq("WIDER", slot), ref_uniq("WIDER_OF", int)],
+    );
+
+    // Register core `GENLK` naming relations for `SLOT`, `VARI`, and `RVAR` (`nucleo.htm:837-868`).
+    net.set_bootstrap_genlk(slot, "ANAME", rel_aname);
+    net.set_bootstrap_genlk(vari, "VNAME", rel_vname);
+    net.set_bootstrap_genlk(rvar, "RVARS", rel_rvars);
 
     // Optional Abrial 3.0 metadata relations (used by `TestDB.ab` and `abrisref.htm:1179`).
     let (rel_nickname, rel_comment) = if net.config().strict_v16 {
@@ -625,6 +769,14 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         rel_neg,
         rel_once,
         rel_rep,
+        rel_bodyatr,
+        rel_rootatr,
+        rel_title,
+        rel_titlr,
+        rel_mask,
+        rel_no_txt,
+        rel_wide,
+        rel_wider,
         rel_nickname,
         rel_comment,
         prim_add,
@@ -650,8 +802,6 @@ pub(crate) fn bootstrap_nucleo(net: &mut Network) -> AbrialResult<NucleoIds> {
         prim_strlen,
     };
 
-    // 6. Emit core reflexive metamodel facts so `Nucleo` itself is queryable identically to user data.
-    net.emit_nucleo_reflexive_facts(&ids)?;
-
+    // Core reflexive facts are emitted immediately after `Network::with_config` installs `ids`.
     Ok(ids)
 }

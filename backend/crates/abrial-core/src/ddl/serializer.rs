@@ -147,10 +147,7 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                 !o.is_nucleo
                     && o.value.is_none()
                     && o.name.is_some()
-                    && o.class_id != nuc.class
-                    && o.class_id != nuc.link
-                    && o.class_id != nuc.slot
-                    && o.class_id != nuc.rule
+                    && !nuc.is_meta_class(o.class_id)
             })
             .collect();
         user_objs.sort_by_key(|o| o.id);
@@ -168,10 +165,7 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                 !o.is_nucleo
                     && o.value.is_none()
                     && o.name.is_none()
-                    && o.class_id != nuc.class
-                    && o.class_id != nuc.link
-                    && o.class_id != nuc.slot
-                    && o.class_id != nuc.rule
+                    && !nuc.is_meta_class(o.class_id)
             })
             .collect();
         anon_objs.sort_by_key(|o| o.id);
@@ -181,21 +175,8 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
             }
         }
 
-        // 5. User facts (excluding auto-emitted reflexive Nucleo schema facts and transient events).
+        // 5. User facts (excluding auto-emitted reflexive Nucleo schema/AST facts and transient events).
         //    For links with a `LIST` aspect, emit facts in exact bucket order so `MOVE` reordering round-trips losslessly.
-        let skip_reflexive = [
-            nuc.rel_categ,
-            nuc.rel_isa,
-            nuc.rel_ltype,
-            nuc.rel_sl_lk,
-            nuc.rel_domain,
-            nuc.rel_atype,
-            nuc.rel_hold,
-            nuc.rel_sour,
-            nuc.rel_poly,
-            nuc.rel_local,
-            nuc.rel_genlk,
-        ];
         let mut emitted_facts: HashSet<FactId> = HashSet::new();
         let mut ordered_fact_ids: Vec<FactId> = Vec::new();
 
@@ -218,7 +199,7 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                             if let Some(f) = net.fact(fid) {
                                 if !f.is_nucleo
                                     && !f.is_event
-                                    && !skip_reflexive.contains(&f.link_id)
+                                    && !nuc.is_auto_reflexive_link(f.link_id)
                                     && emitted_facts.insert(fid)
                                 {
                                     ordered_fact_ids.push(fid);
@@ -235,7 +216,7 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
             .filter(|f| {
                 !f.is_nucleo
                     && !f.is_event
-                    && !skip_reflexive.contains(&f.link_id)
+                    && !nuc.is_auto_reflexive_link(f.link_id)
                     && !emitted_facts.contains(&f.id)
             })
             .collect();

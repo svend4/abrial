@@ -802,19 +802,6 @@ fn handle_list_facts(
 
     let net = &ws.network;
     let nuc = net.nucleo();
-    let skip_reflexive = [
-        nuc.rel_categ,
-        nuc.rel_isa,
-        nuc.rel_ltype,
-        nuc.rel_sl_lk,
-        nuc.rel_domain,
-        nuc.rel_atype,
-        nuc.rel_hold,
-        nuc.rel_sour,
-        nuc.rel_poly,
-        nuc.rel_local,
-        nuc.rel_genlk,
-    ];
 
     let all: Vec<_> = net
         .facts()
@@ -822,7 +809,7 @@ fn handle_list_facts(
             if f.is_event {
                 return false;
             }
-            if !include_nucleo && (f.is_nucleo || skip_reflexive.contains(&f.link_id)) {
+            if !include_nucleo && (f.is_nucleo || nuc.is_auto_reflexive_link(f.link_id)) {
                 return false;
             }
             if let Some(rel) = relation_filter {
@@ -1224,7 +1211,6 @@ fn handle_list_objects(
     let limit = req.query_usize("limit", 100).clamp(1, 1000);
     let offset = req.query_usize("offset", 0);
 
-    let nuc = net.nucleo();
     let candidate_ids: Vec<ObjectId> = if let Some(cls_name) = class_filter {
         let Some(cid) = net.class_id(cls_name) else {
             return HttpResponse::error_json(
@@ -1243,21 +1229,7 @@ fn handle_list_objects(
         }
     } else {
         net.objects()
-            .filter(|o| {
-                if !include_nucleo {
-                    if o.is_nucleo {
-                        return false;
-                    }
-                    if o.class_id == nuc.class
-                        || o.class_id == nuc.link
-                        || o.class_id == nuc.slot
-                        || o.class_id == nuc.rule
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
+            .filter(|o| include_nucleo || !net.is_meta_object(o.id))
             .map(|o| o.id)
             .collect()
     };

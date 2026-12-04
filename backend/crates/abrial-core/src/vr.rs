@@ -1920,21 +1920,63 @@ impl Network {
                             args.push(QueryArg::Var(ident.clone()));
                         }
                     } else {
-                        // Local path constant lookup
+                        // Local path constant lookup (walk GENLK parent class when available so
+                        // `Link\Slot` disambiguates class/link name collisions cleanly).
+                        let mut class_chain = vec![dom_cls];
+                        let mut curr_cls = dom_cls;
+                        let str_cls = self.nucleo().str_cls;
+                        for _ in 0..(path.len() - 1) {
+                            let parent_cls = self
+                                .class_def(curr_cls)
+                                .and_then(|c| c.genlk_id)
+                                .and_then(|lid| self.link_def(lid))
+                                .and_then(|ldef| {
+                                    ldef.aspects
+                                        .iter()
+                                        .find(|a| {
+                                            a.form.domain_class != curr_cls
+                                                && a.form.domain_class != str_cls
+                                        })
+                                        .or_else(|| {
+                                            ldef.aspects
+                                                .iter()
+                                                .find(|a| a.form.domain_class != str_cls)
+                                        })
+                                        .map(|a| a.form.domain_class)
+                                })
+                                .unwrap_or(self.nucleo().tobj);
+                            class_chain.push(parent_cls);
+                            curr_cls = parent_cls;
+                        }
+                        class_chain.reverse();
+
                         let mut curr: Option<ObjectId> = None;
                         for (i, seg) in path.iter().enumerate() {
                             if i == 0 {
-                                curr = self
-                                    .global_dict
-                                    .iter()
-                                    .find(|((_, n), _)| n == seg)
-                                    .map(|(_, &id)| id);
+                                let root_cls = class_chain[0];
+                                curr = if root_cls == self.nucleo().link {
+                                    self.link_id(seg)
+                                } else if root_cls == self.nucleo().class {
+                                    self.class_id(seg)
+                                } else {
+                                    self.find_item(root_cls, seg).or_else(|| {
+                                        self.global_dict
+                                            .iter()
+                                            .find(|((_, n), _)| n == seg)
+                                            .map(|(_, &id)| id)
+                                    })
+                                };
                             } else if let Some(p) = curr {
                                 curr = self
                                     .local_dict
-                                    .iter()
-                                    .find(|((par, _, n), _)| *par == p && n == seg)
-                                    .map(|(_, &id)| id);
+                                    .get(&(p, class_chain[i], seg.clone()))
+                                    .copied()
+                                    .or_else(|| {
+                                        self.local_dict
+                                            .iter()
+                                            .find(|((par, _, n), _)| *par == p && n == seg)
+                                            .map(|(_, &id)| id)
+                                    });
                             }
                         }
                         let oid = curr.ok_or_else(|| {

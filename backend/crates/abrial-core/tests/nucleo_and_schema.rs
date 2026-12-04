@@ -11,8 +11,8 @@ fn nucleo_bootstrap_and_immutability() {
     // 27 core classes from nucleo.htm DDL dump, 0 user classes initially.
     assert_eq!(stats.total_classes, 27);
     assert_eq!(stats.user_classes, 0);
-    // Core REAL relations (33) + v3.0 NICKNAME/COMMENT (2) + 19 core PRIM + 2 v3.0 PRIM (`MOD`, `STRLEN`) = 56 links.
-    assert_eq!(stats.total_links, 56);
+    // Core REAL metamodel (33) + 8 UI metadata links + v3.0 NICKNAME/COMMENT (2) + 19 core PRIM + 2 v3.0 PRIM (`MOD`, `STRLEN`) = 64 links.
+    assert_eq!(stats.total_links, 64);
     assert_eq!(stats.user_links, 0);
 
     // Core ISA inheritance (`nucleo.htm:983-999`, all 14 edges including `ISA(VAR, AMEM)`)
@@ -48,7 +48,7 @@ fn nucleo_bootstrap_and_immutability() {
     assert!(strict.link_id("COMMENT").is_none());
     assert!(strict.link_id("MOD").is_none());
     assert!(strict.link_id("STRLEN").is_none());
-    assert_eq!(strict.stats().total_links, 52);
+    assert_eq!(strict.stats().total_links, 60);
 }
 
 #[test]

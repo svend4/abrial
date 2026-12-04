@@ -110,20 +110,6 @@ impl Network {
         let mut edges: Vec<GraphEdge> = Vec::new();
         let nuc = self.nucleo();
 
-        let skip_reflexive = [
-            nuc.rel_categ,
-            nuc.rel_isa,
-            nuc.rel_ltype,
-            nuc.rel_sl_lk,
-            nuc.rel_domain,
-            nuc.rel_atype,
-            nuc.rel_hold,
-            nuc.rel_sour,
-            nuc.rel_poly,
-            nuc.rel_local,
-            nuc.rel_genlk,
-        ];
-
         // 1. Schema view (`CLASS` nodes + `ISA` edges + `LINK` hubs to domains)
         if matches!(query.mode, GraphMode::Schema | GraphMode::Both) {
             for cdef in self.classes() {
@@ -258,10 +244,7 @@ impl Network {
                 if obj.is_nucleo
                     || obj.value.is_some()
                     || obj.name.is_none()
-                    || obj.class_id == nuc.class
-                    || obj.class_id == nuc.link
-                    || obj.class_id == nuc.slot
-                    || obj.class_id == nuc.rule
+                    || nuc.is_meta_class(obj.class_id)
                 {
                     continue;
                 }
@@ -273,7 +256,7 @@ impl Network {
                     continue;
                 }
                 if !query.include_nucleo
-                    && (fact.is_nucleo || skip_reflexive.contains(&fact.link_id))
+                    && (fact.is_nucleo || nuc.is_auto_reflexive_link(fact.link_id))
                 {
                     continue;
                 }

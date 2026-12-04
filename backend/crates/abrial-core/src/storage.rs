@@ -1,4 +1,4 @@
-use crate::ddl::ast::{AssociationClause, Quantifier, RuleAst};
+use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermAst};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 use crate::nucleo::{bootstrap_nucleo, NucleoIds};
@@ -130,6 +130,13 @@ pub struct Network {
     /// Rule lookup by name.
     pub(crate) rule_by_name: BTreeMap<String, ObjectId>,
 
+    /// Materialized reflexive `KEY_` descriptor objects owned by each user `LINK`.
+    pub(crate) link_key_objects: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Materialized reflexive AST objects (`ALT`, `COND`, `VARI`, `REF`, `LITER`, values) owned by each VR `LINK`.
+    pub(crate) vr_ast_objects: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Materialized reflexive AST objects (`RALT`, `RCOND`, `RVAR`, `REF`, `LITER`, values) owned by each `RULE`.
+    pub(crate) rule_ast_objects: HashMap<ObjectId, Vec<ObjectId>>,
+
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
     pub(crate) active_events: Vec<FactId>,
@@ -171,12 +178,16 @@ impl Network {
             rules_by_predicate: HashMap::new(),
             neg_rules_by_predicate: HashMap::new(),
             rule_by_name: BTreeMap::new(),
+            link_key_objects: HashMap::new(),
+            vr_ast_objects: HashMap::new(),
+            rule_ast_objects: HashMap::new(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),
         };
         let ids = bootstrap_nucleo(&mut net)?;
-        net.nucleo = Some(ids);
+        net.nucleo = Some(ids.clone());
+        net.emit_nucleo_reflexive_facts(&ids)?;
         Ok(net)
     }
 
@@ -190,16 +201,55 @@ impl Network {
             .expect("Nucleo is always initialized after construction")
     }
 
+    /// Returns `true` if `id` is a Nucleo object, a schema/AST descriptor (`CLASS`, `LINK`, `SLOT`,
+    /// `RULE`, `KEY_`, `ALT`, `COND`, `RALT`, `RCOND`, `VARI`, `RVAR`, `REF`, `LITER`), or a scalar
+    /// value whose only incident facts belong to auto-materialized reflexive Nucleo relations.
+    pub fn is_meta_object(&self, id: ObjectId) -> bool {
+        let Some(rec) = self.objects.get(&id) else {
+            return false;
+        };
+        if rec.is_nucleo {
+            return true;
+        }
+        let nuc = self.nucleo();
+        if nuc.is_meta_class(rec.class_id) {
+            return true;
+        }
+        if rec.value.is_some() {
+            if let Some(inc) = self.obj_facts.get(&id) {
+                if !inc.is_empty()
+                    && inc.iter().all(|&(fid, _)| {
+                        self.facts
+                            .get(&fid)
+                            .is_some_and(|f| f.is_nucleo || nuc.is_auto_reflexive_link(f.link_id))
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn stats(&self) -> NetworkStats {
+        let nuc = self.nucleo();
         NetworkStats {
             total_classes: self.classes.len(),
             user_classes: self.classes.values().filter(|c| !c.is_nucleo).count(),
             total_links: self.links.len(),
             user_links: self.links.values().filter(|l| !l.is_nucleo).count(),
             total_objects: self.objects.len(),
-            user_objects: self.objects.values().filter(|o| !o.is_nucleo).count(),
+            user_objects: self
+                .objects
+                .values()
+                .filter(|o| !self.is_meta_object(o.id))
+                .count(),
             total_facts: self.facts.len(),
-            user_facts: self.facts.values().filter(|f| !f.is_nucleo).count(),
+            user_facts: self
+                .facts
+                .values()
+                .filter(|f| !f.is_nucleo && !f.is_event && !nuc.is_auto_reflexive_link(f.link_id))
+                .count(),
             associations: self.associations.len(),
             rules: self.rules.len(),
         }
@@ -308,6 +358,39 @@ impl Network {
         }
     }
 
+    pub(crate) fn set_bootstrap_genlk(
+        &mut self,
+        class_id: ObjectId,
+        link_name: &str,
+        link_id: ObjectId,
+    ) {
+        if let Some(c) = self.classes.get_mut(&class_id) {
+            c.genlk_name = Some(link_name.to_string());
+            c.genlk_id = Some(link_id);
+        }
+        if let Some(ldef) = self.links.get_mut(&link_id) {
+            for asp in &mut ldef.aspects {
+                if asp.form.domain_class == class_id {
+                    asp.form.is_local = true;
+                }
+            }
+        }
+    }
+
+    fn create_bootstrap_str(&mut self, str_cls: ObjectId, text: &str) -> ObjectId {
+        let id = self.alloc_obj_id();
+        let rec = ObjectRecord {
+            id,
+            class_id: str_cls,
+            name: None,
+            parent_scope: None,
+            value: Some(Value::Str(text.to_string())),
+            is_nucleo: true,
+        };
+        self.objects.insert(id, rec);
+        id
+    }
+
     pub(crate) fn register_bootstrap_link(
         &mut self,
         link_meta_id: ObjectId,
@@ -342,11 +425,10 @@ impl Network {
                 .get(&a.domain_class)
                 .map(|c| c.categ == Categ::Super)
                 .unwrap_or(false);
-            let slot_name = format!("{name}\\{}", a.name);
             let slot_rec = ObjectRecord {
                 id: slot_id,
                 class_id: slot_meta_id,
-                name: Some(slot_name.clone()),
+                name: Some(a.name.clone()),
                 parent_scope: Some(id),
                 value: None,
                 is_nucleo: true,
@@ -354,7 +436,6 @@ impl Network {
             self.objects.insert(slot_id, slot_rec);
             self.local_dict
                 .insert((id, slot_meta_id, a.name.clone()), slot_id);
-            self.global_dict.insert((slot_meta_id, slot_name), slot_id);
             aspects.push(AspectDef {
                 id: slot_id,
                 name: a.name,
@@ -389,20 +470,40 @@ impl Network {
     }
 
     pub(crate) fn emit_nucleo_reflexive_facts(&mut self, ids: &NucleoIds) -> AbrialResult<()> {
-        // Emit CATEG and ISA facts for all core classes.
-        let class_snapshots: Vec<(ObjectId, Categ, Vec<ObjectId>)> = self
+        // Emit CATEG, ISA, and GENLK facts for all core classes.
+        let class_snapshots: Vec<(ObjectId, Categ, Vec<ObjectId>, Option<ObjectId>)> = self
             .classes
             .values()
-            .map(|c| (c.id, c.categ, c.parents.clone()))
+            .map(|c| (c.id, c.categ, c.parents.clone(), c.genlk_id))
             .collect();
-        for (cid, categ, parents) in class_snapshots {
+        for (cid, categ, parents, genlk_id) in class_snapshots {
             self.insert_fact_raw(ids.rel_categ, vec![cid, ids.categ_obj(categ)], true, false)?;
             for p in parents {
                 self.insert_fact_raw(ids.rel_isa, vec![cid, p], true, false)?;
             }
+            if let Some(glid) = genlk_id {
+                self.insert_fact_raw(ids.rel_genlk, vec![cid, glid], true, false)?;
+            }
         }
 
-        // Emit LTYPE, SL_LK, DOMAIN, ATYPE, HOLD, SOUR, POLY facts for all core links.
+        // Emit NAME facts for core global named objects (`CLASS`, `LINK`, `ATYPE`, `CATEG`, `LTYPE`).
+        let bootstrap_named: Vec<(ObjectId, ObjectId, String)> = self
+            .objects
+            .values()
+            .filter_map(|o| {
+                if o.is_nucleo && o.parent_scope.is_none() && o.value.is_none() {
+                    o.name.as_ref().map(|n| (o.class_id, o.id, n.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (cls_id, obj_id, name) in bootstrap_named {
+            let name_str = self.create_bootstrap_str(ids.str_cls, &name);
+            self.insert_fact_raw(ids.rel_name, vec![cls_id, name_str, obj_id], true, false)?;
+        }
+
+        // Emit LTYPE, SL_LK, ANAME, DOMAIN, ATYPE, HOLD, SOUR, POLY, LOCAL facts for all core links.
         let link_snapshots: Vec<LinkDef> = self.links.values().cloned().collect();
         for ldef in link_snapshots {
             self.insert_fact_raw(
@@ -412,7 +513,9 @@ impl Network {
                 false,
             )?;
             for asp in &ldef.aspects {
-                self.insert_fact_raw(ids.rel_sl_lk, vec![asp.id, ldef.id], true, false)?;
+                self.insert_fact_raw(ids.rel_sl_lk, vec![ldef.id, asp.id], true, false)?;
+                let asp_str = self.create_bootstrap_str(ids.str_cls, &asp.name);
+                self.insert_fact_raw(ids.rel_aname, vec![ldef.id, asp_str, asp.id], true, false)?;
                 self.insert_fact_raw(
                     ids.rel_domain,
                     vec![asp.id, asp.form.domain_class],
@@ -433,6 +536,9 @@ impl Network {
                 }
                 if asp.form.is_poly {
                     self.insert_fact_raw(ids.rel_poly, vec![asp.id], true, false)?;
+                }
+                if asp.form.is_local {
+                    self.insert_fact_raw(ids.rel_local, vec![asp.id], true, false)?;
                 }
             }
         }
@@ -600,8 +706,11 @@ impl Network {
         );
         self.class_by_name.insert(name.to_string(), id);
 
-        // Reflexive CATEG fact (default ITEM).
+        // Reflexive CATEG (default ITEM) and NAME(CLASS, name, id) facts.
+        let rel_name = self.nucleo().rel_name;
         self.insert_fact_raw(rel_categ, vec![id, categ_item], false, false)?;
+        let name_str = self.create_value_object(Value::Str(name.to_string()));
+        self.insert_fact_raw(rel_name, vec![class_meta, name_str, id], false, false)?;
         Ok(id)
     }
 
@@ -750,11 +859,10 @@ impl Network {
             let domain_name = dom_def.name.clone();
             let is_poly = dom_def.categ == Categ::Super || a.domain_class == self.nucleo().tobj;
             let slot_id = self.alloc_obj_id();
-            let full_slot_name = format!("{name}\\{}", a.name);
             let slot_rec = ObjectRecord {
                 id: slot_id,
                 class_id: slot_meta,
-                name: Some(full_slot_name.clone()),
+                name: Some(a.name.clone()),
                 parent_scope: Some(id),
                 value: None,
                 is_nucleo: false,
@@ -762,8 +870,6 @@ impl Network {
             self.objects.insert(slot_id, slot_rec);
             self.local_dict
                 .insert((id, slot_meta, a.name.clone()), slot_id);
-            self.global_dict
-                .insert((slot_meta, full_slot_name), slot_id);
             aspects.push(AspectDef {
                 id: slot_id,
                 name: a.name,
@@ -807,17 +913,26 @@ impl Network {
             name: name.to_string(),
             ltype,
             aspects: aspects.clone(),
-            keys,
+            keys: keys.clone(),
             is_nucleo: false,
         };
         self.links.insert(id, ldef);
         self.link_by_name.insert(name.to_string(), id);
 
-        // Emit reflexive metamodel facts for the newly defined LINK and its SLOTs.
+        // Emit reflexive metamodel facts for the newly defined LINK, its SLOTs, and KEYs.
         let nuc = self.nucleo().clone();
+        let link_name_str = self.create_value_object(Value::Str(name.to_string()));
+        self.insert_fact_raw(
+            nuc.rel_name,
+            vec![nuc.link, link_name_str, id],
+            false,
+            false,
+        )?;
         self.insert_fact_raw(nuc.rel_ltype, vec![id, nuc.ltype_obj(ltype)], false, false)?;
         for asp in &aspects {
-            self.insert_fact_raw(nuc.rel_sl_lk, vec![asp.id, id], false, false)?;
+            self.insert_fact_raw(nuc.rel_sl_lk, vec![id, asp.id], false, false)?;
+            let asp_str = self.create_value_object(Value::Str(asp.name.clone()));
+            self.insert_fact_raw(nuc.rel_aname, vec![id, asp_str, asp.id], false, false)?;
             self.insert_fact_raw(
                 nuc.rel_domain,
                 vec![asp.id, asp.form.domain_class],
@@ -839,6 +954,15 @@ impl Network {
             if asp.form.is_poly {
                 self.insert_fact_raw(nuc.rel_poly, vec![asp.id], false, false)?;
             }
+        }
+        // Materialize composite `KEY(...)` descriptors into `KEY_`, `KEYS(Link, Key_)`, and `ASPKEY(Slot, Key_)`.
+        for key_indices in &keys {
+            let key_oid = self.create_data_object(nuc.key_cls)?;
+            self.insert_fact_raw(nuc.rel_keys, vec![id, key_oid], false, false)?;
+            for &ki in key_indices {
+                self.insert_fact_raw(nuc.rel_aspkey, vec![aspects[ki].id, key_oid], false, false)?;
+            }
+            self.link_key_objects.entry(id).or_default().push(key_oid);
         }
 
         Ok(id)
@@ -947,6 +1071,7 @@ impl Network {
             self.insert_fact_raw(rel_ltype, vec![link_id, virt_obj], false, false)?;
         }
 
+        let clause_clone = clause.clone();
         let entry = self
             .associations
             .entry(link_id)
@@ -956,6 +1081,7 @@ impl Network {
                 clauses: Vec::new(),
             });
         entry.clauses.push(clause);
+        self.materialize_vr_clause_ast(link_id, &clause_clone)?;
         Ok(())
     }
 
@@ -1068,6 +1194,7 @@ impl Network {
         }
 
         let rname = ast.name.clone();
+        let ast_clone = ast.clone();
         self.rules.insert(
             id,
             RuleDef {
@@ -1077,8 +1204,287 @@ impl Network {
                 is_nucleo: false,
             },
         );
-        self.rule_by_name.insert(rname, id);
+        self.rule_by_name.insert(rname.clone(), id);
+        let nuc = self.nucleo().clone();
+        let rname_str = self.create_value_object(Value::Str(rname));
+        self.insert_fact_raw(nuc.rel_name, vec![nuc.rule, rname_str, id], false, false)?;
+        self.materialize_rule_ast(id, &ast_clone)?;
         Ok(id)
+    }
+
+    fn emit_ast_quantifier(&mut self, cond_oid: ObjectId, q: Quantifier) -> AbrialResult<()> {
+        let nuc = self.nucleo().clone();
+        match q {
+            Quantifier::None => {}
+            Quantifier::Neg => {
+                self.insert_fact_raw(nuc.rel_neg, vec![cond_oid], false, false)?;
+            }
+            Quantifier::Once => {
+                self.insert_fact_raw(nuc.rel_once, vec![cond_oid], false, false)?;
+            }
+            Quantifier::Rep => {
+                self.insert_fact_raw(nuc.rel_rep, vec![cond_oid], false, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_or_create_ast_var(
+        &mut self,
+        scope_owner: ObjectId,
+        var_class: ObjectId,
+        var_name_link: ObjectId,
+        var_name: &str,
+        tracked: &mut Vec<ObjectId>,
+    ) -> AbrialResult<ObjectId> {
+        if let Some(&existing) =
+            self.local_dict
+                .get(&(scope_owner, var_class, var_name.to_string()))
+        {
+            return Ok(existing);
+        }
+        let var_oid = self.get_or_create_local_item(scope_owner, var_class, var_name)?;
+        let name_str = self.create_value_object(Value::Str(var_name.to_string()));
+        self.insert_fact_raw(
+            var_name_link,
+            vec![scope_owner, name_str, var_oid],
+            false,
+            false,
+        )?;
+        tracked.push(var_oid);
+        Ok(var_oid)
+    }
+
+    fn materialize_ast_term(
+        &mut self,
+        term: &TermAst,
+        scope_owner: ObjectId,
+        var_class: ObjectId,
+        var_name_link: ObjectId,
+        tracked: &mut Vec<ObjectId>,
+    ) -> AbrialResult<(ObjectId, bool)> {
+        let nuc = self.nucleo().clone();
+        match term {
+            TermAst::Int(i) => {
+                let val_oid = self.create_value_object(Value::Int(*i));
+                let lit_oid = self.create_data_object(nuc.liter)?;
+                self.insert_fact_raw(nuc.rel_lval, vec![lit_oid, val_oid], false, false)?;
+                tracked.push(lit_oid);
+                Ok((lit_oid, false))
+            }
+            TermAst::Num(n) => {
+                let val_oid = self.create_value_object(Value::num(*n));
+                let lit_oid = self.create_data_object(nuc.liter)?;
+                self.insert_fact_raw(nuc.rel_lval, vec![lit_oid, val_oid], false, false)?;
+                tracked.push(lit_oid);
+                Ok((lit_oid, false))
+            }
+            TermAst::Str(s) => {
+                let val_oid = self.create_value_object(Value::Str(s.clone()));
+                let lit_oid = self.create_data_object(nuc.liter)?;
+                self.insert_fact_raw(nuc.rel_lval, vec![lit_oid, val_oid], false, false)?;
+                tracked.push(lit_oid);
+                Ok((lit_oid, false))
+            }
+            TermAst::StructId { id: raw, .. } => {
+                let ref_oid = self.create_data_object(nuc.ref_cls)?;
+                if let Some(target_oid) =
+                    ObjectId::new(*raw).filter(|id| self.objects.contains_key(id))
+                {
+                    self.insert_fact_raw(nuc.rel_robj, vec![ref_oid, target_oid], false, false)?;
+                }
+                tracked.push(ref_oid);
+                Ok((ref_oid, false))
+            }
+            TermAst::Ident {
+                path,
+                class_qualifier,
+            } => {
+                if class_qualifier.is_none() && path.len() == 1 {
+                    let var_oid = self.get_or_create_ast_var(
+                        scope_owner,
+                        var_class,
+                        var_name_link,
+                        &path[0],
+                        tracked,
+                    )?;
+                    Ok((var_oid, true))
+                } else {
+                    let ref_oid = self.create_data_object(nuc.ref_cls)?;
+                    let target_opt = if let Some(qname) = class_qualifier {
+                        self.class_id(qname).and_then(|cid| {
+                            if cid == nuc.class && path.len() == 1 {
+                                self.class_id(&path[0])
+                            } else if cid == nuc.link && path.len() == 1 {
+                                self.link_id(&path[0])
+                            } else if path.len() == 1 {
+                                self.find_item(cid, &path[0])
+                            } else {
+                                self.find_existing_path(path, cid)
+                            }
+                        })
+                    } else {
+                        self.find_existing_path(path, nuc.tobj)
+                    };
+                    if let Some(target_oid) = target_opt {
+                        self.insert_fact_raw(
+                            nuc.rel_robj,
+                            vec![ref_oid, target_oid],
+                            false,
+                            false,
+                        )?;
+                    }
+                    tracked.push(ref_oid);
+                    Ok((ref_oid, false))
+                }
+            }
+        }
+    }
+
+    fn find_existing_path(&self, path: &[String], class_id: ObjectId) -> Option<ObjectId> {
+        if path.is_empty() {
+            return None;
+        }
+        if path.len() == 1 {
+            return self.find_item(class_id, &path[0]);
+        }
+        let mut curr: Option<ObjectId> = None;
+        for (i, seg) in path.iter().enumerate() {
+            if i == 0 {
+                curr = self
+                    .global_dict
+                    .iter()
+                    .find(|((_, n), _)| n == seg)
+                    .map(|(_, &id)| id);
+            } else if let Some(parent) = curr {
+                curr = self
+                    .local_dict
+                    .iter()
+                    .find(|((p, _, n), _)| *p == parent && n == seg)
+                    .map(|(_, &id)| id);
+            }
+        }
+        curr
+    }
+
+    /// Reflexively materializes a VR Horn clause into Nucleo `ALT`/`COND`/`VARI`/`REF`/`LITER`
+    /// objects and `ALTS`/`ALVA`/`VNAME`/`VARIS`/`CONDI`/`PRED`/`MEMS`/`ROBJ`/`LVAL`/`NEG`/`ONCE`/`REP` facts.
+    fn materialize_vr_clause_ast(
+        &mut self,
+        link_id: ObjectId,
+        clause: &AssociationClause,
+    ) -> AbrialResult<()> {
+        let nuc = self.nucleo().clone();
+        let slot_ids: Vec<ObjectId> = self.links[&link_id].aspects.iter().map(|a| a.id).collect();
+        let mut tracked = Vec::new();
+
+        let alt_oid = self.create_data_object(nuc.alt)?;
+        tracked.push(alt_oid);
+        self.insert_fact_raw(nuc.rel_alts, vec![link_id, alt_oid], false, false)?;
+
+        for (idx, hterm) in clause.head_args.iter().enumerate() {
+            if let Some(vname) = hterm.simple_ident() {
+                let var_oid = self.get_or_create_ast_var(
+                    link_id,
+                    nuc.vari,
+                    nuc.rel_vname,
+                    vname,
+                    &mut tracked,
+                )?;
+                self.insert_fact_raw(nuc.rel_alva, vec![alt_oid, var_oid], false, false)?;
+                if let Some(&slot_id) = slot_ids.get(idx) {
+                    self.insert_fact_raw(nuc.rel_varis, vec![slot_id, var_oid], false, false)?;
+                }
+            }
+        }
+
+        for atom in &clause.body {
+            let cond_oid = self.create_data_object(nuc.cond)?;
+            tracked.push(cond_oid);
+            self.insert_fact_raw(nuc.rel_condi, vec![alt_oid, cond_oid], false, false)?;
+            if let Some(pred_lid) = self.link_id(&atom.rel_name) {
+                self.insert_fact_raw(nuc.rel_pred, vec![cond_oid, pred_lid], false, false)?;
+            }
+            self.emit_ast_quantifier(cond_oid, atom.quantifier)?;
+            for term in &atom.args {
+                let (arg_oid, is_var) = self.materialize_ast_term(
+                    term,
+                    link_id,
+                    nuc.vari,
+                    nuc.rel_vname,
+                    &mut tracked,
+                )?;
+                if is_var {
+                    self.insert_fact_raw(nuc.rel_alva, vec![alt_oid, arg_oid], false, false)?;
+                }
+                self.insert_fact_raw(nuc.rel_mems, vec![cond_oid, arg_oid], false, false)?;
+            }
+        }
+
+        self.vr_ast_objects
+            .entry(link_id)
+            .or_default()
+            .extend(tracked);
+        Ok(())
+    }
+
+    /// Reflexively materializes a `RULE` into Nucleo `RCOND`/`RALT`/`RVAR`/`REF`/`LITER`
+    /// objects and `RCONDS`/`RALTS`/`RVARS`/`RARGS`/`RPRED`/`RACTS`/`ROBJ`/`LVAL`/`NEG`/`ONCE`/`REP` facts.
+    fn materialize_rule_ast(&mut self, rule_id: ObjectId, ast: &RuleAst) -> AbrialResult<()> {
+        let nuc = self.nucleo().clone();
+        let mut tracked = Vec::new();
+
+        for atom in &ast.lhs {
+            let rcond_oid = self.materialize_rule_atom(rule_id, atom, &mut tracked)?;
+            self.insert_fact_raw(nuc.rel_rconds, vec![rule_id, rcond_oid], false, false)?;
+        }
+
+        for alt_actions in &ast.alternatives {
+            let ralt_oid = self.create_data_object(nuc.ralt)?;
+            tracked.push(ralt_oid);
+            self.insert_fact_raw(nuc.rel_ralts, vec![rule_id, ralt_oid], false, false)?;
+            for act in alt_actions {
+                let rcond_oid = self.materialize_rule_atom(rule_id, act, &mut tracked)?;
+                self.insert_fact_raw(nuc.rel_racts, vec![ralt_oid, rcond_oid], false, false)?;
+            }
+        }
+
+        self.rule_ast_objects
+            .entry(rule_id)
+            .or_default()
+            .extend(tracked);
+        Ok(())
+    }
+
+    fn materialize_rule_atom(
+        &mut self,
+        rule_id: ObjectId,
+        atom: &CondAtomAst,
+        tracked: &mut Vec<ObjectId>,
+    ) -> AbrialResult<ObjectId> {
+        let nuc = self.nucleo().clone();
+        let rcond_oid = self.create_data_object(nuc.rcond)?;
+        tracked.push(rcond_oid);
+        if let Some(pred_lid) = self.link_id(&atom.rel_name) {
+            self.insert_fact_raw(nuc.rel_rpred, vec![rcond_oid, pred_lid], false, false)?;
+        }
+        self.emit_ast_quantifier(rcond_oid, atom.quantifier)?;
+        for term in &atom.args {
+            let (arg_oid, _) =
+                self.materialize_ast_term(term, rule_id, nuc.rvar, nuc.rel_rvars, tracked)?;
+            self.insert_fact_raw(nuc.rel_rargs, vec![rcond_oid, arg_oid], false, false)?;
+        }
+        Ok(rcond_oid)
+    }
+
+    fn cleanup_tracked_objects(&mut self, ids: Vec<ObjectId>) -> AbrialResult<()> {
+        let mut visited = HashSet::new();
+        for oid in ids {
+            if self.objects.contains_key(&oid) && !visited.contains(&oid) {
+                self.delete_object_visited(oid, &mut visited)?;
+            }
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1158,6 +1564,10 @@ impl Network {
         if self.tx_active {
             self.undo_log.push(UndoEntry::RemoveObject { id });
         }
+        // Reflexively materialize `NAME(Class, "name", id)` (`nucleo.htm:886`).
+        let rel_name = self.nucleo().rel_name;
+        let name_str = self.create_value_object(Value::Str(name.to_string()));
+        self.insert_fact_raw(rel_name, vec![class_id, name_str, id], false, false)?;
         Ok(id)
     }
 
@@ -1542,15 +1952,46 @@ impl Network {
                 self.display_object(id)
             )));
         }
-        // Retract all incident facts, cascading deletion to `HOLD`-owned dependent objects.
+        // Collect any owned auto-reflexive scalar value objects (`NAME`/`ANAME`/`VNAME`/`RVARS`/`LVAL`
+        // arg 1) so deleting `id` leaves zero orphaned internal STR/AVAL objects behind.
+        let nuc = self.nucleo().clone();
+        let mut owned_meta_vals: Vec<ObjectId> = Vec::new();
         let incident: Vec<FactId> = self
             .obj_facts
             .get(&id)
             .map(|v| v.iter().map(|(fid, _)| *fid).collect())
             .unwrap_or_default();
+        for &fid in &incident {
+            if let Some(f) = self.facts.get(&fid) {
+                let is_owned_name = (f.link_id == nuc.rel_name
+                    || f.link_id == nuc.rel_aname
+                    || f.link_id == nuc.rel_vname
+                    || f.link_id == nuc.rel_rvars)
+                    && f.args.len() == 3
+                    && f.args[2] == id;
+                let is_owned_lval =
+                    f.link_id == nuc.rel_lval && f.args.len() == 2 && f.args[0] == id;
+                if is_owned_name || is_owned_lval {
+                    owned_meta_vals.push(f.args[1]);
+                }
+            }
+        }
+        // Retract all incident facts, cascading deletion to `HOLD`-owned dependent objects.
         for fid in incident {
             if self.facts.contains_key(&fid) {
                 self.retract_fact_internal_visited(fid, true, visited)?;
+            }
+        }
+        for val_oid in owned_meta_vals {
+            if !visited.contains(&val_oid)
+                && self.objects.get(&val_oid).is_some_and(|o| !o.is_nucleo)
+                && self
+                    .obj_facts
+                    .get(&val_oid)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true)
+            {
+                self.delete_object_visited(val_oid, visited)?;
             }
         }
         // Also delete any local `GENLK` child objects scoped directly under `id`.
@@ -1687,6 +2128,15 @@ impl Network {
                     }
                 }
             }
+        } else {
+            // Global ITEM: keep reflexive `NAME(Class, "name", id)` synchronized (with UndoLog rollback).
+            let rel_name = self.nucleo().rel_name;
+            let name_fids = self.facts_for_slot_arg(rel_name, 2, id);
+            for fid in name_fids {
+                if let Some(val_oid) = self.facts.get(&fid).and_then(|f| f.args.get(1)).copied() {
+                    let _ = self.set_object_value(val_oid, Value::Str(trimmed.to_string()))?;
+                }
+            }
         }
 
         // Re-sort any `SET` aspect buckets that contain facts referencing `id`.
@@ -1790,6 +2240,9 @@ impl Network {
         for list in self.neg_rules_by_predicate.values_mut() {
             list.retain(|&x| x != rid);
         }
+        if let Some(ast_objs) = self.rule_ast_objects.remove(&rid) {
+            self.cleanup_tracked_objects(ast_objs)?;
+        }
         self.delete_object(rid)?;
         Ok(())
     }
@@ -1808,6 +2261,9 @@ impl Network {
             return Err(AbrialError::Schema(format!(
                 "link '{link_name}' has no virtual association clauses"
             )));
+        }
+        if let Some(ast_objs) = self.vr_ast_objects.remove(&lid) {
+            self.cleanup_tracked_objects(ast_objs)?;
         }
         if let Some(ldef) = self.links.get_mut(&lid) {
             ldef.ltype = LinkType::Real;
@@ -1853,6 +2309,12 @@ impl Network {
             self.retract_fact_internal(fid, true)?;
         }
         self.associations.remove(&lid);
+        if let Some(ast_objs) = self.vr_ast_objects.remove(&lid) {
+            self.cleanup_tracked_objects(ast_objs)?;
+        }
+        if let Some(key_objs) = self.link_key_objects.remove(&lid) {
+            self.cleanup_tracked_objects(key_objs)?;
+        }
         self.rules_by_predicate.remove(&lid);
         self.neg_rules_by_predicate.remove(&lid);
         self.facts_by_link.remove(&lid);
