@@ -4,6 +4,7 @@ use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use crate::auth::AuthUser;
+use crate::search::{ElasticsearchClient, IndexedDocument};
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct KnowledgeBase {
@@ -24,6 +25,7 @@ pub struct CreateKBRequest {
 
 pub async fn create_kb(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     req: web::Json<CreateKBRequest>,
 ) -> HttpResponse {
@@ -63,7 +65,33 @@ pub async fn create_kb(
     .await;
 
     match result {
-        Ok(kb) => HttpResponse::Created().json(kb),
+        Ok(kb) => {
+            // Index to Elasticsearch
+            let content = format!(
+                "{} {} {}",
+                kb.name,
+                kb.description.as_deref().unwrap_or(""),
+                if kb.is_public { "public" } else { "private" }
+            );
+
+            let doc = IndexedDocument {
+                id: kb.id.to_string(),
+                entity_id: kb.name.clone(),
+                property: "knowledge_base".to_string(),
+                value: serde_json::json!({"name": kb.name, "description": kb.description, "is_public": kb.is_public}),
+                confidence: 1.0,
+                provenance: None,
+                kb_id: kb.id.to_string(),
+                content,
+                timestamp: kb.created_at.to_rfc3339(),
+            };
+
+            if let Err(e) = es_client.index_document("kb", &kb.id.to_string(), &doc).await {
+                tracing::warn!("Failed to index KB in Elasticsearch: {}", e);
+            }
+
+            HttpResponse::Created().json(kb)
+        }
         Err(e) => {
             tracing::error!("Failed to create knowledge base: {}", e);
             HttpResponse::InternalServerError().json(serde_json::json!({
@@ -164,6 +192,7 @@ pub struct UpdateKBRequest {
 
 pub async fn update_kb(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateKBRequest>,
@@ -213,7 +242,33 @@ pub async fn update_kb(
             .await;
 
             match result {
-                Ok(kb) => HttpResponse::Ok().json(kb),
+                Ok(kb) => {
+                    // Update index in Elasticsearch
+                    let content = format!(
+                        "{} {} {}",
+                        kb.name,
+                        kb.description.as_deref().unwrap_or(""),
+                        if kb.is_public { "public" } else { "private" }
+                    );
+
+                    let doc = IndexedDocument {
+                        id: kb.id.to_string(),
+                        entity_id: kb.name.clone(),
+                        property: "knowledge_base".to_string(),
+                        value: serde_json::json!({"name": kb.name, "description": kb.description, "is_public": kb.is_public}),
+                        confidence: 1.0,
+                        provenance: None,
+                        kb_id: kb.id.to_string(),
+                        content,
+                        timestamp: kb.updated_at.to_rfc3339(),
+                    };
+
+                    if let Err(e) = es_client.index_document("kb", &kb.id.to_string(), &doc).await {
+                        tracing::warn!("Failed to update KB in Elasticsearch: {}", e);
+                    }
+
+                    HttpResponse::Ok().json(kb)
+                }
                 Err(e) => {
                     tracing::error!("Failed to update knowledge base: {}", e);
                     HttpResponse::InternalServerError().json(serde_json::json!({
@@ -238,6 +293,7 @@ pub async fn update_kb(
 
 pub async fn delete_kb(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -256,13 +312,19 @@ pub async fn delete_kb(
         }));
     }
 
+    let kb_id = id.into_inner();
+
     let result = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
-        .bind(id.into_inner())
+        .bind(kb_id)
         .execute(pool.get_ref())
         .await;
 
     match result {
         Ok(res) if res.rows_affected() > 0 => {
+            // Delete from Elasticsearch
+            if let Err(e) = es_client.delete_document("kb", &kb_id.to_string()).await {
+                tracing::warn!("Failed to delete KB from Elasticsearch: {}", e);
+            }
             HttpResponse::NoContent().finish()
         }
         Ok(_) => {

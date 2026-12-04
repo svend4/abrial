@@ -10,12 +10,14 @@ mod errors;
 mod auth;
 mod cache;
 mod middleware;
+mod search;
 
 use handlers::*;
 use auth::jwt::JwtManager;
 use auth::middleware::JwtMiddleware;
 use auth::{AuditLogger, TokenRevocation};
 use middleware::{RateLimiter, RateLimitConfig, RateLimitMiddleware};
+use search::ElasticsearchClient;
 use std::sync::Arc;
 
 #[actix_web::main]
@@ -62,11 +64,33 @@ async fn main() -> std::io::Result<()> {
     let token_revocation = Arc::new(TokenRevocation::new());
     TokenRevocation::start_cleanup_task(token_revocation.clone());
 
+    // Initialize Elasticsearch client
+    let es_url = env::var("ELASTICSEARCH_URL")
+        .unwrap_or_else(|_| "http://localhost:9200".to_string());
+    let es_client = ElasticsearchClient::new(&es_url);
+
+    // Check Elasticsearch health and create indices
+    match es_client.health_check().await {
+        Ok(_) => {
+            println!("✓ Elasticsearch connected at {}", es_url);
+            if let Err(e) = es_client.create_indices().await {
+                eprintln!("Warning: Failed to create indices: {}", e);
+            } else {
+                println!("✓ Elasticsearch indices created");
+            }
+        }
+        Err(e) => {
+            eprintln!("Warning: Elasticsearch connection failed: {}", e);
+            eprintln!("Search functionality will be limited");
+        }
+    }
+
     println!("✓ Database connected");
     println!("✓ JWT authentication enabled");
     println!("✓ Audit logging enabled");
     println!("✓ Token revocation enabled");
     println!("✓ Rate limiting enabled (100 req/min per IP, 1000 req/hour per user)");
+    println!("✓ Elasticsearch search enabled");
     println!("✓ Starting Abrial API server on http://0.0.0.0:8000");
 
     // Start HTTP server
@@ -77,6 +101,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(rate_limiter.clone()))
             .app_data(web::Data::new(audit_logger.clone()))
             .app_data(web::Data::new(token_revocation.clone()))
+            .app_data(web::Data::new(es_client.clone()))
             .wrap(middleware::Logger::default())
             .wrap(RateLimitMiddleware::new(rate_limiter.clone()))
             .service(

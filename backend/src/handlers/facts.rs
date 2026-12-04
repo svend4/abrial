@@ -4,6 +4,7 @@ use sqlx::{PgPool, FromRow};
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use crate::auth::AuthUser;
+use crate::search::{ElasticsearchClient, IndexedDocument};
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Fact {
@@ -37,6 +38,7 @@ pub struct UpdateFactRequest {
 
 pub async fn create_fact(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     req: web::Json<CreateFactRequest>,
 ) -> HttpResponse {
@@ -78,7 +80,33 @@ pub async fn create_fact(
     .await;
 
     match result {
-        Ok(fact) => HttpResponse::Created().json(fact),
+        Ok(fact) => {
+            // Index to Elasticsearch
+            let content = format!(
+                "{} {} {}",
+                fact.entity_id, fact.property,
+                fact.value.to_string()
+            );
+
+            let doc = IndexedDocument {
+                id: fact.id.to_string(),
+                entity_id: fact.entity_id.clone(),
+                property: fact.property.clone(),
+                value: fact.value.clone(),
+                confidence: fact.confidence,
+                provenance: fact.provenance.clone(),
+                kb_id: fact.kb_id.to_string(),
+                content,
+                timestamp: fact.created_at.to_rfc3339(),
+            };
+
+            if let Err(e) = es_client.index_document("facts", &fact.id.to_string(), &doc).await {
+                tracing::warn!("Failed to index fact in Elasticsearch: {}", e);
+                // Don't fail the request, just log the warning
+            }
+
+            HttpResponse::Created().json(fact)
+        }
         Err(e) => {
             tracing::error!("Failed to create fact: {}", e);
             HttpResponse::InternalServerError().json(serde_json::json!({
@@ -190,6 +218,7 @@ pub async fn list_facts(
 
 pub async fn update_fact(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateFactRequest>,
@@ -240,7 +269,32 @@ pub async fn update_fact(
             .await;
 
             match result {
-                Ok(fact) => HttpResponse::Ok().json(fact),
+                Ok(fact) => {
+                    // Update index in Elasticsearch
+                    let content = format!(
+                        "{} {} {}",
+                        fact.entity_id, fact.property,
+                        fact.value.to_string()
+                    );
+
+                    let doc = IndexedDocument {
+                        id: fact.id.to_string(),
+                        entity_id: fact.entity_id.clone(),
+                        property: fact.property.clone(),
+                        value: fact.value.clone(),
+                        confidence: fact.confidence,
+                        provenance: fact.provenance.clone(),
+                        kb_id: fact.kb_id.to_string(),
+                        content,
+                        timestamp: fact.updated_at.to_rfc3339(),
+                    };
+
+                    if let Err(e) = es_client.index_document("facts", &fact.id.to_string(), &doc).await {
+                        tracing::warn!("Failed to update fact in Elasticsearch: {}", e);
+                    }
+
+                    HttpResponse::Ok().json(fact)
+                }
                 Err(e) => {
                     tracing::error!("Failed to update fact: {}", e);
                     HttpResponse::InternalServerError().json(serde_json::json!({
@@ -265,6 +319,7 @@ pub async fn update_fact(
 
 pub async fn delete_fact(
     pool: web::Data<PgPool>,
+    es_client: web::Data<ElasticsearchClient>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -283,13 +338,19 @@ pub async fn delete_fact(
         }));
     }
 
+    let fact_id = id.into_inner();
+
     let result = sqlx::query("DELETE FROM facts WHERE id = $1")
-        .bind(id.into_inner())
+        .bind(fact_id)
         .execute(pool.get_ref())
         .await;
 
     match result {
         Ok(res) if res.rows_affected() > 0 => {
+            // Delete from Elasticsearch
+            if let Err(e) = es_client.delete_document("facts", &fact_id.to_string()).await {
+                tracing::warn!("Failed to delete fact from Elasticsearch: {}", e);
+            }
             HttpResponse::NoContent().finish()
         }
         Ok(_) => {
