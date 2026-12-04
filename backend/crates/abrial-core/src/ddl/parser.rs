@@ -251,7 +251,7 @@ impl Parser {
                 }
             }
 
-            let asp_name = self.parse_name(true)?;
+            let asp_name = self.parse_multiline_name()?;
             let mut param_names = Vec::new();
             // Optional VR parameter list on aspect: `Сотр(X):{&Подразделение}`
             if matches!(self.peek().kind, TokenKind::LParen) {
@@ -270,6 +270,7 @@ impl Parser {
                 self.expect(TokenKind::RParen, "')' to close aspect parameter list")?;
             }
 
+            self.skip_newlines();
             self.expect(TokenKind::Colon, "':' after aspect name")?;
             let (aspect_type, hold, is_ref, is_source, domain_name) = self.parse_aspect_form()?;
             aspects.push(AspectSpecAst {
@@ -528,7 +529,16 @@ impl Parser {
             }
             TokenKind::StructId(_) => {
                 if let TokenKind::StructId(id) = self.advance().kind {
-                    Ok(TermAst::StructId(id))
+                    let class_qualifier = if matches!(self.peek().kind, TokenKind::Colon) {
+                        self.advance();
+                        Some(self.parse_name(true)?)
+                    } else {
+                        None
+                    };
+                    Ok(TermAst::StructId {
+                        id,
+                        class_qualifier,
+                    })
                 } else {
                     unreachable!()
                 }
@@ -589,6 +599,26 @@ impl Parser {
             segments.push(self.parse_name(allow_spaces)?);
         }
         Ok(segments)
+    }
+
+    /// Parses an Abrial aspect name inside `LINK(...)` that may span line breaks (`ddl.htm:577-578`).
+    fn parse_multiline_name(&mut self) -> AbrialResult<String> {
+        let mut out = self.parse_name(true)?;
+        loop {
+            let saved = self.pos;
+            if matches!(self.peek().kind, TokenKind::Newline) {
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokenKind::Word(_) | TokenKind::Int(_)) {
+                    let cont = self.parse_name(true)?;
+                    out.push(' ');
+                    out.push_str(&cont);
+                    continue;
+                }
+                self.pos = saved;
+            }
+            break;
+        }
+        Ok(out)
     }
 
     /// Parses an Abrial identifier that may contain contiguous dots (like `W.`) and,

@@ -6,7 +6,7 @@ use crate::primitives::{
     PrimitiveOp,
 };
 use crate::storage::Network;
-use crate::tx::TxTraceEvent;
+use crate::tx::{TxTraceEvent, UndoEntry};
 use crate::vr::{QueryArg, QueryOptions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -45,6 +45,13 @@ struct Activation {
     rule_id: ObjectId,
     rule_name: String,
     env: RuleEnv,
+}
+
+#[derive(Debug, Clone)]
+struct ActionOutcome {
+    guards: TxGuards,
+    asserted: Vec<FactId>,
+    retracted: Vec<(ObjectId, Vec<ObjectId>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +263,82 @@ impl RuleRunner {
         Ok(activations)
     }
 
+    /// Collects all rule activations triggered by retracting a `REAL` fact `(link_id, retracted_args)`
+    /// via `neg_rules_by_predicate` (`~Rel(...)` guards in rule LHS becoming true after retraction).
+    fn collect_retract_activations(
+        &mut self,
+        net: &mut Network,
+        link_id: ObjectId,
+        retracted_args: &[ObjectId],
+    ) -> AbrialResult<Vec<Activation>> {
+        let rule_ids: Vec<ObjectId> = net
+            .neg_rules_by_predicate
+            .get(&link_id)
+            .cloned()
+            .unwrap_or_default();
+        if rule_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut activations = Vec::new();
+        let mut seen: HashSet<(ObjectId, RuleEnv)> = HashSet::new();
+        for rid in rule_ids {
+            let Some(rdef) = net.rules.get(&rid).cloned() else {
+                continue;
+            };
+            let lhs_len = rdef.ast.lhs.len();
+            for (atom_idx, atom) in rdef.ast.lhs.iter().enumerate() {
+                if atom.quantifier != Quantifier::Neg {
+                    continue;
+                }
+                if net.link_id(&atom.rel_name) != Some(link_id) {
+                    continue;
+                }
+                let Some(raw_seed) = unify_atom_with_fact(net, atom, retracted_args) else {
+                    continue;
+                };
+                // Keep variables shared with other LHS atoms so unbound existential vars inside
+                // `~Rel(S, B)` stay free and verify that NO remaining tuple exists for `S`.
+                let seed_env = if lhs_len > 1 {
+                    let mut other_vars = HashSet::new();
+                    for (j, other) in rdef.ast.lhs.iter().enumerate() {
+                        if j != atom_idx {
+                            collect_atom_vars(other, &mut other_vars);
+                        }
+                    }
+                    let filtered: RuleEnv = raw_seed
+                        .iter()
+                        .filter(|(k, _)| other_vars.contains(*k))
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    if filtered.is_empty() {
+                        raw_seed
+                    } else {
+                        filtered
+                    }
+                } else {
+                    raw_seed
+                };
+
+                let sp_probe = net.savepoint();
+                let envs = self.match_lhs_pending(net, &rdef.ast.lhs, seed_env)?;
+                if envs.is_empty() {
+                    net.rollback_to(sp_probe);
+                }
+                for env in envs {
+                    if seen.insert((rid, env.clone())) {
+                        activations.push(Activation {
+                            rule_id: rid,
+                            rule_name: rdef.name.clone(),
+                            env,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(activations)
+    }
+
     /// Runs a transaction from one or more root facts using a unified `PendingWork` continuation
     /// queue so any downstream failure backtracks cleanly across nested child rule `|` alternatives
     /// (`rules.htm:178-202`).
@@ -408,11 +491,169 @@ impl RuleRunner {
                 }
 
                 let atom = actions[idx].clone();
-                let Some((next_guards, triggered_fids)) =
-                    self.exec_single_action(net, &atom, &mut env, guards, depth)?
+
+                // Quantifier `@` (`Rep`) in RHS: enumerate all matches of `atom` and execute the
+                // remaining RHS tail sequentially for every matching binding inside this transaction.
+                if atom.quantifier == Quantifier::Rep {
+                    let mut base_atom = atom.clone();
+                    base_atom.quantifier = Quantifier::None;
+                    let sp_probe = net.savepoint();
+                    let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
+                    if matched.is_empty() {
+                        net.rollback_to(sp_probe);
+                        return self.run_work(net, queue, guards);
+                    }
+                    self.push_event(
+                        depth,
+                        "rhs_rep",
+                        None,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        format!(
+                            "@{} matched {} binding(s)",
+                            format_cond_atom(net, &base_atom, &env),
+                            matched.len()
+                        ),
+                        Some(format!(
+                            "[d={depth}] @{} -> {} iteration(s)",
+                            format_cond_atom(net, &base_atom, &env),
+                            matched.len()
+                        )),
+                    );
+                    if idx + 1 < actions.len() {
+                        let tail = actions[idx + 1..].to_vec();
+                        for iter_env in matched.into_iter().rev() {
+                            queue.push_front(PendingWork::Actions {
+                                actions: tail.clone(),
+                                idx: 0,
+                                env: iter_env,
+                                depth,
+                            });
+                        }
+                    }
+                    return self.run_work(net, queue, guards);
+                }
+
+                // Quantifier `^` (`Once`) on a query atom with unbound variables in RHS:
+                // bind ONLY the first match (cut) with no backtracking to later matches.
+                let is_prim =
+                    PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()).is_some();
+                if atom.quantifier == Quantifier::Once
+                    && !is_prim
+                    && atom_has_unbound_var(&atom, &env)
+                {
+                    let mut base_atom = atom.clone();
+                    base_atom.quantifier = Quantifier::None;
+                    let sp_probe = net.savepoint();
+                    let matched = self.match_lhs_single(net, &base_atom, env.clone())?;
+                    let Some(first_env) = matched.into_iter().next() else {
+                        net.rollback_to(sp_probe);
+                        self.last_failure = format!(
+                            "once-cut ^{} matched 0 rows at depth {depth}",
+                            format_cond_atom(net, &base_atom, &env)
+                        );
+                        return Ok(None);
+                    };
+                    self.push_event(
+                        depth,
+                        "rhs_once",
+                        None,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        format!(
+                            "^{} committed to first match",
+                            format_cond_atom(net, &base_atom, &first_env)
+                        ),
+                        Some(format!(
+                            "[d={depth}] ^{} (cut)",
+                            format_cond_atom(net, &base_atom, &first_env)
+                        )),
+                    );
+                    if idx + 1 < actions.len() {
+                        queue.push_front(PendingWork::Actions {
+                            actions,
+                            idx: idx + 1,
+                            env: first_env,
+                            depth,
+                        });
+                    }
+                    return self.run_work(net, queue, guards);
+                }
+
+                // Unquantified REAL/VIRT query atom with unbound variables in RHS:
+                // enumerate matching bindings with full backtracking (unlike `^` which cuts on first match).
+                if atom.quantifier == Quantifier::None
+                    && !is_prim
+                    && atom_has_unbound_var(&atom, &env)
+                {
+                    let sp_probe = net.savepoint();
+                    let matched = self.match_lhs_single(net, &atom, env.clone())?;
+                    if matched.is_empty() {
+                        net.rollback_to(sp_probe);
+                        self.last_failure = format!(
+                            "RHS lookup {} matched 0 rows at depth {depth}",
+                            format_cond_atom(net, &atom, &env)
+                        );
+                        return Ok(None);
+                    }
+                    for cand_env in matched {
+                        let sp_cand = net.savepoint();
+                        let mut cand_queue = queue.clone();
+                        if idx + 1 < actions.len() {
+                            cand_queue.push_front(PendingWork::Actions {
+                                actions: actions.clone(),
+                                idx: idx + 1,
+                                env: cand_env,
+                                depth,
+                            });
+                        }
+                        if let Some(final_guards) = self.run_work(net, cand_queue, guards)? {
+                            return Ok(Some(final_guards));
+                        }
+                        net.rollback_to(sp_cand);
+                    }
+                    net.rollback_to(sp_probe);
+                    return Ok(None);
+                }
+
+                let Some(outcome) = self.exec_single_action(net, &atom, &mut env, guards, depth)?
                 else {
                     return Ok(None);
                 };
+
+                let mut child_acts = Vec::new();
+                for tfid in outcome.asserted {
+                    child_acts.extend(self.collect_fact_activations(net, tfid)?);
+                }
+                for (r_lid, r_args) in outcome.retracted {
+                    child_acts.extend(self.collect_retract_activations(net, r_lid, &r_args)?);
+                }
+
+                // If `^` (Once cut) was placed on an event/fact assertion in RHS, commit to the
+                // first succeeding solution of its child activations before continuing the parent.
+                if atom.quantifier == Quantifier::Once && !child_acts.is_empty() {
+                    let mut cut_queue = VecDeque::new();
+                    for cact in child_acts {
+                        cut_queue.push_back(PendingWork::Activation {
+                            act: cact,
+                            depth: depth + 1,
+                        });
+                    }
+                    let Some(cut_guards) = self.run_work(net, cut_queue, &outcome.guards)? else {
+                        return Ok(None);
+                    };
+                    if idx + 1 < actions.len() {
+                        queue.push_front(PendingWork::Actions {
+                            actions,
+                            idx: idx + 1,
+                            env,
+                            depth,
+                        });
+                    }
+                    return self.run_work(net, queue, &cut_guards);
+                }
 
                 // Queue remaining actions of this rule alternative first, then prepend newly
                 // triggered child activations in front so child rules run before `actions[idx+1]`
@@ -426,20 +667,14 @@ impl RuleRunner {
                     });
                 }
 
-                if !triggered_fids.is_empty() {
-                    let mut child_acts = Vec::new();
-                    for tfid in triggered_fids {
-                        child_acts.extend(self.collect_fact_activations(net, tfid)?);
-                    }
-                    for cact in child_acts.into_iter().rev() {
-                        queue.push_front(PendingWork::Activation {
-                            act: cact,
-                            depth: depth + 1,
-                        });
-                    }
+                for cact in child_acts.into_iter().rev() {
+                    queue.push_front(PendingWork::Activation {
+                        act: cact,
+                        depth: depth + 1,
+                    });
                 }
 
-                self.run_work(net, queue, &next_guards)
+                self.run_work(net, queue, &outcome.guards)
             }
         }
     }
@@ -452,7 +687,7 @@ impl RuleRunner {
         env: &mut RuleEnv,
         guards: &TxGuards,
         depth: usize,
-    ) -> AbrialResult<Option<(TxGuards, Vec<FactId>)>> {
+    ) -> AbrialResult<Option<ActionOutcome>> {
         // 1. Built-in primitive action (`INT`, `ADD`, `SUB`, `MUL`, `DIV`, `CAT`, `GT`, `LE`, `LET`, `SET`, ...)
         if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
             if atom.quantifier == Quantifier::Neg {
@@ -468,7 +703,11 @@ impl RuleRunner {
                     );
                     return Ok(None);
                 }
-                return Ok(Some((guards.clone(), Vec::new())));
+                return Ok(Some(ActionOutcome {
+                    guards: guards.clone(),
+                    asserted: Vec::new(),
+                    retracted: Vec::new(),
+                }));
             }
             let (ok, new_guards, triggered_facts) =
                 self.exec_primitive_action(net, op, atom, env, guards, true)?;
@@ -479,7 +718,11 @@ impl RuleRunner {
                 );
                 return Ok(None);
             }
-            return Ok(Some((new_guards, triggered_facts)));
+            return Ok(Some(ActionOutcome {
+                guards: new_guards,
+                asserted: triggered_facts,
+                retracted: Vec::new(),
+            }));
         }
 
         // 2. Database fact or transient Event action
@@ -505,11 +748,20 @@ impl RuleRunner {
             resolved_args.push(oid);
         }
 
-        // Negated action `~Rel(...)`: retract matching fact.
+        // Negated action `~Rel(...)`: retract matching fact and capture retracted tuples for ~Rel triggers.
         if atom.quantifier == Quantifier::Neg {
+            let mut retracted = Vec::new();
             if let Some(fid) = net.find_matching_fact(link_id, &resolved_args) {
                 let fact_text = format_fact_str(net, fid);
+                let sp_ret = net.savepoint();
                 net.retract_fact(fid)?;
+                for entry in net.undo_log.slice_since(sp_ret) {
+                    if let UndoEntry::RestoreFact { record, .. } = entry {
+                        if !record.is_event {
+                            retracted.push((record.link_id, record.args.clone()));
+                        }
+                    }
+                }
                 self.push_event(
                     depth,
                     "retract_fact",
@@ -521,7 +773,11 @@ impl RuleRunner {
                     Some(format!("[d={depth}] retract {fact_text}")),
                 );
             }
-            return Ok(Some((guards.clone(), Vec::new())));
+            return Ok(Some(ActionOutcome {
+                guards: guards.clone(),
+                asserted: Vec::new(),
+                retracted,
+            }));
         }
 
         // Transient Event action (`rules.htm:92-93`, e.g., `IsLen`, `DoLess`):
@@ -538,13 +794,21 @@ impl RuleRunner {
                 fact_text.clone(),
                 Some(format!("[d={depth}] event {fact_text}")),
             );
-            return Ok(Some((guards.clone(), vec![ev_fid])));
+            return Ok(Some(ActionOutcome {
+                guards: guards.clone(),
+                asserted: vec![ev_fid],
+                retracted: Vec::new(),
+            }));
         }
 
         // REAL link action: handle idempotent match, UNIQ slot update/conflict, or fresh insert.
         if net.find_matching_fact(link_id, &resolved_args).is_some() {
             // Exact fact already holds — no-op.
-            return Ok(Some((guards.clone(), Vec::new())));
+            return Ok(Some(ActionOutcome {
+                guards: guards.clone(),
+                asserted: Vec::new(),
+                retracted: Vec::new(),
+            }));
         }
 
         let mut cur_guards = guards.clone();
@@ -653,7 +917,11 @@ impl RuleRunner {
             new_fid
         };
 
-        Ok(Some((cur_guards, vec![triggered_fid])))
+        Ok(Some(ActionOutcome {
+            guards: cur_guards,
+            asserted: vec![triggered_fid],
+            retracted: Vec::new(),
+        }))
     }
 
     fn exec_primitive_action(
@@ -819,7 +1087,7 @@ impl RuleRunner {
 
     fn is_lhs_term_bound(term: &TermAst, env: &RuleEnv) -> bool {
         match term {
-            TermAst::Int(_) | TermAst::Num(_) | TermAst::Str(_) | TermAst::StructId(_) => true,
+            TermAst::Int(_) | TermAst::Num(_) | TermAst::Str(_) | TermAst::StructId { .. } => true,
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1067,7 +1335,7 @@ impl RuleRunner {
                 TermAst::Int(v) => qargs.push(QueryArg::BoundVal(Value::Int(*v))),
                 TermAst::Num(v) => qargs.push(QueryArg::BoundVal(Value::num(*v))),
                 TermAst::Str(s) => qargs.push(QueryArg::BoundVal(Value::Str(s.clone()))),
-                TermAst::StructId(raw) => {
+                TermAst::StructId { id: raw, .. } => {
                     if let Some(oid) = ObjectId::new(*raw) {
                         qargs.push(QueryArg::BoundObj(oid));
                     } else {
@@ -1130,6 +1398,28 @@ impl RuleRunner {
     }
 }
 
+fn collect_atom_vars(atom: &CondAtomAst, out: &mut HashSet<String>) {
+    for term in &atom.args {
+        if let Some(v) = term.simple_ident() {
+            if v != "_" {
+                out.insert(v.to_string());
+            }
+        }
+    }
+}
+
+fn atom_has_unbound_var(atom: &CondAtomAst, env: &RuleEnv) -> bool {
+    atom.args.iter().any(|t| {
+        matches!(
+            t,
+            TermAst::Ident {
+                path,
+                class_qualifier: None
+            } if path.len() == 1 && (path[0] == "_" || !env.contains_key(&path[0]))
+        )
+    })
+}
+
 fn unify_atom_with_fact(net: &Network, atom: &CondAtomAst, args: &[ObjectId]) -> Option<RuleEnv> {
     if atom.args.len() != args.len() {
         return None;
@@ -1164,7 +1454,7 @@ fn unify_atom_with_fact(net: &Network, atom: &CondAtomAst, args: &[ObjectId]) ->
                     return None;
                 }
             }
-            TermAst::StructId(raw) => {
+            TermAst::StructId { id: raw, .. } => {
                 if ObjectId::new(*raw) != Some(fact_oid) {
                     return None;
                 }
@@ -1209,7 +1499,7 @@ fn resolve_term_for_prim(
         TermAst::Int(i) => (None, Some(Value::Int(*i))),
         TermAst::Num(n) => (None, Some(Value::num(*n))),
         TermAst::Str(s) => (None, Some(Value::Str(s.clone()))),
-        TermAst::StructId(raw) => {
+        TermAst::StructId { id: raw, .. } => {
             let oid = ObjectId::new(*raw);
             let val = oid.and_then(|id| net.object(id).and_then(|o| o.value.clone()));
             (oid, val)
@@ -1246,7 +1536,7 @@ fn resolve_rule_term_mut(
         TermAst::Int(i) => Ok(net.create_value_object(Value::Int(*i))),
         TermAst::Num(n) => Ok(net.create_value_object(Value::num(*n))),
         TermAst::Str(s) => Ok(net.create_value_object(Value::Str(s.clone()))),
-        TermAst::StructId(raw) => ObjectId::new(*raw)
+        TermAst::StructId { id: raw, .. } => ObjectId::new(*raw)
             .ok_or_else(|| AbrialError::Schema(format!("invalid struct id '#{raw}'"))),
         TermAst::Ident {
             path,
@@ -1618,5 +1908,110 @@ impl Network {
             trace: runner.trace,
             events: runner.events,
         })
+    }
+
+    /// Retracts a fact inside a rule-checked transaction, activating any production rules whose
+    /// negated LHS guards (`~Rel(...)`) become satisfied after retraction, and rolling back
+    /// atomically (including cascaded `HOLD` deletions) if rule constraints fail.
+    pub fn retract_fact_tx(&mut self, fid: FactId) -> AbrialResult<TxReport> {
+        if self.fact(fid).is_none() {
+            return Err(AbrialError::Schema(format!("unknown fact {fid}")));
+        }
+        let root_sp = self.begin_transaction();
+        let guards = TxGuards::new();
+        let mut runner = RuleRunner::new(RuleExecOptions::default());
+
+        let fact_text = format_fact_str(self, fid);
+        let sp_ret = self.savepoint();
+        if let Err(e) = self.retract_fact(fid) {
+            self.abort_transaction(root_sp);
+            return Err(e);
+        }
+        let retracted: Vec<(ObjectId, Vec<ObjectId>)> = self
+            .undo_log
+            .slice_since(sp_ret)
+            .iter()
+            .filter_map(|entry| match entry {
+                UndoEntry::RestoreFact { record, .. } if !record.is_event => {
+                    Some((record.link_id, record.args.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        runner.push_event(
+            0,
+            "root_retract",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            fact_text.clone(),
+            Some(format!("[root retract] {fact_text}")),
+        );
+
+        let mut queue = VecDeque::new();
+        for (r_lid, r_args) in &retracted {
+            let acts = match runner.collect_retract_activations(self, *r_lid, r_args) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.abort_transaction(root_sp);
+                    return Err(e);
+                }
+            };
+            for act in acts {
+                queue.push_back(PendingWork::Activation { act, depth: 0 });
+            }
+        }
+
+        match runner.run_work(self, queue, &guards) {
+            Ok(Some(_)) => {
+                self.commit_transaction()?;
+                runner.push_event(
+                    0,
+                    "commit",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    format!("Retraction committed ({} steps)", runner.steps),
+                    None,
+                );
+                Ok(TxReport {
+                    root_fact: Some(fid),
+                    committed: true,
+                    steps: runner.steps,
+                    trace: runner.trace,
+                    events: runner.events,
+                })
+            }
+            Ok(None) => {
+                self.abort_transaction(root_sp);
+                let reason = if runner.last_failure.is_empty() {
+                    "rule constraints rejected fact retraction".to_string()
+                } else {
+                    runner.last_failure.clone()
+                };
+                runner.push_event(
+                    0,
+                    "rollback",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    reason.clone(),
+                    None,
+                );
+                Err(AbrialError::TransactionRollback {
+                    reason,
+                    trace: runner.trace,
+                    events: runner.events,
+                })
+            }
+            Err(e) => {
+                self.abort_transaction(root_sp);
+                Err(e)
+            }
+        }
     }
 }

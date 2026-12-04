@@ -88,6 +88,14 @@ impl UndoLog {
         drained
     }
 
+    pub fn slice_since(&self, sp: Savepoint) -> &[UndoEntry] {
+        if sp.0 >= self.entries.len() {
+            &[]
+        } else {
+            &self.entries[sp.0..]
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

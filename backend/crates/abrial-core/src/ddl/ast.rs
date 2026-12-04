@@ -119,7 +119,10 @@ pub enum TermAst {
     Int(i64),
     Num(f64),
     Str(String),
-    StructId(u64),
+    StructId {
+        id: u64,
+        class_qualifier: Option<String>,
+    },
     Ident {
         path: Vec<String>,
         class_qualifier: Option<String>,

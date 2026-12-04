@@ -8,7 +8,61 @@ use crate::schema::{
     ObjectRecord, RuleDef,
 };
 use crate::tx::{Savepoint, UndoEntry, UndoLog};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Typed comparison atom for deterministic `SET` aspect ordering (`ddl.htm:478-481`),
+/// ensuring numeric values sort numerically (`-5 < 2 < 2.5 < 10`) rather than lexicographically.
+#[derive(Debug, Clone)]
+enum SortKeyAtom {
+    Int(i64),
+    Num(f64),
+    Text(String),
+}
+
+impl SortKeyAtom {
+    fn canonical_f64(v: f64) -> f64 {
+        if v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    }
+}
+
+impl PartialEq for SortKeyAtom {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SortKeyAtom {}
+
+impl PartialOrd for SortKeyAtom {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortKeyAtom {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (SortKeyAtom::Int(a), SortKeyAtom::Int(b)) => a.cmp(b),
+            (SortKeyAtom::Int(a), SortKeyAtom::Num(b)) => {
+                Self::canonical_f64(*a as f64).total_cmp(&Self::canonical_f64(*b))
+            }
+            (SortKeyAtom::Num(a), SortKeyAtom::Int(b)) => {
+                Self::canonical_f64(*a).total_cmp(&Self::canonical_f64(*b as f64))
+            }
+            (SortKeyAtom::Num(a), SortKeyAtom::Num(b)) => {
+                Self::canonical_f64(*a).total_cmp(&Self::canonical_f64(*b))
+            }
+            (SortKeyAtom::Int(_) | SortKeyAtom::Num(_), SortKeyAtom::Text(_)) => Ordering::Less,
+            (SortKeyAtom::Text(_), SortKeyAtom::Int(_) | SortKeyAtom::Num(_)) => Ordering::Greater,
+            (SortKeyAtom::Text(a), SortKeyAtom::Text(b)) => a.cmp(b),
+        }
+    }
+}
 
 /// Input specification for defining one aspect of a `LINK`.
 #[derive(Debug, Clone)]
@@ -69,8 +123,10 @@ pub struct Network {
     pub(crate) associations: BTreeMap<ObjectId, AssociationDef>,
     /// Production rule definitions keyed by rule descriptor `ObjectId`.
     pub(crate) rules: BTreeMap<ObjectId, RuleDef>,
-    /// Predicate trigger index: `link_id -> Vec<rule_id>`.
+    /// Predicate trigger index for positive LHS atoms: `link_id -> Vec<rule_id>`.
     pub(crate) rules_by_predicate: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Predicate trigger index for negated LHS atoms (`~Rel(...)`), activated on fact retraction.
+    pub(crate) neg_rules_by_predicate: HashMap<ObjectId, Vec<ObjectId>>,
     /// Rule lookup by name.
     pub(crate) rule_by_name: BTreeMap<String, ObjectId>,
 
@@ -113,6 +169,7 @@ impl Network {
             associations: BTreeMap::new(),
             rules: BTreeMap::new(),
             rules_by_predicate: HashMap::new(),
+            neg_rules_by_predicate: HashMap::new(),
             rule_by_name: BTreeMap::new(),
             undo_log: UndoLog::new(),
             tx_active: false,
@@ -586,22 +643,33 @@ impl Network {
         }
         self.insert_fact_raw(rel_categ, vec![class_id, new_cat_obj], false, false)?;
 
-        // Update `is_poly` on existing aspects referencing this class.
+        // Update `is_poly` on existing aspects referencing this class and sync reflexive `POLY` facts.
         let is_poly = categ == Categ::Super;
-        let mut poly_slots = Vec::new();
+        let mut affected_slots = Vec::new();
         for ldef in self.links.values_mut() {
             for asp in &mut ldef.aspects {
                 if asp.form.domain_class == class_id {
                     asp.form.is_poly = is_poly;
-                    if is_poly {
-                        poly_slots.push(asp.id);
-                    }
+                    affected_slots.push(asp.id);
                 }
             }
         }
         let rel_poly = self.nucleo().rel_poly;
-        for sid in poly_slots {
-            self.insert_fact_raw(rel_poly, vec![sid], false, false)?;
+        if is_poly {
+            for sid in affected_slots {
+                self.insert_fact_raw(rel_poly, vec![sid], false, false)?;
+            }
+        } else {
+            for sid in affected_slots {
+                let old_poly: Vec<FactId> = self
+                    .aspect_obj_index
+                    .get(&(rel_poly, 0, sid))
+                    .cloned()
+                    .unwrap_or_default();
+                for fid in old_poly {
+                    self.retract_fact_internal(fid, false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -918,6 +986,7 @@ impl Network {
         // the same in-flight event (`rules.htm:92-93, 115-130`).
         let mut real_pred_ids = Vec::new();
         let mut event_pred_ids = Vec::new();
+        let mut neg_pred_ids = Vec::new();
         for atom in &ast.lhs {
             // Built-in primitives (including v3.0 `MOD`/`STRLEN` and 2-ary `NAME`) are never Event triggers.
             if PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()).is_some() {
@@ -941,8 +1010,11 @@ impl Network {
                     .collect();
                 self.define_link(&atom.rel_name, LinkType::Event, aspects, Vec::new())?
             };
-            // Negated LHS atoms (`~Rel(...)`, `~Event(...)`) are guards, never positive firing triggers.
+            // Negated LHS atoms (`~Rel(...)`) are guards for positive firing and triggers for retraction.
             if atom.quantifier == Quantifier::Neg {
+                if self.links[&pid].ltype == LinkType::Real && !neg_pred_ids.contains(&pid) {
+                    neg_pred_ids.push(pid);
+                }
                 continue;
             }
             match self.links[&pid].ltype {
@@ -990,6 +1062,9 @@ impl Network {
 
         for pid in pred_ids {
             self.rules_by_predicate.entry(pid).or_default().push(id);
+        }
+        for pid in neg_pred_ids {
+            self.neg_rules_by_predicate.entry(pid).or_default().push(id);
         }
 
         let rname = ast.name.clone();
@@ -1338,6 +1413,37 @@ impl Network {
                             });
                         }
                     }
+                    // Re-verify composite KEY(...) uniqueness on incident facts before mutating `id`.
+                    if !f.is_event && !ldef.keys.is_empty() {
+                        for key_indices in &ldef.keys {
+                            if !key_indices.contains(&asp_idx) {
+                                continue;
+                            }
+                            let candidates = self.facts_of_link(f.link_id);
+                            for cand_fid in candidates {
+                                if cand_fid == fid {
+                                    continue;
+                                }
+                                if let Some(cand) = self.facts.get(&cand_fid) {
+                                    let all_match = key_indices.iter().all(|&ki| {
+                                        if f.args[ki] == id {
+                                            self.objects
+                                                .get(&cand.args[ki])
+                                                .and_then(|o| o.value.as_ref())
+                                                == Some(&new_val)
+                                        } else {
+                                            self.objects_equal(cand.args[ki], f.args[ki])
+                                        }
+                                    });
+                                    if all_match {
+                                        return Err(AbrialError::KeyViolation {
+                                            link: ldef.name.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1382,6 +1488,8 @@ impl Network {
                 }
             }
         }
+        // Maintain deterministic numeric/lexicographic SET ordering after value mutation.
+        self.resort_incident_set_buckets(id);
         Ok(affected_facts)
     }
 
@@ -1620,7 +1728,7 @@ impl Network {
         }
         for key in buckets {
             if let Some(fids) = self.aspect_obj_index.get(&key).cloned() {
-                let mut keyed: Vec<(Vec<String>, FactId)> = fids
+                let mut keyed: Vec<(Vec<SortKeyAtom>, FactId)> = fids
                     .into_iter()
                     .map(|fid| (self.fact_sort_key(fid), fid))
                     .collect();
@@ -1677,6 +1785,9 @@ impl Network {
         self.rules.remove(&rid);
         self.rule_by_name.remove(rule_name);
         for list in self.rules_by_predicate.values_mut() {
+            list.retain(|&x| x != rid);
+        }
+        for list in self.neg_rules_by_predicate.values_mut() {
             list.retain(|&x| x != rid);
         }
         self.delete_object(rid)?;
@@ -1743,6 +1854,7 @@ impl Network {
         }
         self.associations.remove(&lid);
         self.rules_by_predicate.remove(&lid);
+        self.neg_rules_by_predicate.remove(&lid);
         self.facts_by_link.remove(&lid);
         // Remove link descriptor & registry entries before deleting descriptor objects.
         self.links.remove(&lid);
@@ -2070,10 +2182,22 @@ impl Network {
         }
     }
 
-    fn fact_sort_key(&self, fid: FactId) -> Vec<String> {
+    fn fact_sort_key(&self, fid: FactId) -> Vec<SortKeyAtom> {
         self.facts
             .get(&fid)
-            .map(|f| f.args.iter().map(|&oid| self.display_object(oid)).collect())
+            .map(|f| {
+                f.args
+                    .iter()
+                    .map(
+                        |&oid| match self.objects.get(&oid).and_then(|o| o.value.as_ref()) {
+                            Some(Value::Int(i)) => SortKeyAtom::Int(*i),
+                            Some(Value::Num(n)) => SortKeyAtom::Num(*n),
+                            Some(Value::Str(s)) => SortKeyAtom::Text(s.clone()),
+                            None => SortKeyAtom::Text(self.display_object(oid)),
+                        },
+                    )
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -2406,6 +2530,7 @@ impl Network {
                             }
                         }
                     }
+                    self.resort_incident_set_buckets(id);
                 }
                 UndoEntry::RemoveFact { id } => {
                     self.active_events.retain(|&e| e != id);

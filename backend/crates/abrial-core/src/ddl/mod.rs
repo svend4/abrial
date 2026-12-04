@@ -293,11 +293,23 @@ pub fn resolve_ground_term(
         }
         TermAst::Num(n) => Ok(net.create_value_object(Value::num(*n))),
         TermAst::Str(s) => Ok(net.create_value_object(Value::Str(s.clone()))),
-        TermAst::StructId(raw) => {
+        TermAst::StructId {
+            id: raw,
+            class_qualifier,
+        } => {
             if let Some(&existing) = struct_id_map.get(raw) {
                 Ok(existing)
             } else {
-                let oid = net.create_data_object(expected_domain)?;
+                let target_cls = if let Some(qname) = class_qualifier {
+                    net.class_id(qname).ok_or_else(|| {
+                        AbrialError::Schema(format!(
+                            "unknown qualifier class '{qname}' on '#{raw}'"
+                        ))
+                    })?
+                } else {
+                    expected_domain
+                };
+                let oid = net.create_data_object(target_cls)?;
                 struct_id_map.insert(*raw, oid);
                 Ok(oid)
             }

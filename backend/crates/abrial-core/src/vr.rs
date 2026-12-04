@@ -780,7 +780,7 @@ impl<'a> VrEvaluator<'a> {
 
     fn is_term_bound(&self, term: &TermAst, frame: &EvalFrame) -> bool {
         match term {
-            TermAst::Int(_) | TermAst::Num(_) | TermAst::Str(_) | TermAst::StructId(_) => true,
+            TermAst::Int(_) | TermAst::Num(_) | TermAst::Str(_) | TermAst::StructId { .. } => true,
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1474,7 +1474,7 @@ impl<'a> VrEvaluator<'a> {
             TermAst::Int(i) => Ok(Some(QueryArg::BoundVal(Value::Int(*i)))),
             TermAst::Num(n) => Ok(Some(QueryArg::BoundVal(Value::num(*n)))),
             TermAst::Str(s) => Ok(Some(QueryArg::BoundVal(Value::Str(s.clone())))),
-            TermAst::StructId(raw) => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
+            TermAst::StructId { id: raw, .. } => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1511,7 +1511,7 @@ impl<'a> VrEvaluator<'a> {
             TermAst::Int(i) => Ok(Some(QueryArg::BoundVal(Value::Int(*i)))),
             TermAst::Num(n) => Ok(Some(QueryArg::BoundVal(Value::num(*n)))),
             TermAst::Str(s) => Ok(Some(QueryArg::BoundVal(Value::Str(s.clone())))),
-            TermAst::StructId(raw) => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
+            TermAst::StructId { id: raw, .. } => Ok(ObjectId::new(*raw).map(QueryArg::BoundObj)),
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1714,7 +1714,7 @@ impl<'a> VrEvaluator<'a> {
             TermAst::Int(i) => (None, Some(Value::Int(*i))),
             TermAst::Num(n) => (None, Some(Value::num(*n))),
             TermAst::Str(s) => (None, Some(Value::Str(s.clone()))),
-            TermAst::StructId(raw) => (ObjectId::new(*raw), None),
+            TermAst::StructId { id: raw, .. } => (ObjectId::new(*raw), None),
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1772,7 +1772,10 @@ fn query_arg_to_term(arg: &QueryArg) -> TermAst {
         QueryArg::BoundVal(Value::Int(i)) => TermAst::Int(*i),
         QueryArg::BoundVal(Value::Num(n)) => TermAst::Num(*n),
         QueryArg::BoundVal(Value::Str(s)) => TermAst::Str(s.clone()),
-        QueryArg::BoundObj(id) => TermAst::StructId(id.get()),
+        QueryArg::BoundObj(id) => TermAst::StructId {
+            id: id.get(),
+            class_qualifier: None,
+        },
         QueryArg::Var(v) => TermAst::Ident {
             path: vec![v.clone()],
             class_qualifier: None,
@@ -1866,7 +1869,7 @@ impl Network {
                 TermAst::Int(i) => args.push(QueryArg::BoundVal(Value::Int(*i))),
                 TermAst::Num(n) => args.push(QueryArg::BoundVal(Value::num(*n))),
                 TermAst::Str(s) => args.push(QueryArg::BoundVal(Value::Str(s.clone()))),
-                TermAst::StructId(raw) => {
+                TermAst::StructId { id: raw, .. } => {
                     let oid = ObjectId::new(*raw)
                         .ok_or_else(|| AbrialError::Query(format!("invalid object id '#{raw}'")))?;
                     args.push(QueryArg::BoundObj(oid));

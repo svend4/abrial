@@ -342,7 +342,13 @@ fn format_term(term: &TermAst) -> String {
             let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
             format!("\"{esc}\"")
         }
-        TermAst::StructId(id) => format!("#{id}"),
+        TermAst::StructId {
+            id,
+            class_qualifier,
+        } => match class_qualifier {
+            Some(cls) => format!("#{id}:{cls}"),
+            None => format!("#{id}"),
+        },
         TermAst::Ident {
             path,
             class_qualifier,

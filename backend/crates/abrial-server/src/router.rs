@@ -1019,13 +1019,20 @@ fn handle_delete_fact(
     }
 
     let mut staged = before_net.clone();
-    match staged.retract_fact(raw_id) {
-        Ok(()) => {
+    match staged.retract_fact_tx(raw_id) {
+        Ok(report) => {
             if let Some(ws) = mgr.workspaces.get_mut(id) {
                 ws.network = staged;
             }
             let summary = format!("Retract fact #{raw_id} ({rel_label})");
-            let rev = match mgr.record_mutation(id, before_net, "retract_fact", summary, 0, 0) {
+            let rev = match mgr.record_mutation(
+                id,
+                before_net,
+                "retract_fact",
+                summary,
+                report.steps,
+                report.events.len(),
+            ) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
