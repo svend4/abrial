@@ -5,6 +5,7 @@ use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use crate::auth::AuthUser;
 use crate::search::{ElasticsearchClient, IndexedDocument};
+use crate::ws::{EventBus, WsEvent};
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct KnowledgeBase {
@@ -26,6 +27,7 @@ pub struct CreateKBRequest {
 pub async fn create_kb(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     req: web::Json<CreateKBRequest>,
 ) -> HttpResponse {
@@ -89,6 +91,8 @@ pub async fn create_kb(
             if let Err(e) = es_client.index_document("kb", &kb.id.to_string(), &doc).await {
                 tracing::warn!("Failed to index KB in Elasticsearch: {}", e);
             }
+
+            event_bus.publish(WsEvent::KbCreated { id: kb.id, name: kb.name.clone() });
 
             HttpResponse::Created().json(kb)
         }
@@ -193,6 +197,7 @@ pub struct UpdateKBRequest {
 pub async fn update_kb(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateKBRequest>,
@@ -267,6 +272,8 @@ pub async fn update_kb(
                         tracing::warn!("Failed to update KB in Elasticsearch: {}", e);
                     }
 
+                    event_bus.publish(WsEvent::KbUpdated { id: kb.id });
+
                     HttpResponse::Ok().json(kb)
                 }
                 Err(e) => {
@@ -294,6 +301,7 @@ pub async fn update_kb(
 pub async fn delete_kb(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -321,10 +329,10 @@ pub async fn delete_kb(
 
     match result {
         Ok(res) if res.rows_affected() > 0 => {
-            // Delete from Elasticsearch
             if let Err(e) = es_client.delete_document("kb", &kb_id.to_string()).await {
                 tracing::warn!("Failed to delete KB from Elasticsearch: {}", e);
             }
+            event_bus.publish(WsEvent::KbDeleted { id: kb_id });
             HttpResponse::NoContent().finish()
         }
         Ok(_) => {

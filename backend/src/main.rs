@@ -11,6 +11,7 @@ mod auth;
 mod cache;
 mod middleware;
 mod search;
+mod ws;
 
 use handlers::*;
 use auth::jwt::JwtManager;
@@ -18,6 +19,7 @@ use auth::middleware::JwtMiddleware;
 use auth::{AuditLogger, TokenRevocation};
 use middleware::{RateLimiter, RateLimitConfig, RateLimitMiddleware};
 use search::ElasticsearchClient;
+use ws::EventBus;
 use std::sync::Arc;
 
 #[actix_web::main]
@@ -64,6 +66,9 @@ async fn main() -> std::io::Result<()> {
     let token_revocation = Arc::new(TokenRevocation::new());
     TokenRevocation::start_cleanup_task(token_revocation.clone());
 
+    // Initialize WebSocket event bus
+    let event_bus = EventBus::new();
+
     // Initialize Elasticsearch client
     let es_url = env::var("ELASTICSEARCH_URL")
         .unwrap_or_else(|_| "http://localhost:9200".to_string());
@@ -91,6 +96,7 @@ async fn main() -> std::io::Result<()> {
     println!("✓ Token revocation enabled");
     println!("✓ Rate limiting enabled (100 req/min per IP, 1000 req/hour per user)");
     println!("✓ Elasticsearch search enabled");
+    println!("✓ WebSocket real-time events enabled");
     println!("✓ Starting Abrial API server on http://0.0.0.0:8000");
 
     // Start HTTP server
@@ -102,12 +108,16 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(audit_logger.clone()))
             .app_data(web::Data::new(token_revocation.clone()))
             .app_data(web::Data::new(es_client.clone()))
+            .app_data(web::Data::new(event_bus.clone()))
             .wrap(actix_web::middleware::Logger::default())
             .wrap(RateLimitMiddleware::new(rate_limiter.clone()))
             .service(
                 web::scope("/api/v1")
                     // Health check (public)
                     .route("/health", web::get().to(health_check))
+
+                    // WebSocket real-time events (public endpoint)
+                    .route("/ws", web::get().to(ws::handler::ws_handler))
 
                     // Authentication endpoints (public)
                     .service(

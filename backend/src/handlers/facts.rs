@@ -5,6 +5,7 @@ use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use crate::auth::AuthUser;
 use crate::search::{ElasticsearchClient, IndexedDocument};
+use crate::ws::{EventBus, WsEvent};
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Fact {
@@ -39,6 +40,7 @@ pub struct UpdateFactRequest {
 pub async fn create_fact(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     req: web::Json<CreateFactRequest>,
 ) -> HttpResponse {
@@ -102,8 +104,13 @@ pub async fn create_fact(
 
             if let Err(e) = es_client.index_document("facts", &fact.id.to_string(), &doc).await {
                 tracing::warn!("Failed to index fact in Elasticsearch: {}", e);
-                // Don't fail the request, just log the warning
             }
+
+            event_bus.publish(WsEvent::FactCreated {
+                id: fact.id,
+                kb_id: fact.kb_id,
+                entity_id: fact.entity_id.clone(),
+            });
 
             HttpResponse::Created().json(fact)
         }
@@ -219,6 +226,7 @@ pub async fn list_facts(
 pub async fn update_fact(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
     req: web::Json<UpdateFactRequest>,
@@ -293,6 +301,8 @@ pub async fn update_fact(
                         tracing::warn!("Failed to update fact in Elasticsearch: {}", e);
                     }
 
+                    event_bus.publish(WsEvent::FactUpdated { id: fact.id });
+
                     HttpResponse::Ok().json(fact)
                 }
                 Err(e) => {
@@ -320,6 +330,7 @@ pub async fn update_fact(
 pub async fn delete_fact(
     pool: web::Data<PgPool>,
     es_client: web::Data<ElasticsearchClient>,
+    event_bus: web::Data<EventBus>,
     http_req: HttpRequest,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -347,10 +358,10 @@ pub async fn delete_fact(
 
     match result {
         Ok(res) if res.rows_affected() > 0 => {
-            // Delete from Elasticsearch
             if let Err(e) = es_client.delete_document("facts", &fact_id.to_string()).await {
                 tracing::warn!("Failed to delete fact from Elasticsearch: {}", e);
             }
+            event_bus.publish(WsEvent::FactDeleted { id: fact_id });
             HttpResponse::NoContent().finish()
         }
         Ok(_) => {
