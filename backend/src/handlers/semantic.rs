@@ -311,21 +311,20 @@ pub async fn morphological_analysis(req: web::Json<MorphologicalAnalysisRequest>
         })
     }).collect();
 
-    let stems: Vec<&str> = analysis.iter()
+    let stems_raw: Vec<&str> = analysis.iter()
         .filter(|a| !a["is_stopword"].as_bool().unwrap_or(false))
         .map(|a| a["stem"].as_str().unwrap_or(""))
         .collect();
+
+    let mut unique_stems: Vec<String> = stems_raw.iter().map(|s| s.to_string()).collect();
+    unique_stems.dedup();
 
     HttpResponse::Ok().json(json!({
         "text": req.text,
         "language": lang,
         "token_count": tokens.len(),
         "analysis": analysis,
-        "unique_stems": {
-            let mut s: Vec<String> = stems.iter().map(|s| s.to_string()).collect();
-            s.dedup();
-            s
-        }
+        "unique_stems": unique_stems
     }))
 }
 

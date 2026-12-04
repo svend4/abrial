@@ -1,4 +1,4 @@
-use actix_web::{web, App, HttpServer, middleware, HttpResponse};
+use actix_web::{web, App, HttpServer, HttpResponse};
 use sqlx::postgres::PgPoolOptions;
 use std::env;
 use tracing_subscriber;
@@ -102,7 +102,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(audit_logger.clone()))
             .app_data(web::Data::new(token_revocation.clone()))
             .app_data(web::Data::new(es_client.clone()))
-            .wrap(middleware::Logger::default())
+            .wrap(actix_web::middleware::Logger::default())
             .wrap(RateLimitMiddleware::new(rate_limiter.clone()))
             .service(
                 web::scope("/api/v1")
@@ -175,10 +175,10 @@ async fn main() -> std::io::Result<()> {
                     // Search endpoints
                     .service(
                         web::scope("/search")
-                            .route("", web::post().to(search::full_text_search))
-                            .route("/semantic", web::post().to(search::semantic_search))
-                            .route("/entity", web::get().to(search::search_by_entity))
-                            .route("/property", web::get().to(search::search_by_property))
+                            .route("", web::post().to(full_text_search))
+                            .route("/semantic", web::post().to(semantic_search))
+                            .route("/entity", web::get().to(search_by_entity))
+                            .route("/property", web::get().to(search_by_property))
                     )
 
                     // Semantic/NLP endpoints

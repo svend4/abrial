@@ -1,4 +1,5 @@
 use actix_web::{
+    body::EitherBody,
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
     Error, HttpMessage, HttpResponse,
 };
@@ -178,33 +179,6 @@ impl RateLimiter {
     }
 }
 
-impl Transform<RateLimitService, ServiceRequest> for RateLimiter {
-    type Response = ServiceResponse;
-    type Error = Error;
-    type InitError = ();
-    type Transform = RateLimitService;
-    type Future = std::future::Ready<Result<Self::Transform, Self::InitError>>;
-
-    fn new_transform(&self, _service: RateLimitService) -> Self::Future {
-        std::future::ready(Ok(_service.clone()))
-    }
-}
-
-#[derive(Clone)]
-pub struct RateLimitService;
-
-impl<S> Service<ServiceRequest> for RateLimitService {
-    type Response = ServiceResponse;
-    type Error = Error;
-    type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    forward_ready!(req);
-
-    fn call(&self, req: ServiceRequest) -> Self::Future {
-        Box::pin(async move { Ok(req.into_response(HttpResponse::Ok().finish())) })
-    }
-}
-
 pub struct RateLimitMiddleware {
     limiter: RateLimiter,
 }
@@ -215,12 +189,13 @@ impl RateLimitMiddleware {
     }
 }
 
-impl<S> Transform<S, ServiceRequest> for RateLimitMiddleware
+impl<S, B> Transform<S, ServiceRequest> for RateLimitMiddleware
 where
-    S: Service<ServiceRequest, Response = ServiceResponse, Error = Error> + 'static,
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
     S::Future: 'static,
+    B: 'static,
 {
-    type Response = ServiceResponse;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type InitError = ();
     type Transform = RateLimitMiddlewareService<S>;
@@ -239,54 +214,58 @@ pub struct RateLimitMiddlewareService<S> {
     limiter: RateLimiter,
 }
 
-impl<S> Service<ServiceRequest> for RateLimitMiddlewareService<S>
+impl<S, B> Service<ServiceRequest> for RateLimitMiddlewareService<S>
 where
-    S: Service<ServiceRequest, Response = ServiceResponse, Error = Error> + 'static,
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
     S::Future: 'static,
+    B: 'static,
 {
-    type Response = ServiceResponse;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
 
-    forward_ready!(req);
+    forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let limiter = self.limiter.clone();
-        let service = self.service.clone();
 
-        Box::pin(async move {
-            // Get client IP address
-            let ip = req
-                .peer_addr()
-                .map(|addr: SocketAddr| addr.ip().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+        // Synchronous rate limit checks — done before calling the inner service
+        let ip = req
+            .peer_addr()
+            .map(|addr: SocketAddr| addr.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
 
-            // Check IP-based rate limit
-            if let Err(err) = limiter.check_ip_limit(&ip) {
-                return Ok(req.into_response(
+        if let Err(err) = limiter.check_ip_limit(&ip) {
+            let res = req.into_response(
+                HttpResponse::TooManyRequests().json(serde_json::json!({
+                    "code": "RATE_LIMIT_EXCEEDED",
+                    "message": err,
+                    "retry_after": 60
+                })),
+            );
+            return Box::pin(async move { Ok(res.map_into_right_body()) });
+        }
+
+        // Extract user id: drop the Ref<Extensions> before potentially moving `req`
+        let user_id = req.extensions().get::<String>().cloned();
+        if let Some(user) = user_id {
+            if let Err(err) = limiter.check_user_limit(&user) {
+                let res = req.into_response(
                     HttpResponse::TooManyRequests().json(serde_json::json!({
                         "code": "RATE_LIMIT_EXCEEDED",
                         "message": err,
-                        "retry_after": 60
+                        "retry_after": 3600
                     })),
-                ));
+                );
+                return Box::pin(async move { Ok(res.map_into_right_body()) });
             }
+        }
 
-            // Check user-based rate limit if authenticated
-            if let Some(user) = req.extensions().get::<String>().cloned() {
-                if let Err(err) = limiter.check_user_limit(&user) {
-                    return Ok(req.into_response(
-                        HttpResponse::TooManyRequests().json(serde_json::json!({
-                            "code": "RATE_LIMIT_EXCEEDED",
-                            "message": err,
-                            "retry_after": 3600
-                        })),
-                    ));
-                }
-            }
-
-            // Call inner service
-            service.call(req).await
+        // Get the future from the inner service (synchronously), then await it
+        let fut = self.service.call(req);
+        Box::pin(async move {
+            let res = fut.await?;
+            Ok(res.map_into_left_body())
         })
     }
 }

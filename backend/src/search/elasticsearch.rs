@@ -465,8 +465,9 @@ impl ElasticsearchClient {
                         took_ms,
                     })
                 } else {
+                    let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    Err(format!("Search failed with status {}: {}", resp.status(), body))
+                    Err(format!("Search failed with status {}: {}", status, body))
                 }
             }
             Err(e) => Err(format!("Search error: {}", e)),

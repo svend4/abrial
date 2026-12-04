@@ -72,7 +72,7 @@ impl ToString for AuditResult {
 }
 
 /// Audit log entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AuditLogEntry {
     pub id: Option<Uuid>,
     pub timestamp: DateTime<Utc>,
@@ -189,41 +189,38 @@ impl AuditLogger {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<AuditLogEntry>, sqlx::Error> {
-        let query_str = "
-            SELECT id, timestamp, user_id, action, resource, result, ip_address, details
-            FROM auth_audit_logs
-            WHERE 1=1
-        ";
-
-        let mut query = sqlx::query_as::<_, AuditLogEntry>(query_str);
-
-        // Build dynamic query
-        if user_id.is_some() {
-            query = sqlx::query_as(
+        if let Some(uid) = user_id {
+            sqlx::query_as::<_, AuditLogEntry>(
                 "SELECT id, timestamp, user_id, action, resource, result, ip_address, details
-                FROM auth_audit_logs
-                WHERE user_id = $1
-                ORDER BY timestamp DESC
-                LIMIT $2 OFFSET $3"
-            );
-        } else if action.is_some() {
-            query = sqlx::query_as(
+                 FROM auth_audit_logs WHERE user_id = $1
+                 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
+            )
+            .bind(uid)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
+        } else if let Some(act) = action {
+            sqlx::query_as::<_, AuditLogEntry>(
                 "SELECT id, timestamp, user_id, action, resource, result, ip_address, details
-                FROM auth_audit_logs
-                WHERE action = $1
-                ORDER BY timestamp DESC
-                LIMIT $2 OFFSET $3"
-            );
+                 FROM auth_audit_logs WHERE action = $1
+                 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
+            )
+            .bind(act)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
         } else {
-            query = sqlx::query_as(
+            sqlx::query_as::<_, AuditLogEntry>(
                 "SELECT id, timestamp, user_id, action, resource, result, ip_address, details
-                FROM auth_audit_logs
-                ORDER BY timestamp DESC
-                LIMIT $1 OFFSET $2"
-            );
+                 FROM auth_audit_logs ORDER BY timestamp DESC LIMIT $1 OFFSET $2"
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
         }
-
-        query.fetch_all(pool).await
     }
 }
 

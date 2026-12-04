@@ -55,6 +55,15 @@ pub fn validate_token(token: &str, jwt_manager: &JwtManager) -> Option<AuthUser>
                     "write_kb".to_string(),
                     "delete_facts".to_string(),
                     "delete_kb".to_string(),
+                    "read_relationships".to_string(),
+                    "write_relationships".to_string(),
+                    "delete_relationships".to_string(),
+                    "read_provenance".to_string(),
+                    "write_provenance".to_string(),
+                    "delete_provenance".to_string(),
+                    "read_sync".to_string(),
+                    "write_sync".to_string(),
+                    "manage_users".to_string(),
                 ],
             })
         }
