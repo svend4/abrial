@@ -87,7 +87,22 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/macros": {{"get": {{"tags": ["Macros"], "summary": "List DB-stored macros", "responses": {{"200": {{"description": "Macros"}}}}}}}},
     "/kb/{{id}}/history": {{"get": {{"tags": ["History"], "summary": "List workspace revision journal", "responses": {{"200": {{"description": "Journal entries"}}}}}}}},
     "/kb/{{id}}/undo": {{"post": {{"tags": ["History"], "summary": "Undo last revision (Admin)", "responses": {{"200": {{"description": "Reverted"}}}}}}}},
-    "/kb/{{id}}/redo": {{"post": {{"tags": ["History"], "summary": "Redo reverted revision (Admin)", "responses": {{"200": {{"description": "Restored"}}}}}}}}
+    "/kb/{{id}}/redo": {{"post": {{"tags": ["History"], "summary": "Redo reverted revision (Admin)", "responses": {{"200": {{"description": "Restored"}}}}}}}},
+    "/kb/{{id}}/temporal/query": {{"post": {{"tags": ["Stage 9D: Temporal & LTL"], "summary": "Point-in-time query (at_ts) or historical past_not_present diff", "responses": {{"200": {{"description": "Temporal query result"}}}}}}}},
+    "/kb/{{id}}/temporal/sweep": {{"post": {{"tags": ["Stage 9D: Temporal & LTL"], "summary": "Expire TTL/valid_to facts and optionally fire expiration events", "responses": {{"200": {{"description": "SweepReport"}}}}}}}},
+    "/kb/{{id}}/temporal/ltl": {{"post": {{"tags": ["Stage 9D: Temporal & LTL"], "summary": "Verify discrete-time LTL formula (ALWAYS/EVENTUALLY/NEVER/UNTIL/IMPLIES_EVENTUALLY)", "responses": {{"200": {{"description": "LtlReport"}}}}}}}},
+    "/kb/{{id}}/facts/{{fid}}/meta": {{"put": {{"tags": ["Stage 9D: Confidence & Causal"], "summary": "Attach or update @VALID/@TTL and 5-factor @CONF metadata on a fact", "responses": {{"200": {{"description": "Updated metadata"}}}}}}}},
+    "/kb/{{id}}/facts/{{fid}}/confidence": {{"get": {{"tags": ["Stage 9D: Confidence & Causal"], "summary": "Evaluate calibrated 5-factor confidence and APPROVE/MANUAL_REVIEW/DECLINE policy", "responses": {{"200": {{"description": "ConfidenceEvalReport"}}}}}}}},
+    "/kb/{{id}}/causal/intervene": {{"post": {{"tags": ["Stage 9D: Confidence & Causal"], "summary": "Counterfactual do-calculus intervention simulation on isolated snapshot", "responses": {{"200": {{"description": "InterventionReport"}}}}}}}},
+    "/kb/{{id}}/causal/rca": {{"post": {{"tags": ["Stage 9D: Confidence & Causal"], "summary": "Automated Root-Cause Analysis fusing provenance, rule graph, and confidence", "responses": {{"200": {{"description": "RcaReport"}}}}}}}},
+    "/kb/{{id}}/embeddings/{{oid}}": {{"put": {{"tags": ["Stage 9D: Neuro-Symbolic"], "summary": "Attach external vector embedding to an object for COSINE primitive", "responses": {{"200": {{"description": "Stored embedding"}}}}}}}},
+    "/kb/{{id}}/neuro/search": {{"post": {{"tags": ["Stage 9D: Neuro-Symbolic"], "summary": "Hybrid semantic nearest-neighbor search over embedded objects", "responses": {{"200": {{"description": "Semantic hits"}}}}}}}},
+    "/kb/{{id}}/neuro/compile-rule": {{"post": {{"tags": ["Stage 9D: Neuro-Symbolic"], "summary": "Offline schema-aware RU/EN NL->DDL rule compiler with 4-step verification gate", "responses": {{"200": {{"description": "NlCompileReport"}}}}}}}},
+    "/kb/{{id}}/matrix2d": {{"get": {{"tags": ["Stage 9D: AI2DTab"], "summary": "Project KB into AI2DTab 2D Card-Matrix with 0..10 scoring and rule impact preview", "responses": {{"200": {{"description": "Matrix2D"}}}}}}}},
+    "/kb/{{id}}/matrix2d/combine": {{"post": {{"tags": ["Stage 9D: AI2DTab"], "summary": "Confidence-weighted composition of two entity cards with rule validation", "responses": {{"200": {{"description": "CombineCardsReport"}}}}}}}},
+    "/kb/{{id}}/crdt/state": {{"get": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Inspect workspace Lamport-clock CRDT operation log", "responses": {{"200": {{"description": "CRDT state"}}}}}}}},
+    "/kb/{{id}}/crdt/sync": {{"post": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Bidirectional Lamport-clock CRDT sync with rule-validated conflict detection", "responses": {{"200": {{"description": "CrdtSyncReport"}}}}}}}},
+    "/kb/{{id}}/events/stream": {{"get": {{"tags": ["Stage 9D: CRDT & Realtime"], "summary": "Server-Sent Events (SSE) live workspace revision & CRDT push stream", "responses": {{"200": {{"description": "text/event-stream"}}}}}}}}
   }}
 }}"#
     )

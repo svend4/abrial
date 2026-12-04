@@ -150,7 +150,13 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("POST", ["kb", _, "query"])
             | ("POST", ["kb", _, "explain"])
             | ("POST", ["kb", _, "why-not"])
-            | ("POST", ["kb", _, "tests", "run"]) => Role::Viewer,
+            | ("POST", ["kb", _, "tests", "run"])
+            | ("POST", ["kb", _, "temporal", "query"])
+            | ("POST", ["kb", _, "temporal", "ltl"])
+            | ("POST", ["kb", _, "causal", "intervene"])
+            | ("POST", ["kb", _, "causal", "rca"])
+            | ("POST", ["kb", _, "neuro", "search"])
+            | ("POST", ["kb", _, "neuro", "compile-rule"]) => Role::Viewer,
 
             // All other mutating API calls require Editor
             _ => Role::Editor,

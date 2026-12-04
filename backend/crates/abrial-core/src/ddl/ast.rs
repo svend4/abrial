@@ -75,13 +75,27 @@ pub struct ObjectDeclAst {
     pub span: Span,
 }
 
-/// Ground fact `Rel(arg1, arg2, ...)` or named-role `Rel(Role1=arg1, Role2=arg2)`.
+/// Optional trailing temporal & confidence annotations on a ground fact (`@VALID`, `@TTL`, `@CONF`, Stage 9D).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FactMetaAst {
+    pub valid_from: Option<i64>,
+    pub valid_to: Option<i64>,
+    pub ttl_seconds: Option<u64>,
+    pub created_at: Option<i64>,
+    pub on_expire_event: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+/// Ground fact `Rel(arg1, arg2, ...)` or named-role `Rel(Role1=arg1, Role2=arg2)`
+/// with optional Stage 9D `@VALID(...)` / `@TTL(...)` / `@CONF(...)` annotations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactAst {
     pub rel_name: String,
     pub args: Vec<TermAst>,
     /// Optional per-argument aspect role names (`B1` v3.5 extension); empty for classic positional facts.
     pub arg_roles: Vec<Option<String>>,
+    /// Optional temporal/confidence metadata (`@VALID`/`@TTL`/`@CONF`, Stage 9D); `None` for classic facts.
+    pub meta: Option<FactMetaAst>,
     pub span: Span,
 }
 

@@ -1298,6 +1298,52 @@ impl RuleRunner {
         guards: &TxGuards,
         allow_db_mutation: bool,
     ) -> AbrialResult<(bool, TxGuards, Vec<FactId>)> {
+        if op == PrimitiveOp::Cosine {
+            if atom.args.len() != 3 {
+                return Err(AbrialError::ArityMismatch {
+                    relation: atom.rel_name.clone(),
+                    expected: 3,
+                    actual: atom.args.len(),
+                });
+            }
+            let (a_obj, a_val) = resolve_term_for_prim(net, &atom.args[0], env);
+            let (b_obj, b_val) = resolve_term_for_prim(net, &atom.args[1], env);
+            let a_ref = if let Some(oid) = a_obj {
+                crate::neuro::EitherObjOrVal::Obj(oid)
+            } else if let Some(ref v) = a_val {
+                crate::neuro::EitherObjOrVal::Val(v)
+            } else {
+                return Ok((false, guards.clone(), Vec::new()));
+            };
+            let b_ref = if let Some(oid) = b_obj {
+                crate::neuro::EitherObjOrVal::Obj(oid)
+            } else if let Some(ref v) = b_val {
+                crate::neuro::EitherObjOrVal::Val(v)
+            } else {
+                return Ok((false, guards.clone(), Vec::new()));
+            };
+            let sim_val = Value::num(net.compute_cosine_between(a_ref, b_ref));
+            let out_term = &atom.args[2];
+            if let Some(vname) = out_term.simple_ident() {
+                if vname == "_" {
+                    return Ok((true, guards.clone(), Vec::new()));
+                }
+                if let Some(&existing_oid) = env.get(vname) {
+                    let ok = net
+                        .object(existing_oid)
+                        .and_then(|o| o.value.as_ref())
+                        .is_some_and(|v| values_equal(v, &sim_val));
+                    return Ok((ok, guards.clone(), Vec::new()));
+                }
+                let oid = net.create_value_object(sim_val);
+                env.insert(vname.to_string(), oid);
+                return Ok((true, guards.clone(), Vec::new()));
+            }
+            let (_, out_val) = resolve_term_for_prim(net, out_term, env);
+            let ok = out_val.is_some_and(|v| values_equal(&v, &sim_val));
+            return Ok((ok, guards.clone(), Vec::new()));
+        }
+
         if atom.args.len() != 2 {
             return Err(AbrialError::ArityMismatch {
                 relation: atom.rel_name.clone(),
@@ -1489,6 +1535,11 @@ impl RuleRunner {
             atom.args.len(),
             net.config().strict_v16,
         ) {
+            if op == PrimitiveOp::Cosine && atom.args.len() == 3 {
+                let a_b = Self::is_lhs_term_bound(&atom.args[0], env);
+                let b_b = Self::is_lhs_term_bound(&atom.args[1], env);
+                return if a_b && b_b { 90 } else { 0 };
+            }
             if atom.args.len() != 2 {
                 return 1;
             }

@@ -173,11 +173,44 @@ pub fn load_statements(
     // Pass 2C: Domain Facts (direct or via transactional rule engine)
     // -----------------------------------------------------------------
     for f in data_facts {
+        if f.meta.is_some() && net.config().strict_v16 {
+            return Err(AbrialError::Schema(format!(
+                "temporal/confidence annotations on '{}' are disabled in strict_v16 mode",
+                f.rel_name
+            )));
+        }
         let (link_id, args) = resolve_fact_args(net, f, &mut struct_id_map)?;
-        if run_rules && !net.rules.is_empty() {
-            net.assert_fact_tx(link_id, args)?;
+        let fid_opt = if run_rules && !net.rules.is_empty() {
+            net.assert_fact_tx(link_id, args)?.root_fact
         } else {
-            net.assert_fact(link_id, args)?;
+            Some(net.assert_fact(link_id, args)?)
+        };
+        if let (Some(fid), Some(meta)) = (fid_opt, &f.meta) {
+            if meta.valid_from.is_some()
+                || meta.valid_to.is_some()
+                || meta.ttl_seconds.is_some()
+                || meta.on_expire_event.is_some()
+            {
+                net.set_fact_temporal(
+                    fid,
+                    crate::temporal::TemporalMeta {
+                        valid_from: meta.valid_from,
+                        valid_to: meta.valid_to,
+                        created_at: meta.created_at.unwrap_or(0),
+                        ttl_seconds: meta.ttl_seconds,
+                        on_expire_event: meta.on_expire_event.clone(),
+                    },
+                )?;
+            }
+            if let Some(conf) = meta.confidence {
+                net.set_fact_confidence(
+                    fid,
+                    crate::prob_causal::FactConfidence {
+                        factors: crate::prob_causal::ConfidenceFactors::uniform(conf),
+                        ..Default::default()
+                    },
+                )?;
+            }
         }
         report.facts_loaded += 1;
     }
@@ -501,6 +534,7 @@ fn remap_fact_struct_ids(fact: &FactAst, map: &HashMap<u64, ObjectId>) -> FactAs
             .map(|t| remap_term_struct_id(t, map))
             .collect(),
         arg_roles: fact.arg_roles.clone(),
+        meta: fact.meta.clone(),
         span: fact.span,
     }
 }

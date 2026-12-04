@@ -3,13 +3,16 @@ use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermA
 use crate::ddl::{normalize_cond_atom, reorder_named_args};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
+use crate::neuro::EmbeddingRecord;
 use crate::nucleo::{bootstrap_nucleo, NucleoIds};
 use crate::primitives::{values_equal, PrimitiveOp};
+use crate::prob_causal::FactConfidence;
 use crate::provenance::FactProvenance;
 use crate::schema::{
     AspectDef, AspectForm, AssociationDef, ClassColumnSpec, ClassDef, FactRecord, LinkDef,
     ObjectRecord, RuleDef,
 };
+use crate::temporal::TemporalMeta;
 use crate::tx::{Savepoint, UndoEntry, UndoLog};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -146,6 +149,12 @@ pub struct Network {
     pub(crate) fact_provenance: HashMap<FactId, FactProvenance>,
     /// DB-stored `CUSTOM_PRIMITIVE` plugins (`Name:PRIMITIVE(...)`, Stage 9C / `B-8`).
     pub(crate) custom_primitives: BTreeMap<String, CustomPrimitiveDef>,
+    /// Optional per-fact temporal intervals & TTL (`@VALID`/`@TTL`, Stage 9D).
+    pub(crate) fact_temporal: HashMap<FactId, TemporalMeta>,
+    /// Optional per-fact 5-factor confidence calibration (`@CONF`, Stage 9D).
+    pub(crate) fact_confidence: HashMap<FactId, FactConfidence>,
+    /// Optional explicit vector embeddings keyed by `ObjectId` (Stage 9D).
+    pub(crate) embeddings: HashMap<ObjectId, EmbeddingRecord>,
 
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
@@ -194,6 +203,9 @@ impl Network {
             tests: BTreeMap::new(),
             fact_provenance: HashMap::new(),
             custom_primitives: BTreeMap::new(),
+            fact_temporal: HashMap::new(),
+            fact_confidence: HashMap::new(),
+            embeddings: HashMap::new(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),
@@ -1495,6 +1507,32 @@ impl Network {
         if self.tx_active {
             self.undo_log
                 .push(UndoEntry::RestoreFactProvenance { id: fid, prev });
+        }
+    }
+
+    pub(crate) fn set_fact_temporal_internal(&mut self, fid: FactId, meta: Option<TemporalMeta>) {
+        let prev = match meta {
+            Some(m) => self.fact_temporal.insert(fid, m),
+            None => self.fact_temporal.remove(&fid),
+        };
+        if self.tx_active {
+            self.undo_log
+                .push(UndoEntry::RestoreFactTemporal { id: fid, prev });
+        }
+    }
+
+    pub(crate) fn set_fact_confidence_internal(
+        &mut self,
+        fid: FactId,
+        conf: Option<FactConfidence>,
+    ) {
+        let prev = match conf {
+            Some(c) => self.fact_confidence.insert(fid, c),
+            None => self.fact_confidence.remove(&fid),
+        };
+        if self.tx_active {
+            self.undo_log
+                .push(UndoEntry::RestoreFactConfidence { id: fid, prev });
         }
     }
 
@@ -3239,6 +3277,22 @@ impl Network {
                 });
             }
         }
+        if let Some(prev_temp) = self.fact_temporal.remove(&fid) {
+            if self.tx_active {
+                self.undo_log.push(UndoEntry::RestoreFactTemporal {
+                    id: fid,
+                    prev: Some(prev_temp),
+                });
+            }
+        }
+        if let Some(prev_conf) = self.fact_confidence.remove(&fid) {
+            if self.tx_active {
+                self.undo_log.push(UndoEntry::RestoreFactConfidence {
+                    id: fid,
+                    prev: Some(prev_conf),
+                });
+            }
+        }
 
         if self.tx_active {
             self.undo_log.push(UndoEntry::RestoreFact {
@@ -3435,6 +3489,22 @@ impl Network {
                     }
                     None => {
                         self.fact_provenance.remove(&id);
+                    }
+                },
+                UndoEntry::RestoreFactTemporal { id, prev } => match prev {
+                    Some(m) => {
+                        self.fact_temporal.insert(id, m);
+                    }
+                    None => {
+                        self.fact_temporal.remove(&id);
+                    }
+                },
+                UndoEntry::RestoreFactConfidence { id, prev } => match prev {
+                    Some(c) => {
+                        self.fact_confidence.insert(id, c);
+                    }
+                    None => {
+                        self.fact_confidence.remove(&id);
                     }
                 },
             }

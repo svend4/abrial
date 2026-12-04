@@ -6,11 +6,15 @@ use crate::ddl::serializer::export_ddl;
 use crate::ddl::{load_ddl, parse_ddl};
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, LinkType, ObjectId, Value};
-use crate::json::{json_opt_str, json_str, parse_json, JsonValue};
+use crate::json::{
+    fact_confidence_to_json, json_opt_str, json_str, parse_json, temporal_meta_to_json, JsonValue,
+};
+use crate::prob_causal::{ConfidenceFactors, FactConfidence};
 use crate::provenance::FactProvenance;
 use crate::schema::ClassColumnSpec;
 use crate::sha256::sha256_hex;
 use crate::storage::{AspectInput, Network};
+use crate::temporal::TemporalMeta;
 use std::collections::{BTreeMap, HashMap};
 
 pub const UKIF_VERSION: &str = "1.0";
@@ -189,13 +193,23 @@ pub fn export_ukif(net: &Network, exported_at: u64) -> String {
                 }
                 None => "null".to_string(),
             };
+            let temp_json = match net.fact_temporal(f.id) {
+                Some(t) => temporal_meta_to_json(t),
+                None => "null".to_string(),
+            };
+            let conf_json = match net.fact_confidence(f.id) {
+                Some(c) => fact_confidence_to_json(c),
+                None => "null".to_string(),
+            };
             Some(format!(
-                "{{\"id\":{},\"relation\":{},\"args\":[{}],\"named_args\":{{{}}},\"provenance\":{}}}",
+                "{{\"id\":{},\"relation\":{},\"args\":[{}],\"named_args\":{{{}}},\"provenance\":{},\"temporal\":{},\"confidence\":{}}}",
                 f.id.0,
                 json_str(&ldef.name),
                 arg_items.join(","),
                 named_items.join(","),
-                prov_json
+                prov_json,
+                temp_json,
+                conf_json
             ))
         })
         .collect();
@@ -765,6 +779,63 @@ pub fn import_ukif(
                     let prov = parse_ukif_provenance(fid, pobj);
                     net.set_fact_provenance(fid, prov);
                     report.provenances_restored += 1;
+                }
+                if let Some(tobj) = f.get("temporal").and_then(JsonValue::as_object) {
+                    let tmeta = TemporalMeta {
+                        valid_from: tobj.get("valid_from").and_then(JsonValue::as_i64),
+                        valid_to: tobj.get("valid_to").and_then(JsonValue::as_i64),
+                        created_at: tobj
+                            .get("created_at")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        ttl_seconds: tobj.get("ttl_seconds").and_then(JsonValue::as_u64),
+                        on_expire_event: tobj
+                            .get("on_expire_event")
+                            .and_then(JsonValue::as_str)
+                            .map(String::from),
+                    };
+                    let _ = net.set_fact_temporal(fid, tmeta);
+                }
+                if let Some(cobj) = f.get("confidence").and_then(JsonValue::as_object) {
+                    let fobj = cobj.get("factors").and_then(JsonValue::as_object);
+                    let factors = ConfidenceFactors {
+                        data_quality: fobj
+                            .and_then(|m| m.get("data_quality"))
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(1.0),
+                        rule_validity: fobj
+                            .and_then(|m| m.get("rule_validity"))
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(1.0),
+                        model_agreement: fobj
+                            .and_then(|m| m.get("model_agreement"))
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(1.0),
+                        data_freshness: fobj
+                            .and_then(|m| m.get("data_freshness"))
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(1.0),
+                        semantic_coverage: fobj
+                            .and_then(|m| m.get("semantic_coverage"))
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(1.0),
+                    };
+                    let conf = FactConfidence {
+                        factors,
+                        source: cobj
+                            .get("source")
+                            .and_then(JsonValue::as_str)
+                            .map(String::from),
+                        approve_threshold: cobj
+                            .get("approve_threshold")
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(0.80),
+                        decline_threshold: cobj
+                            .get("decline_threshold")
+                            .and_then(JsonValue::as_f64)
+                            .unwrap_or(0.45),
+                    };
+                    let _ = net.set_fact_confidence(fid, conf);
                 }
             }
         }

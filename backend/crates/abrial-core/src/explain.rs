@@ -424,6 +424,13 @@ impl Network {
             atom.args.len(),
             self.config().strict_v16,
         ) {
+            if op == PrimitiveOp::Cosine && atom.args.len() == 3 {
+                return if is_bound(&atom.args[0]) && is_bound(&atom.args[1]) {
+                    90
+                } else {
+                    0
+                };
+            }
             if atom.args.len() != 2 {
                 return 1;
             }

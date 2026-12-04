@@ -1,6 +1,8 @@
 use crate::ids::{FactId, ObjectId, Value};
+use crate::prob_causal::FactConfidence;
 use crate::provenance::FactProvenance;
 use crate::schema::{FactRecord, ObjectRecord};
+use crate::temporal::TemporalMeta;
 use std::collections::BTreeMap;
 
 /// Structured step recorded during transactional production rule execution & backtracking.
@@ -53,6 +55,16 @@ pub enum UndoEntry {
     RestoreFactProvenance {
         id: FactId,
         prev: Option<FactProvenance>,
+    },
+    /// Undo removal or replacement of a `TemporalMeta` record (Stage 9D).
+    RestoreFactTemporal {
+        id: FactId,
+        prev: Option<TemporalMeta>,
+    },
+    /// Undo removal or replacement of a `FactConfidence` record (Stage 9D).
+    RestoreFactConfidence {
+        id: FactId,
+        prev: Option<FactConfidence>,
     },
 }
 

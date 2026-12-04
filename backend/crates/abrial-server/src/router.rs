@@ -405,6 +405,53 @@ fn handle_api_v1(
         // POST /api/v1/kb/{id}/ukif
         ("POST", ["kb", id, "ukif"]) => handle_import_ukif(req, id, state),
 
+        // Stage 9D: Temporal Core & LTL
+        ("POST", ["kb", id, "temporal", "query"]) => {
+            crate::stage9d::handle_temporal_query(req, id, state)
+        }
+        ("POST", ["kb", id, "temporal", "sweep"]) => {
+            crate::stage9d::handle_temporal_sweep(req, id, state)
+        }
+        ("POST", ["kb", id, "temporal", "ltl"]) => {
+            crate::stage9d::handle_temporal_ltl(req, id, state)
+        }
+
+        // Stage 9D: 5-Factor Confidence & Causal do-Calculus / RCA
+        ("PUT", ["kb", id, "facts", fid_str, "meta"]) => {
+            crate::stage9d::handle_set_fact_meta(req, id, fid_str, state)
+        }
+        ("GET", ["kb", id, "facts", fid_str, "confidence"]) => {
+            crate::stage9d::handle_get_fact_confidence(req, id, fid_str, state)
+        }
+        ("POST", ["kb", id, "causal", "intervene"]) => {
+            crate::stage9d::handle_causal_intervene(req, id, state)
+        }
+        ("POST", ["kb", id, "causal", "rca"]) => crate::stage9d::handle_causal_rca(req, id, state),
+
+        // Stage 9D: Neuro-Symbolic Embeddings, Search & Verified NL->DDL Rule Compiler
+        ("PUT", ["kb", id, "embeddings", oid_str]) => {
+            crate::stage9d::handle_put_embedding(req, id, oid_str, state)
+        }
+        ("POST", ["kb", id, "neuro", "search"]) => {
+            crate::stage9d::handle_neuro_search(req, id, state)
+        }
+        ("POST", ["kb", id, "neuro", "compile-rule"]) => {
+            crate::stage9d::handle_nl_compile_rule(req, id, state)
+        }
+
+        // Stage 9D: AI2DTab 2D Card-Matrix & Combine
+        ("GET", ["kb", id, "matrix2d"]) => crate::stage9d::handle_matrix2d(req, id, state),
+        ("POST", ["kb", id, "matrix2d", "combine"]) => {
+            crate::stage9d::handle_matrix2d_combine(req, id, state)
+        }
+
+        // Stage 9D: Lamport-Clock CRDT & SSE Snapshot fallback
+        ("GET", ["kb", id, "crdt", "state"]) => crate::stage9d::handle_crdt_state(id, state),
+        ("POST", ["kb", id, "crdt", "sync"]) => crate::stage9d::handle_crdt_sync(req, id, state),
+        ("GET", ["kb", id, "events", "stream"]) => {
+            crate::stage9d::handle_events_sse_once(id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }
@@ -416,7 +463,7 @@ enum HistoryAction {
     Reset,
 }
 
-fn read_state(
+pub(crate) fn read_state(
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> Result<std::sync::RwLockReadGuard<'_, WorkspaceManager>, HttpResponse> {
     state.read().map_err(|_| {
@@ -429,7 +476,7 @@ fn read_state(
     })
 }
 
-fn write_state(
+pub(crate) fn write_state(
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> Result<std::sync::RwLockWriteGuard<'_, WorkspaceManager>, HttpResponse> {
     state.write().map_err(|_| {
@@ -442,7 +489,7 @@ fn write_state(
     })
 }
 
-fn kb_not_found(id: &str) -> HttpResponse {
+pub(crate) fn kb_not_found(id: &str) -> HttpResponse {
     HttpResponse::error_json(
         404,
         "Not Found",
@@ -472,7 +519,7 @@ fn workspace_summary_json(ws: &Workspace) -> String {
     )
 }
 
-fn check_if_match(req: &HttpRequest, current_rev: u64) -> Option<HttpResponse> {
+pub(crate) fn check_if_match(req: &HttpRequest, current_rev: u64) -> Option<HttpResponse> {
     match req.if_match_revision() {
         Ok(Some(expected)) if expected != current_rev => Some(HttpResponse::json(
             409,
@@ -496,7 +543,7 @@ fn check_if_match(req: &HttpRequest, current_rev: u64) -> Option<HttpResponse> {
     }
 }
 
-fn parse_json_body(req: &HttpRequest) -> Result<abrial_core::JsonValue, HttpResponse> {
+pub(crate) fn parse_json_body(req: &HttpRequest) -> Result<abrial_core::JsonValue, HttpResponse> {
     let text = req
         .body_str()
         .map_err(|e| HttpResponse::error_json(400, "Bad Request", "INVALID_UTF8", &e))?;
@@ -2091,7 +2138,7 @@ fn handle_remove_isa(
     }
 }
 
-fn map_abrial_error(err: AbrialError) -> HttpResponse {
+pub(crate) fn map_abrial_error(err: AbrialError) -> HttpResponse {
     match err {
         AbrialError::Parse { .. } => {
             HttpResponse::error_json(400, "Bad Request", "PARSE_ERROR", &err.to_string())

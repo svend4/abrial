@@ -1,4 +1,6 @@
+use crate::ai2dtab::{CombineCardsReport, Matrix2D, MatrixAxisItem, MatrixCard};
 use crate::analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
+use crate::crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtSyncReport};
 use crate::custom_prim::CustomPrimitiveDef;
 use crate::ddl::LoadReport;
 use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
@@ -6,10 +8,16 @@ use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::Value;
 use crate::merge::{MergeConflict, MergeReport};
 use crate::nav::{AspectSummary, NavVirtualTuple};
+use crate::neuro::{EmbeddingRecord, NlCompileReport, NlExampleOutcome, SemanticHit};
+use crate::prob_causal::{
+    ConfidenceEvalReport, ConfidenceFactors, FactConfidence, InterventionReport, RcaCandidate,
+    RcaReport,
+};
 use crate::provenance::{FactProvenance, WhyNotReport, WhyNotSuggestion};
 use crate::rules::{TestCaseReport, TestSuiteReport, TxReport};
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
+use crate::temporal::{LtlReport, LtlStepEval, PastNotPresentReport, SweepReport, TemporalMeta};
 use crate::tx::TxTraceEvent;
 use crate::ukif::UkifImportReport;
 use crate::views::{
@@ -1143,4 +1151,420 @@ pub fn ukif_import_report_to_json(r: &UkifImportReport) -> String {
         json_opt_bool(r.checksum_verified),
         warnings.join(",")
     )
+}
+
+// =============================================================================
+// Stage 9D: Temporal, Confidence/Causal, Neuro-Symbolic, AI2DTab & CRDT JSON
+// =============================================================================
+
+fn json_f64(v: f64) -> String {
+    if v.is_finite() {
+        let s = format!("{v:.6}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        "0".to_string()
+    }
+}
+
+pub fn temporal_meta_to_json(t: &TemporalMeta) -> String {
+    format!(
+        "{{\"valid_from\":{},\"valid_to\":{},\"created_at\":{},\"ttl_seconds\":{},\"effective_end\":{},\"on_expire_event\":{}}}",
+        json_opt_i64(t.valid_from),
+        json_opt_i64(t.valid_to),
+        t.created_at,
+        json_opt_u64(t.ttl_seconds),
+        json_opt_i64(t.effective_end()),
+        json_opt_str(t.on_expire_event.as_deref())
+    )
+}
+
+pub fn sweep_report_to_json(r: &SweepReport) -> String {
+    let ids: Vec<String> = r.expired_fact_ids.iter().map(|id| id.to_string()).collect();
+    let facts: Vec<String> = r.expired_facts.iter().map(|f| json_str(f)).collect();
+    let evs: Vec<String> = r.triggered_events.iter().map(|e| json_str(e)).collect();
+    let errs: Vec<String> = r.errors.iter().map(|e| json_str(e)).collect();
+    format!(
+        "{{\"now_ts\":{},\"expired_fact_ids\":[{}],\"expired_facts\":[{}],\"triggered_events\":[{}],\"errors\":[{}]}}",
+        r.now_ts,
+        ids.join(","),
+        facts.join(","),
+        evs.join(","),
+        errs.join(",")
+    )
+}
+
+pub fn past_not_present_to_json(r: &PastNotPresentReport) -> String {
+    let ids: Vec<String> = r
+        .disappeared_fact_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+    let facts: Vec<String> = r.disappeared_facts.iter().map(|f| json_str(f)).collect();
+    format!(
+        "{{\"relation\":{},\"past_ts\":{},\"now_ts\":{},\"disappeared_fact_ids\":[{}],\"disappeared_facts\":[{}]}}",
+        json_str(&r.relation),
+        r.past_ts,
+        r.now_ts,
+        ids.join(","),
+        facts.join(",")
+    )
+}
+
+pub fn ltl_step_to_json(s: &LtlStepEval) -> String {
+    format!(
+        "{{\"timestamp\":{},\"p_holds\":{},\"q_holds\":{}}}",
+        s.timestamp,
+        s.p_holds,
+        json_opt_bool(s.q_holds)
+    )
+}
+
+pub fn ltl_report_to_json(r: &LtlReport) -> String {
+    let ts: Vec<String> = r.checked_timestamps.iter().map(|t| t.to_string()).collect();
+    let trace: Vec<String> = r.trace.iter().map(ltl_step_to_json).collect();
+    format!(
+        "{{\"kind\":{},\"satisfied\":{},\"checked_timestamps\":[{}],\"witness_or_counterexample_ts\":{},\"detail\":{},\"trace\":[{}]}}",
+        json_str(&r.kind),
+        r.satisfied,
+        ts.join(","),
+        json_opt_i64(r.witness_or_counterexample_ts),
+        json_str(&r.detail),
+        trace.join(",")
+    )
+}
+
+pub fn confidence_factors_to_json(f: &ConfidenceFactors) -> String {
+    format!(
+        "{{\"data_quality\":{},\"rule_validity\":{},\"model_agreement\":{},\"data_freshness\":{},\"semantic_coverage\":{}}}",
+        json_f64(f.data_quality),
+        json_f64(f.rule_validity),
+        json_f64(f.model_agreement),
+        json_f64(f.data_freshness),
+        json_f64(f.semantic_coverage)
+    )
+}
+
+pub fn fact_confidence_to_json(c: &FactConfidence) -> String {
+    format!(
+        "{{\"factors\":{},\"source\":{},\"approve_threshold\":{},\"decline_threshold\":{}}}",
+        confidence_factors_to_json(&c.factors),
+        json_opt_str(c.source.as_deref()),
+        json_f64(c.approve_threshold),
+        json_f64(c.decline_threshold)
+    )
+}
+
+pub fn confidence_eval_to_json(r: &ConfidenceEvalReport) -> String {
+    format!(
+        "{{\"fact_id\":{},\"fact\":{},\"score\":{},\"ci_low\":{},\"ci_high\":{},\"decision\":{},\"factors\":{},\"source\":{},\"propagated_from_rule\":{}}}",
+        r.fact_id,
+        json_str(&r.fact),
+        json_f64(r.score),
+        json_f64(r.ci_low),
+        json_f64(r.ci_high),
+        json_str(&r.decision),
+        confidence_factors_to_json(&r.factors),
+        json_opt_str(r.source.as_deref()),
+        json_opt_str(r.propagated_from_rule.as_deref())
+    )
+}
+
+pub fn intervention_report_to_json(r: &InterventionReport) -> String {
+    let base: Vec<String> = r.baseline_rows.iter().map(|s| json_str(s)).collect();
+    let post: Vec<String> = r
+        .post_intervention_rows
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    let added: Vec<String> = r.added_rows.iter().map(|s| json_str(s)).collect();
+    let removed: Vec<String> = r.removed_rows.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"intervention_expr\":{},\"is_event\":{},\"target_query\":{},\"committed\":{},\"rollback_reason\":{},\"baseline_rows\":[{}],\"post_intervention_rows\":[{}],\"added_rows\":[{}],\"removed_rows\":[{}],\"causal_effect_detected\":{},\"rule_steps\":{}}}",
+        json_str(&r.intervention_expr),
+        r.is_event,
+        json_str(&r.target_query),
+        r.committed,
+        json_opt_str(r.rollback_reason.as_deref()),
+        base.join(","),
+        post.join(","),
+        added.join(","),
+        removed.join(","),
+        r.causal_effect_detected,
+        r.rule_steps
+    )
+}
+
+pub fn rca_candidate_to_json(c: &RcaCandidate) -> String {
+    let path: Vec<String> = c.causal_path.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"entity_or_fact\":{},\"relation\":{},\"kind\":{},\"causal_path\":[{}],\"attribution_score\":{},\"confidence\":{},\"detail\":{}}}",
+        json_str(&c.entity_or_fact),
+        json_str(&c.relation),
+        json_str(&c.kind),
+        path.join(","),
+        json_f64(c.attribution_score),
+        json_f64(c.confidence),
+        json_str(&c.detail)
+    )
+}
+
+pub fn rca_report_to_json(r: &RcaReport) -> String {
+    let cands: Vec<String> = r.candidates.iter().map(rca_candidate_to_json).collect();
+    let ups: Vec<String> = r.upstream_relations.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"target\":{},\"derived_by_rule\":{},\"root_trigger\":{},\"candidates\":[{}],\"upstream_relations\":[{}]}}",
+        json_str(&r.target),
+        json_opt_str(r.derived_by_rule.as_deref()),
+        json_opt_str(r.root_trigger.as_deref()),
+        cands.join(","),
+        ups.join(",")
+    )
+}
+
+pub fn embedding_record_to_json(e: &EmbeddingRecord) -> String {
+    format!(
+        "{{\"object_id\":{},\"model\":{},\"dimensions\":{}}}",
+        e.object_id.get(),
+        json_str(&e.model),
+        e.vector.len()
+    )
+}
+
+pub fn semantic_hit_to_json(h: &SemanticHit) -> String {
+    format!(
+        "{{\"object_id\":{},\"name\":{},\"class_name\":{},\"similarity\":{},\"model\":{},\"snippet\":{}}}",
+        h.object_id,
+        json_str(&h.name),
+        json_str(&h.class_name),
+        json_f64(h.similarity),
+        json_str(&h.model),
+        json_str(&h.snippet)
+    )
+}
+
+pub fn nl_example_outcome_to_json(o: &NlExampleOutcome) -> String {
+    format!(
+        "{{\"label\":{},\"passed\":{},\"detail\":{}}}",
+        json_str(&o.label),
+        o.passed,
+        json_str(&o.detail)
+    )
+}
+
+pub fn nl_compile_report_to_json(r: &NlCompileReport) -> String {
+    let rels: Vec<String> = r.inferred_relations.iter().map(|s| json_str(s)).collect();
+    let exs: Vec<String> = r
+        .example_results
+        .iter()
+        .map(nl_example_outcome_to_json)
+        .collect();
+    let warns: Vec<String> = r.warnings.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"rule_name\":{},\"generated_ddl\":{},\"inferred_relations\":[{}],\"syntax_ok\":{},\"schema_ok\":{},\"stratified\":{},\"conflicts_count\":{},\"example_results\":[{}],\"all_verified\":{},\"warnings\":[{}]}}",
+        json_str(&r.rule_name),
+        json_str(&r.generated_ddl),
+        rels.join(","),
+        r.syntax_ok,
+        r.schema_ok,
+        r.stratified,
+        r.conflicts_count,
+        exs.join(","),
+        r.all_verified,
+        warns.join(",")
+    )
+}
+
+pub fn matrix_axis_item_to_json(a: &MatrixAxisItem) -> String {
+    format!(
+        "{{\"object_id\":{},\"label\":{},\"class_name\":{}}}",
+        a.object_id,
+        json_str(&a.label),
+        json_str(&a.class_name)
+    )
+}
+
+pub fn matrix_card_to_json(c: &MatrixCard) -> String {
+    let rules: Vec<String> = c.impacted_rules.iter().map(|r| json_str(r)).collect();
+    let attrs: Vec<String> = c
+        .attributes
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
+        .collect();
+    format!(
+        "{{\"card_id\":{},\"fact_id\":{},\"row_id\":{},\"col_id\":{},\"title\":{},\"summary\":{},\"score_10\":{},\"confidence\":{},\"linked_fact_count\":{},\"impacted_rules\":[{}],\"attributes\":{{{}}}}}",
+        json_str(&c.card_id),
+        json_opt_u64(c.fact_id),
+        c.row_id,
+        c.col_id,
+        json_str(&c.title),
+        json_str(&c.summary),
+        json_f64(c.score_10),
+        json_f64(c.confidence),
+        c.linked_fact_count,
+        rules.join(","),
+        attrs.join(",")
+    )
+}
+
+pub fn matrix2d_to_json(m: &Matrix2D) -> String {
+    let rows: Vec<String> = m.rows.iter().map(matrix_axis_item_to_json).collect();
+    let cols: Vec<String> = m.cols.iter().map(matrix_axis_item_to_json).collect();
+    let cells: Vec<String> = m
+        .cells
+        .iter()
+        .map(|(k, list)| {
+            let cards: Vec<String> = list.iter().map(matrix_card_to_json).collect();
+            format!("{}:[{}]", json_str(k), cards.join(","))
+        })
+        .collect();
+    format!(
+        "{{\"row_class\":{},\"col_class\":{},\"cell_link\":{},\"rows\":[{}],\"cols\":[{}],\"cells\":{{{}}},\"total_cards\":{},\"avg_score_10\":{}}}",
+        json_str(&m.row_class),
+        json_str(&m.col_class),
+        json_str(&m.cell_link),
+        rows.join(","),
+        cols.join(","),
+        cells.join(","),
+        m.total_cards,
+        json_f64(m.avg_score_10)
+    )
+}
+
+pub fn combine_cards_report_to_json(r: &CombineCardsReport) -> String {
+    let attrs: Vec<String> = r
+        .merged_attributes
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
+        .collect();
+    let conflicts: Vec<String> = r.resolved_conflicts.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"target_name\":{},\"target_object_id\":{},\"source_a\":{},\"source_b\":{},\"combined_score_10\":{},\"combined_confidence\":{},\"merged_attributes\":{{{}}},\"resolved_conflicts\":[{}],\"facts_written\":{}}}",
+        json_str(&r.target_name),
+        r.target_object_id,
+        json_str(&r.source_a),
+        json_str(&r.source_b),
+        json_f64(r.combined_score_10),
+        json_f64(r.combined_confidence),
+        attrs.join(","),
+        conflicts.join(","),
+        r.facts_written
+    )
+}
+
+pub fn crdt_op_to_json(op: &CrdtOp) -> String {
+    let payload = match &op.kind {
+        CrdtOpKind::AssertFact { expr } => {
+            format!("\"kind\":\"assert_fact\",\"expr\":{}", json_str(expr))
+        }
+        CrdtOpKind::RetractFact { expr } => {
+            format!("\"kind\":\"retract_fact\",\"expr\":{}", json_str(expr))
+        }
+        CrdtOpKind::UpsertObject { name, class_name } => format!(
+            "\"kind\":\"upsert_object\",\"name\":{},\"class_name\":{}",
+            json_str(name),
+            json_str(class_name)
+        ),
+        CrdtOpKind::LoadDdl { ddl } => {
+            format!("\"kind\":\"load_ddl\",\"ddl\":{}", json_str(ddl))
+        }
+    };
+    format!(
+        "{{\"op_id\":{},\"peer_id\":{},\"lamport_clock\":{},{}}}",
+        json_str(&op.op_id),
+        json_str(&op.peer_id),
+        op.lamport_clock,
+        payload
+    )
+}
+
+pub fn crdt_conflict_to_json(c: &CrdtConflict) -> String {
+    format!(
+        "{{\"op_id\":{},\"peer_id\":{},\"lamport_clock\":{},\"reason\":{}}}",
+        json_str(&c.op_id),
+        json_str(&c.peer_id),
+        c.lamport_clock,
+        json_str(&c.reason)
+    )
+}
+
+pub fn crdt_sync_report_to_json(r: &CrdtSyncReport) -> String {
+    let conflicts: Vec<String> = r.conflicts.iter().map(crdt_conflict_to_json).collect();
+    let delta: Vec<String> = r.delta_for_peer.iter().map(crdt_op_to_json).collect();
+    format!(
+        "{{\"local_peer\":{},\"server_clock\":{},\"applied_count\":{},\"skipped_duplicates\":{},\"conflicts\":[{}],\"delta_for_peer\":[{}]}}",
+        json_str(&r.local_peer),
+        r.server_clock,
+        r.applied_count,
+        r.skipped_duplicates,
+        conflicts.join(","),
+        delta.join(",")
+    )
+}
+
+pub fn parse_crdt_op_json(v: &JsonValue) -> Result<CrdtOp, String> {
+    let peer_id = v
+        .get("peer_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("remote")
+        .to_string();
+    let lamport_clock = v
+        .get("lamport_clock")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(1);
+    let op_id = v
+        .get("op_id")
+        .and_then(JsonValue::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| format!("{peer_id}#{lamport_clock}"));
+    let kind_str = v
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "CRDT op missing 'kind'".to_string())?;
+    let kind = match kind_str {
+        "assert_fact" => CrdtOpKind::AssertFact {
+            expr: v
+                .get("expr")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "assert_fact CRDT op missing 'expr'".to_string())?
+                .to_string(),
+        },
+        "retract_fact" => CrdtOpKind::RetractFact {
+            expr: v
+                .get("expr")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "retract_fact CRDT op missing 'expr'".to_string())?
+                .to_string(),
+        },
+        "upsert_object" => CrdtOpKind::UpsertObject {
+            name: v
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "upsert_object CRDT op missing 'name'".to_string())?
+                .to_string(),
+            class_name: v
+                .get("class_name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "upsert_object CRDT op missing 'class_name'".to_string())?
+                .to_string(),
+        },
+        "load_ddl" => CrdtOpKind::LoadDdl {
+            ddl: v
+                .get("ddl")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "load_ddl CRDT op missing 'ddl'".to_string())?
+                .to_string(),
+        },
+        other => return Err(format!("unknown CRDT op kind '{other}'")),
+    };
+    Ok(CrdtOp {
+        op_id,
+        peer_id,
+        lamport_clock,
+        kind,
+    })
 }

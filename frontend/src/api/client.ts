@@ -1313,6 +1313,245 @@ export const abrialApi = {
       body: JSON.stringify({ ukif, mode, run_rules: runRules }),
     });
   },
+
+  // Stage 9D: Temporal Core & LTL
+  temporalQuery(
+    kbId: string,
+    expr: string,
+    atTs: number,
+    options: { openScan?: boolean; trace?: boolean } = {},
+  ): Promise<TemporalQueryResponse> {
+    return requestJson<TemporalQueryResponse>(`/kb/${encodeId(kbId)}/temporal/query`, {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'at_time',
+        expr,
+        at_ts: atTs,
+        open_scan: options.openScan ?? false,
+        trace: options.trace ?? false,
+      }),
+    });
+  },
+
+  pastNotPresent(
+    kbId: string,
+    relation: string,
+    pastTs: number,
+    nowTs: number,
+  ): Promise<PastNotPresentReport> {
+    return requestJson<PastNotPresentReport>(`/kb/${encodeId(kbId)}/temporal/query`, {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'past_not_present',
+        relation,
+        past_ts: pastTs,
+        now_ts: nowTs,
+      }),
+    });
+  },
+
+  sweepExpired(
+    kbId: string,
+    nowTs: number,
+    fireEvents = true,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; revision: number; report: SweepReport }> {
+    return requestJson<{ ok: boolean; revision: number; report: SweepReport }>(
+      `/kb/${encodeId(kbId)}/temporal/sweep`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: JSON.stringify({ now_ts: nowTs, fire_events: fireEvents }),
+      },
+    );
+  },
+
+  verifyLtl(
+    kbId: string,
+    payload: { kind: LtlKind; p: string; q?: string; timestamps?: number[] },
+  ): Promise<LtlReport> {
+    return requestJson<LtlReport>(`/kb/${encodeId(kbId)}/temporal/ltl`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Stage 9D: 5-Factor Confidence & Causal Inference / RCA
+  setFactMeta(
+    kbId: string,
+    factId: number,
+    payload: {
+      temporal?: {
+        valid_from?: number | null;
+        valid_to?: number | null;
+        created_at?: number;
+        ttl_seconds?: number | null;
+        on_expire_event?: string | null;
+      };
+      confidence?:
+        | number
+        | {
+            data_quality?: number;
+            rule_validity?: number;
+            model_agreement?: number;
+            data_freshness?: number;
+            semantic_coverage?: number;
+            source?: string;
+            approve_threshold?: number;
+            decline_threshold?: number;
+          };
+    },
+    expectedRevision?: number,
+  ): Promise<{
+    ok: boolean;
+    revision: number;
+    fact_id: number;
+    temporal: TemporalMeta | null;
+    confidence: FactConfidence | null;
+    evaluation: ConfidenceEvalReport | null;
+  }> {
+    return requestJson(`/kb/${encodeId(kbId)}/facts/${factId}/meta`, {
+      method: 'PUT',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getFactConfidence(kbId: string, factId: number, nowTs?: number): Promise<ConfidenceEvalReport> {
+    const qs = nowTs !== undefined ? `?now_ts=${nowTs}` : '';
+    return requestJson<ConfidenceEvalReport>(
+      `/kb/${encodeId(kbId)}/facts/${factId}/confidence${qs}`,
+    );
+  },
+
+  causalIntervene(
+    kbId: string,
+    intervention: string,
+    targetQuery: string,
+    isEvent = false,
+  ): Promise<InterventionReport> {
+    return requestJson<InterventionReport>(`/kb/${encodeId(kbId)}/causal/intervene`, {
+      method: 'POST',
+      body: JSON.stringify({
+        intervention,
+        target_query: targetQuery,
+        is_event: isEvent,
+      }),
+    });
+  },
+
+  causalRca(
+    kbId: string,
+    payload: { fact_id?: number; expr?: string },
+  ): Promise<RcaReport> {
+    return requestJson<RcaReport>(`/kb/${encodeId(kbId)}/causal/rca`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Stage 9D: Neuro-Symbolic Embeddings, Search & NL->DDL Rule Compiler
+  setEmbedding(
+    kbId: string,
+    objectId: number,
+    model: string,
+    vector: number[],
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; revision: number; embedding: EmbeddingRecord | null }> {
+    return requestJson(`/kb/${encodeId(kbId)}/embeddings/${objectId}`, {
+      method: 'PUT',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify({ model, vector }),
+    });
+  },
+
+  neuroSearch(
+    kbId: string,
+    query: string,
+    options: { className?: string; topK?: number; minSimilarity?: number } = {},
+  ): Promise<NeuroSearchResponse> {
+    return requestJson<NeuroSearchResponse>(`/kb/${encodeId(kbId)}/neuro/search`, {
+      method: 'POST',
+      body: JSON.stringify({
+        query,
+        class: options.className?.trim() || undefined,
+        top_k: options.topK ?? 10,
+        min_similarity: options.minSimilarity ?? -1.0,
+      }),
+    });
+  },
+
+  compileNlRule(
+    kbId: string,
+    payload: {
+      prompt: string;
+      rule_name?: string;
+      priority?: number;
+      examples?: NlRuleExampleInput[];
+      apply?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<NlCompileApiResponse> {
+    return requestJson<NlCompileApiResponse>(`/kb/${encodeId(kbId)}/neuro/compile-rule`, {
+      method: 'POST',
+      headers: payload.apply ? revisionHeaders(expectedRevision) : {},
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Stage 9D: AI2DTab 2D Card-Matrix & Combine Cards
+  getMatrix2d(
+    kbId: string,
+    options: { rowClass?: string; colClass?: string; cellLink?: string } = {},
+  ): Promise<Matrix2D> {
+    const params = new URLSearchParams();
+    if (options.rowClass?.trim()) params.set('row_class', options.rowClass.trim());
+    if (options.colClass?.trim()) params.set('col_class', options.colClass.trim());
+    if (options.cellLink?.trim()) params.set('cell_link', options.cellLink.trim());
+    const qs = params.toString();
+    return requestJson<Matrix2D>(`/kb/${encodeId(kbId)}/matrix2d${qs ? `?${qs}` : ''}`);
+  },
+
+  combineCards(
+    kbId: string,
+    objectA: number,
+    objectB: number,
+    targetName: string,
+    runRules = true,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; revision: number; report: CombineCardsReport }> {
+    return requestJson(`/kb/${encodeId(kbId)}/matrix2d/combine`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify({
+        object_a: objectA,
+        object_b: objectB,
+        target_name: targetName,
+        run_rules: runRules,
+      }),
+    });
+  },
+
+  // Stage 9D: Lamport-Clock CRDT & Live SSE Push URL
+  getCrdtState(kbId: string): Promise<CrdtStateResponse> {
+    return requestJson<CrdtStateResponse>(`/kb/${encodeId(kbId)}/crdt/state`);
+  },
+
+  crdtSync(
+    kbId: string,
+    ops: CrdtOpInput[],
+    sinceClock = 0,
+    runRules = true,
+  ): Promise<CrdtSyncApiResponse> {
+    return requestJson<CrdtSyncApiResponse>(`/kb/${encodeId(kbId)}/crdt/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ ops, since_clock: sinceClock, run_rules: runRules }),
+    });
+  },
+
+  eventsStreamUrl(kbId: string): string {
+    return `${API_BASE}/kb/${encodeId(kbId)}/events/stream`;
+  },
 };
 
 export interface ColumnViewSpec {
@@ -1444,5 +1683,256 @@ export interface UkifImportResponse {
   ok: boolean;
   revision: number;
   report: UkifImportReport;
+  stats: NetworkStats;
+}
+
+// =============================================================================
+// Stage 9D: Temporal, Confidence/Causal, Neuro-Symbolic, AI2DTab & CRDT Types
+// =============================================================================
+
+export interface TemporalMeta {
+  valid_from: number | null;
+  valid_to: number | null;
+  created_at: number;
+  ttl_seconds: number | null;
+  effective_end: number | null;
+  on_expire_event: string | null;
+}
+
+export interface TemporalQueryResponse {
+  at_ts: number;
+  result: QueryResult;
+}
+
+export interface PastNotPresentReport {
+  relation: string;
+  past_ts: number;
+  now_ts: number;
+  disappeared_fact_ids: number[];
+  disappeared_facts: string[];
+}
+
+export interface SweepReport {
+  now_ts: number;
+  expired_fact_ids: number[];
+  expired_facts: string[];
+  triggered_events: string[];
+  errors: string[];
+}
+
+export type LtlKind = 'ALWAYS' | 'EVENTUALLY' | 'NEVER' | 'UNTIL' | 'IMPLIES_EVENTUALLY';
+
+export interface LtlStepEval {
+  timestamp: number;
+  p_holds: boolean;
+  q_holds: boolean | null;
+}
+
+export interface LtlReport {
+  kind: string;
+  satisfied: boolean;
+  checked_timestamps: number[];
+  witness_or_counterexample_ts: number | null;
+  detail: string;
+  trace: LtlStepEval[];
+}
+
+export interface ConfidenceFactors {
+  data_quality: number;
+  rule_validity: number;
+  model_agreement: number;
+  data_freshness: number;
+  semantic_coverage: number;
+}
+
+export interface FactConfidence {
+  factors: ConfidenceFactors;
+  source: string | null;
+  approve_threshold: number;
+  decline_threshold: number;
+}
+
+export interface ConfidenceEvalReport {
+  fact_id: number;
+  fact: string;
+  score: number;
+  ci_low: number;
+  ci_high: number;
+  decision: 'APPROVE' | 'MANUAL_REVIEW' | 'DECLINE' | string;
+  factors: ConfidenceFactors;
+  source: string | null;
+  propagated_from_rule: string | null;
+}
+
+export interface InterventionReport {
+  intervention_expr: string;
+  is_event: boolean;
+  target_query: string;
+  committed: boolean;
+  rollback_reason: string | null;
+  baseline_rows: string[];
+  post_intervention_rows: string[];
+  added_rows: string[];
+  removed_rows: string[];
+  causal_effect_detected: boolean;
+  rule_steps: number;
+}
+
+export interface RcaCandidate {
+  entity_or_fact: string;
+  relation: string;
+  kind: string;
+  causal_path: string[];
+  attribution_score: number;
+  confidence: number;
+  detail: string;
+}
+
+export interface RcaReport {
+  target: string;
+  derived_by_rule: string | null;
+  root_trigger: string | null;
+  candidates: RcaCandidate[];
+  upstream_relations: string[];
+}
+
+export interface EmbeddingRecord {
+  object_id: number;
+  model: string;
+  dimensions: number;
+}
+
+export interface SemanticHit {
+  object_id: number;
+  name: string;
+  class_name: string;
+  similarity: number;
+  model: string;
+  snippet: string;
+}
+
+export interface NeuroSearchResponse {
+  query: string;
+  count: number;
+  hits: SemanticHit[];
+}
+
+export interface NlRuleExampleInput {
+  label: string;
+  setup_facts?: string[];
+  trigger_expr: string;
+  is_event?: boolean;
+  expect_query?: string;
+  expect_empty?: string;
+  expect_rollback?: boolean;
+}
+
+export interface NlExampleOutcome {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface NlCompileReport {
+  rule_name: string;
+  generated_ddl: string;
+  inferred_relations: string[];
+  syntax_ok: boolean;
+  schema_ok: boolean;
+  stratified: boolean;
+  conflicts_count: number;
+  example_results: NlExampleOutcome[];
+  all_verified: boolean;
+  warnings: string[];
+}
+
+export interface NlCompileApiResponse {
+  applied: boolean;
+  revision?: number;
+  report: NlCompileReport;
+}
+
+export interface MatrixAxisItem {
+  object_id: number;
+  label: string;
+  class_name: string;
+}
+
+export interface MatrixCard {
+  card_id: string;
+  fact_id: number | null;
+  row_id: number;
+  col_id: number;
+  title: string;
+  summary: string;
+  score_10: number;
+  confidence: number;
+  linked_fact_count: number;
+  impacted_rules: string[];
+  attributes: Record<string, string>;
+}
+
+export interface Matrix2D {
+  row_class: string;
+  col_class: string;
+  cell_link: string;
+  rows: MatrixAxisItem[];
+  cols: MatrixAxisItem[];
+  cells: Record<string, MatrixCard[]>;
+  total_cards: number;
+  avg_score_10: number;
+}
+
+export interface CombineCardsReport {
+  target_name: string;
+  target_object_id: number;
+  source_a: string;
+  source_b: string;
+  combined_score_10: number;
+  combined_confidence: number;
+  merged_attributes: Record<string, string>;
+  resolved_conflicts: string[];
+  facts_written: number;
+}
+
+export interface CrdtOpInput {
+  op_id: string;
+  peer_id: string;
+  lamport_clock: number;
+  kind: 'assert_fact' | 'retract_fact' | 'upsert_object' | 'load_ddl';
+  expr?: string;
+  name?: string;
+  class_name?: string;
+  ddl?: string;
+}
+
+export interface CrdtConflict {
+  op_id: string;
+  peer_id: string;
+  lamport_clock: number;
+  reason: string;
+}
+
+export interface CrdtSyncReport {
+  local_peer: string;
+  server_clock: number;
+  applied_count: number;
+  skipped_duplicates: number;
+  conflicts: CrdtConflict[];
+  delta_for_peer: CrdtOpInput[];
+}
+
+export interface CrdtStateResponse {
+  workspace_id: string;
+  peer_id: string;
+  clock: number;
+  revision: number;
+  ops: CrdtOpInput[];
+}
+
+export interface CrdtSyncApiResponse {
+  ok: boolean;
+  revision: number;
+  report: CrdtSyncReport;
   stats: NetworkStats;
 }

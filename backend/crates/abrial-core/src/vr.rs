@@ -911,6 +911,11 @@ impl<'a> VrEvaluator<'a> {
             atom.args.len(),
             self.net.config().strict_v16,
         ) {
+            if op == PrimitiveOp::Cosine && atom.args.len() == 3 {
+                let a_b = self.is_term_bound(&atom.args[0], frame);
+                let b_b = self.is_term_bound(&atom.args[1], frame);
+                return if a_b && b_b { 90 } else { 0 };
+            }
             if atom.args.len() != 2 {
                 return 1;
             }
@@ -1729,6 +1734,51 @@ impl<'a> VrEvaluator<'a> {
         atom: &CondAtomAst,
         frame: &mut EvalFrame,
     ) -> AbrialResult<bool> {
+        if op == PrimitiveOp::Cosine {
+            if atom.args.len() != 3 {
+                return Err(AbrialError::ArityMismatch {
+                    relation: atom.rel_name.clone(),
+                    expected: 3,
+                    actual: atom.args.len(),
+                });
+            }
+            let (a_obj, a_val) = self.eval_term_readonly(&atom.args[0], frame);
+            let (b_obj, b_val) = self.eval_term_readonly(&atom.args[1], frame);
+            let a_ref = if let Some(oid) = a_obj {
+                crate::neuro::EitherObjOrVal::Obj(oid)
+            } else if let Some(ref v) = a_val {
+                crate::neuro::EitherObjOrVal::Val(v)
+            } else {
+                return Ok(false);
+            };
+            let b_ref = if let Some(oid) = b_obj {
+                crate::neuro::EitherObjOrVal::Obj(oid)
+            } else if let Some(ref v) = b_val {
+                crate::neuro::EitherObjOrVal::Val(v)
+            } else {
+                return Ok(false);
+            };
+            let sim_val = Value::num(self.net.compute_cosine_between(a_ref, b_ref));
+            let out_term = &atom.args[2];
+            return match out_term {
+                TermAst::Ident {
+                    path,
+                    class_qualifier: None,
+                } if path.len() == 1 => {
+                    let vname = &path[0];
+                    if vname == "_" {
+                        Ok(true)
+                    } else {
+                        Ok(frame.unify_val(self.net, vname, sim_val))
+                    }
+                }
+                _ => {
+                    let (_, out_val) = self.eval_term_readonly(out_term, frame);
+                    Ok(out_val.is_some_and(|v| values_equal(&v, &sim_val)))
+                }
+            };
+        }
+
         if atom.args.len() != 2 {
             return Err(AbrialError::ArityMismatch {
                 relation: atom.rel_name.clone(),

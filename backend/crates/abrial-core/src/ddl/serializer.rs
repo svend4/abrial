@@ -261,7 +261,31 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
                     .enumerate()
                     .map(|(idx, &oid)| format_fact_arg(net, oid, ldef.aspects[idx].form.is_poly))
                     .collect();
-                out.push_str(&format!(" {}({})\n", ldef.name, formatted_args.join(",")));
+                let mut suffix = String::new();
+                if let Some(tm) = net.fact_temporal(fid) {
+                    if let (Some(a), Some(b)) = (tm.valid_from, tm.valid_to) {
+                        suffix.push_str(&format!(" @VALID({a}..{b})"));
+                    }
+                    if let Some(ttl) = tm.ttl_seconds {
+                        if let Some(ref ev) = tm.on_expire_event {
+                            let esc = ev.replace('\\', "\\\\").replace('"', "\\\"");
+                            suffix.push_str(&format!(" @TTL({ttl},{},\"{esc}\")", tm.created_at));
+                        } else if tm.created_at != 0 {
+                            suffix.push_str(&format!(" @TTL({ttl},{})", tm.created_at));
+                        } else {
+                            suffix.push_str(&format!(" @TTL({ttl})"));
+                        }
+                    }
+                }
+                if let Some(fc) = net.fact_confidence(fid) {
+                    let score = (fc.factors.composite_score() * 1000.0).round() / 1000.0;
+                    suffix.push_str(&format!(" @CONF({score})"));
+                }
+                out.push_str(&format!(
+                    " {}({}){suffix}\n",
+                    ldef.name,
+                    formatted_args.join(",")
+                ));
             }
         }
     }

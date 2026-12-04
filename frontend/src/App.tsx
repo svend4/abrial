@@ -14,6 +14,7 @@ import {
 } from './api/client';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
+import InnovationLab from './components/InnovationLab';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import SemanticSearch from './components/SemanticSearch';
@@ -282,6 +283,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/views" className={({ isActive }) => (isActive ? 'active' : '')}>
           Views &amp; Forms
         </NavLink>
+        <NavLink to="/lab" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Innovation Lab
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -427,6 +431,17 @@ export const AppShell: React.FC = () => {
             path="/views"
             element={
               <HypertableView
+                kbId={selectedKbId}
+                currentRevision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/lab"
+            element={
+              <InnovationLab
                 kbId={selectedKbId}
                 currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}

@@ -157,6 +157,7 @@ impl Parser {
                     }))
                 } else {
                     self.pos = saved;
+                    let meta = self.parse_optional_fact_meta()?;
                     // Optional trailing dot on fact
                     if matches!(self.peek().kind, TokenKind::Dot) {
                         self.advance();
@@ -165,6 +166,7 @@ impl Parser {
                         rel_name,
                         args,
                         arg_roles,
+                        meta,
                         span: start_span,
                     }))
                 }
@@ -847,6 +849,108 @@ impl Parser {
         }))
     }
 
+    fn parse_optional_fact_meta(&mut self) -> AbrialResult<Option<crate::ddl::ast::FactMetaAst>> {
+        use crate::ddl::ast::FactMetaAst;
+        if !matches!(self.peek().kind, TokenKind::At) {
+            return Ok(None);
+        }
+        let mut meta = FactMetaAst::default();
+        while matches!(self.peek().kind, TokenKind::At) {
+            let at_span = self.peek().span;
+            self.advance(); // '@'
+            let tag = self.parse_name(false)?;
+            self.expect(TokenKind::LParen, &format!("'(' after @{tag}"))?;
+            match tag.to_ascii_uppercase().as_str() {
+                "VALID" => {
+                    let start = self.parse_signed_i64()?;
+                    if matches!(self.peek().kind, TokenKind::Dot) {
+                        self.advance();
+                        self.expect(TokenKind::Dot, "'..' in @VALID(start..end)")?;
+                    } else {
+                        self.expect(TokenKind::Comma, "'..' or ',' in @VALID(start, end)")?;
+                    }
+                    let end = self.parse_signed_i64()?;
+                    meta.valid_from = Some(start);
+                    meta.valid_to = Some(end);
+                }
+                "TTL" => {
+                    let secs = self.parse_signed_i64()?;
+                    if secs < 0 {
+                        return Err(AbrialError::Parse {
+                            line: at_span.line,
+                            col: at_span.col,
+                            message: "@TTL seconds cannot be negative".to_string(),
+                        });
+                    }
+                    meta.ttl_seconds = Some(secs as u64);
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.advance();
+                        match self.peek().kind.clone() {
+                            TokenKind::Int(ts) => {
+                                self.advance();
+                                meta.created_at = Some(ts);
+                                if matches!(self.peek().kind, TokenKind::Comma) {
+                                    self.advance();
+                                    if let TokenKind::Str(ev) = self.advance().kind {
+                                        meta.on_expire_event = Some(ev);
+                                    }
+                                }
+                            }
+                            TokenKind::Str(ev) => {
+                                self.advance();
+                                meta.on_expire_event = Some(ev);
+                            }
+                            other => {
+                                return Err(AbrialError::Parse {
+                                    line: at_span.line,
+                                    col: at_span.col,
+                                    message: format!("unexpected token {other:?} in @TTL"),
+                                });
+                            }
+                        }
+                    }
+                }
+                "CONF" => {
+                    let c = match self.advance().kind {
+                        TokenKind::Num(f) => f,
+                        TokenKind::Int(i) => i as f64,
+                        other => {
+                            return Err(AbrialError::Parse {
+                                line: at_span.line,
+                                col: at_span.col,
+                                message: format!("@CONF expects number, found {other:?}"),
+                            });
+                        }
+                    };
+                    meta.confidence = Some(c.clamp(0.0, 1.0));
+                }
+                _ => {
+                    return Err(AbrialError::Parse {
+                        line: at_span.line,
+                        col: at_span.col,
+                        message: format!(
+                            "unknown fact annotation '@{tag}' (expected @VALID, @TTL, or @CONF)"
+                        ),
+                    });
+                }
+            }
+            self.expect(TokenKind::RParen, &format!("')' to close @{tag}(...)"))?;
+        }
+        Ok(Some(meta))
+    }
+
+    fn parse_signed_i64(&mut self) -> AbrialResult<i64> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Int(v) => Ok(v),
+            other => Err(AbrialError::Parse {
+                line: tok.span.line,
+                col: tok.span.col,
+                message: format!("expected integer timestamp, found {other:?}"),
+            }),
+        }
+    }
+
     fn parse_inline_fact(&mut self) -> AbrialResult<FactAst> {
         let span = self.peek().span;
         let rel_name = self.parse_name(false)?;
@@ -855,6 +959,7 @@ impl Parser {
             rel_name,
             args,
             arg_roles,
+            meta: None,
             span,
         })
     }

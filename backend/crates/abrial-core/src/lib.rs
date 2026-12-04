@@ -1,4 +1,6 @@
+pub mod ai2dtab;
 pub mod analysis;
+pub mod crdt;
 pub mod custom_prim;
 pub mod ddl;
 pub mod error;
@@ -8,19 +10,24 @@ pub mod ids;
 pub mod json;
 pub mod merge;
 pub mod nav;
+pub mod neuro;
 pub mod nucleo;
 pub mod primitives;
+pub mod prob_causal;
 pub mod provenance;
 pub mod rules;
 pub mod schema;
 pub mod sha256;
 pub mod storage;
+pub mod temporal;
 pub mod tx;
 pub mod ukif;
 pub mod views;
 pub mod vr;
 
+pub use ai2dtab::{CombineCardsReport, Matrix2D, MatrixAxisItem, MatrixCard};
 pub use analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
+pub use crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtReplica, CrdtSyncReport};
 pub use custom_prim::{
     eval_custom_primitive, validate_custom_primitive, CustomPrimitiveDef, PrimParamSpec,
 };
@@ -37,8 +44,16 @@ pub use merge::{
     three_way_merge, MergeConflict, MergeConflictKind, MergeReport, MergeStats, MergeStrategy,
 };
 pub use nav::{AspectSummary, CursorPosition, NavVirtualArg, NavVirtualTuple};
+pub use neuro::{
+    compute_local_embedding, cosine_similarity, EitherObjOrVal, EmbeddingRecord, NlCompileReport,
+    NlExampleOutcome, NlRuleExample, SemanticHit,
+};
 pub use nucleo::NucleoIds;
 pub use primitives::PrimitiveOp;
+pub use prob_causal::{
+    ConfidenceEvalReport, ConfidenceFactors, EscalationDecision, FactConfidence,
+    InterventionReport, RcaCandidate, RcaReport,
+};
 pub use provenance::{FactProvenance, WhyNotReport, WhyNotSuggestion};
 pub use rules::{RuleExecOptions, TestCaseReport, TestSuiteReport, TxReport};
 pub use schema::{
@@ -47,6 +62,9 @@ pub use schema::{
 };
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use storage::{AspectInput, Network, NetworkStats};
+pub use temporal::{
+    LtlFormula, LtlReport, LtlStepEval, PastNotPresentReport, SweepReport, TemporalMeta,
+};
 pub use tx::{Savepoint, TxTraceEvent};
 pub use ukif::{export_ukif, import_ukif, UkifImportReport};
 pub use views::{

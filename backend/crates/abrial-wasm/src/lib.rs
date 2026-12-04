@@ -9,13 +9,15 @@
 //!   `abrial_dealloc(ptr, len)`.
 
 use abrial_core::json::{
-    analysis_report_to_json, hypertable_page_to_json, impact_report_to_json, json_str,
-    load_report_to_json, query_plan_to_json, query_result_to_json, stats_to_json,
-    test_suite_report_to_json, ukif_import_report_to_json,
+    analysis_report_to_json, crdt_sync_report_to_json, hypertable_page_to_json,
+    impact_report_to_json, intervention_report_to_json, json_str, load_report_to_json,
+    ltl_report_to_json, matrix2d_to_json, nl_compile_report_to_json, parse_crdt_op_json,
+    query_plan_to_json, query_result_to_json, rca_report_to_json, semantic_hit_to_json,
+    stats_to_json, test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, parse_json, HypertableQuery, JsonValue,
-    Network, NucleoConfig, QueryOptions,
+    export_ddl, export_ukif, import_ukif, load_ddl, parse_json, CrdtReplica, FactId,
+    HypertableQuery, JsonValue, LtlFormula, Network, NucleoConfig, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::BTreeMap;
@@ -451,6 +453,214 @@ pub fn exec_json_str(input: &str) -> String {
             let existed = st.sessions.remove(&sid).is_some();
             format!("{{\"ok\":true,\"dropped\":{existed}}}")
         }
+        "temporal_query" => {
+            let Some(expr) = req.get("expr").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_EXPR", "Field 'expr' is required");
+            };
+            let at_ts = req.get("at_ts").and_then(JsonValue::as_i64).unwrap_or(0);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.query_at_time(expr, at_ts, QueryOptions::default()) {
+                Ok(res) => format!(
+                    "{{\"ok\":true,\"at_ts\":{at_ts},\"result\":{}}}",
+                    query_result_to_json(&res)
+                ),
+                Err(e) => err_json("TEMPORAL_ERROR", &e.to_string()),
+            }
+        }
+        "ltl_verify" => {
+            let Some(kind) = req
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())
+            else {
+                return err_json("MISSING_KIND", "Field 'kind' is required");
+            };
+            let Some(p) = req.get("p").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_P", "Field 'p' is required");
+            };
+            let q = req.get("q").and_then(JsonValue::as_str);
+            let formula = match kind.as_str() {
+                "ALWAYS" | "G" => LtlFormula::Always(p.to_string()),
+                "EVENTUALLY" | "F" => LtlFormula::Eventually(p.to_string()),
+                "NEVER" => LtlFormula::Never(p.to_string()),
+                "UNTIL" | "U" => match q {
+                    Some(qv) => LtlFormula::Until {
+                        p: p.to_string(),
+                        q: qv.to_string(),
+                    },
+                    None => return err_json("MISSING_Q", "Field 'q' is required for UNTIL"),
+                },
+                "IMPLIES_EVENTUALLY" | "RESPONSE" => match q {
+                    Some(qv) => LtlFormula::ImpliesEventually {
+                        p: p.to_string(),
+                        q: qv.to_string(),
+                    },
+                    None => {
+                        return err_json(
+                            "MISSING_Q",
+                            "Field 'q' is required for IMPLIES_EVENTUALLY",
+                        )
+                    }
+                },
+                other => {
+                    return err_json("INVALID_KIND", &format!("Unsupported LTL kind '{other}'"))
+                }
+            };
+            let timestamps: Vec<i64> = req
+                .get("timestamps")
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect())
+                .unwrap_or_default();
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.verify_ltl(&formula, &timestamps, QueryOptions::default()) {
+                Ok(rep) => format!("{{\"ok\":true,\"report\":{}}}", ltl_report_to_json(&rep)),
+                Err(e) => err_json("LTL_ERROR", &e.to_string()),
+            }
+        }
+        "causal_intervene" => {
+            let Some(intervention) = req.get("intervention").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_INTERVENTION", "Field 'intervention' is required");
+            };
+            let Some(target_query) = req.get("target_query").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_TARGET_QUERY", "Field 'target_query' is required");
+            };
+            let is_event = req
+                .get("is_event")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.intervene_predict(intervention, target_query, is_event) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    intervention_report_to_json(&rep)
+                ),
+                Err(e) => err_json("CAUSAL_ERROR", &e.to_string()),
+            }
+        }
+        "rca" => {
+            let fact_id = req
+                .get("fact_id")
+                .and_then(JsonValue::as_u64)
+                .and_then(FactId::new);
+            let expr = req.get("expr").and_then(JsonValue::as_str);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.root_cause_analysis(fact_id, expr) {
+                Ok(rep) => format!("{{\"ok\":true,\"report\":{}}}", rca_report_to_json(&rep)),
+                Err(e) => err_json("RCA_ERROR", &e.to_string()),
+            }
+        }
+        "neuro_search" => {
+            let Some(query) = req.get("query").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_QUERY", "Field 'query' is required");
+            };
+            let class_filter = req.get("class").and_then(JsonValue::as_str);
+            let top_k = req
+                .get("top_k")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 100) as usize;
+            let min_sim = req
+                .get("min_similarity")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(-1.0);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.semantic_nearest(query, class_filter, top_k, min_sim) {
+                Ok(hits) => {
+                    let items: Vec<String> = hits.iter().map(semantic_hit_to_json).collect();
+                    format!("{{\"ok\":true,\"hits\":[{}]}}", items.join(","))
+                }
+                Err(e) => err_json("NEURO_ERROR", &e.to_string()),
+            }
+        }
+        "compile_nl_rule" => {
+            let Some(prompt) = req.get("prompt").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_PROMPT", "Field 'prompt' is required");
+            };
+            let rule_name = req.get("rule_name").and_then(JsonValue::as_str);
+            let priority = req
+                .get("priority")
+                .and_then(JsonValue::as_i64)
+                .map(|v| v as i32);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.compile_nl_to_rule(prompt, rule_name, priority, &[]) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    nl_compile_report_to_json(&rep)
+                ),
+                Err(e) => err_json("COMPILE_ERROR", &e.to_string()),
+            }
+        }
+        "matrix2d" => {
+            let Some(row_class) = req.get("row_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_ROW_CLASS", "Field 'row_class' is required");
+            };
+            let Some(col_class) = req.get("col_class").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_COL_CLASS", "Field 'col_class' is required");
+            };
+            let cell_link = req.get("cell_link").and_then(JsonValue::as_str);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.project_2d_matrix(row_class, col_class, cell_link) {
+                Ok(mat) => format!("{{\"ok\":true,\"matrix\":{}}}", matrix2d_to_json(&mat)),
+                Err(e) => err_json("MATRIX_ERROR", &e.to_string()),
+            }
+        }
+        "crdt_sync" => {
+            let peer_id = req
+                .get("peer_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("wasm-peer");
+            let since_clock = req
+                .get("since_clock")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let run_rules = req
+                .get("run_rules")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let mut remote_ops = Vec::new();
+            if let Some(arr) = req.get("ops").and_then(JsonValue::as_array) {
+                for item in arr {
+                    match parse_crdt_op_json(item) {
+                        Ok(op) => remote_ops.push(op),
+                        Err(e) => return err_json("INVALID_CRDT_OP", &e),
+                    }
+                }
+            }
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let mut rep = CrdtReplica::new(peer_id);
+            match rep.sync_remote(&mut net, &remote_ops, since_clock, run_rules) {
+                Ok(sync_rep) => format!(
+                    "{{\"ok\":true,\"report\":{},\"ddl\":{}}}",
+                    crdt_sync_report_to_json(&sync_rep),
+                    json_str(&export_ddl(&net))
+                ),
+                Err(e) => err_json("CRDT_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -518,5 +728,28 @@ mod tests {
             abrial_dealloc(out_ptr, out_len);
             assert!(out_str.contains("\"ok\":true"), "ABI out: {out_str}");
         }
+
+        // 4. Stage 9D WASM ops: LTL, Neuro Search, AI2DTab Matrix2D
+        let ltl = exec_json_str(
+            r#"{
+              "op": "ltl_verify",
+              "ddl": "P:CLASS()\nS:CLASS()\nA:P\nOk:S\nState:LINK(X:{&P}, Y:{&S})\nState(A, Ok) @VALID(10..20)",
+              "kind": "EVENTUALLY",
+              "p": "State(A, Ok)",
+              "timestamps": [5, 15, 25]
+            }"#,
+        );
+        assert!(ltl.contains("\"satisfied\":true"), "ltl out: {ltl}");
+
+        let neuro = exec_json_str(
+            r#"{
+              "op": "neuro_search",
+              "ddl": "Doc:CLASS()\nTitle:LINK(D:&Doc, T:[STR])\nD1:Doc\nD2:Doc\nTitle(D1, \"semantic graph database\")\nTitle(D2, \"bakery recipe\")",
+              "query": "graph database",
+              "class": "Doc",
+              "top_k": 1
+            }"#,
+        );
+        assert!(neuro.contains("\"D1\""), "neuro out: {neuro}");
     }
 }

@@ -5,6 +5,7 @@ pub mod openapi;
 pub mod persistence;
 pub mod router;
 pub mod security;
+pub mod stage9d;
 pub mod state;
 
 use crate::http::{read_http_request, HttpResponse};
@@ -184,6 +185,7 @@ struct ConnectionJob {
     stream: TcpStream,
     state: Arc<RwLock<WorkspaceManager>>,
     runtime: Arc<ServerRuntime>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct ThreadPool {
@@ -310,6 +312,25 @@ fn handle_connection(mut job: ConnectionJob) {
                 return;
             }
 
+            // 3. Dedicated Server-Sent Events (SSE) live push stream (`GET /api/v1/kb/{id}/events/stream`)
+            if req.method == "GET" {
+                let trimmed = req.path.trim_end_matches('/');
+                let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+                if let ["api", "v1", "kb", ws_id, "events", "stream"] = segs.as_slice() {
+                    let status = stage9d::stream_sse_connection(
+                        &mut job.stream,
+                        &req,
+                        ws_id,
+                        &job.state,
+                        &job.runtime.cors,
+                        &job.shutdown,
+                    );
+                    let dur = started.elapsed().as_millis() as u64;
+                    job.runtime.metrics.record_request(status, dur);
+                    return;
+                }
+            }
+
             let resp = handle_request_with_metrics(
                 &req,
                 &job.state,
@@ -360,6 +381,7 @@ fn serve_loop(
             stream: conn,
             state: Arc::clone(&state),
             runtime: Arc::clone(&runtime),
+            shutdown: Arc::clone(&shutdown),
         });
     }
     // Dropping `pool` here gracefully joins all in-flight worker threads before exiting.

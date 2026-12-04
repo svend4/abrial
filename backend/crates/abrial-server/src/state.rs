@@ -4,8 +4,8 @@ use crate::persistence::{
     MAX_SAVED_REVISIONS,
 };
 use abrial_core::{
-    export_ddl, load_ddl, three_way_merge, AbrialError, AbrialResult, MergeReport, MergeStrategy,
-    Network, NucleoConfig,
+    export_ddl, load_ddl, three_way_merge, AbrialError, AbrialResult, CrdtReplica, MergeReport,
+    MergeStrategy, Network, NucleoConfig,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -127,6 +127,7 @@ pub struct Workspace {
     pub revision_snapshots: BTreeMap<u64, String>,
     pub active_branch: String,
     pub branches: BTreeMap<String, BranchRecord>,
+    pub crdt: CrdtReplica,
 }
 
 impl Workspace {
@@ -346,6 +347,7 @@ impl WorkspaceManager {
                         active_branch = "main".to_string();
                     }
 
+                    let peer_id = format!("server-{}", meta.id);
                     mgr.workspaces.insert(
                         meta.id.clone(),
                         Workspace {
@@ -362,6 +364,7 @@ impl WorkspaceManager {
                             revision_snapshots,
                             active_branch,
                             branches,
+                            crdt: CrdtReplica::new(peer_id),
                         },
                     );
                 }
@@ -525,6 +528,7 @@ impl WorkspaceManager {
             revision_snapshots,
             active_branch: "main".to_string(),
             branches,
+            crdt: CrdtReplica::new(format!("server-{id}")),
         };
         self.workspaces.insert(id.to_string(), ws);
         Ok(self.workspaces.get(id).unwrap())

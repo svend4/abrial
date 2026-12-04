@@ -28,6 +28,8 @@ pub enum PrimitiveOp {
     Le,
     Let,
     Set,
+    /// Neuro-symbolic 3-ary cosine similarity primitive `COSINE(A, B, Sim)` (Stage 9D, disabled in `strict_v16`).
+    Cosine,
 }
 
 impl PrimitiveOp {
@@ -55,6 +57,7 @@ impl PrimitiveOp {
             "LE" => Some(Self::Le),
             "LET" => Some(Self::Let),
             "SET" => Some(Self::Set),
+            "COSINE" => Some(Self::Cosine),
             _ => None,
         }
     }
@@ -67,17 +70,20 @@ impl PrimitiveOp {
     }
 
     /// Resolves a built-in primitive respecting both arity disambiguation and `strict_v16` mode
-    /// (in strict v1.6 mode, v3.0 primitives `MOD`, `STRLEN`, and 2-ary `NAME` are disabled).
+    /// (in strict v1.6 mode, v3.0/v3.5 primitives `MOD`, `STRLEN`, 2-ary `NAME`, and `COSINE` are disabled).
     pub fn resolve_for_call_with_config(
         name: &str,
         arity: usize,
         strict_v16: bool,
     ) -> Option<Self> {
         let op = Self::from_name(name)?;
-        if strict_v16 && matches!(op, Self::Mod | Self::StrLen | Self::Name) {
+        if strict_v16 && matches!(op, Self::Mod | Self::StrLen | Self::Name | Self::Cosine) {
             return None;
         }
         if op == Self::Name && arity != 2 {
+            return None;
+        }
+        if op == Self::Cosine && arity != 3 {
             return None;
         }
         Some(op)

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
+import InnovationLab from './components/InnovationLab';
 import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import RuleDebugger from './components/RuleDebugger';
@@ -1907,5 +1908,148 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Export UKIF' }));
     expect(await screen.findByText(/Exported UKIF v1.0 JSON/)).toBeInTheDocument();
+  });
+
+  it('renders Stage 9D InnovationLab AI2DTab 2D-Matrix, LTL verifier, and NL Rule Compiler', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/facts')) {
+        return jsonResponse({
+          total: 1,
+          offset: 0,
+          limit: 100,
+          facts: [
+            {
+              id: 7,
+              relation: 'Sales',
+              args: [
+                { object_id: 10, display: 'Alpha', value: null, class_name: 'Product' },
+                { object_id: 20, display: 'Q1', value: null, class_name: 'Quarter' },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes('/crdt/state')) {
+        return jsonResponse({
+          workspace_id: 'lab',
+          peer_id: 'server-lab',
+          clock: 3,
+          revision: 2,
+          ops: [],
+        });
+      }
+      if (url.includes('/matrix2d')) {
+        return jsonResponse({
+          row_class: 'Product',
+          col_class: 'Quarter',
+          cell_link: 'Sales',
+          rows: [{ object_id: 10, label: 'Alpha', class_name: 'Product' }],
+          cols: [{ object_id: 20, label: 'Q1', class_name: 'Quarter' }],
+          cells: {
+            '10:20': [
+              {
+                card_id: 'f7',
+                fact_id: 7,
+                row_id: 10,
+                col_id: 20,
+                title: 'Sales(Alpha, Q1)',
+                summary: 'Rev=150',
+                score_10: 8.6,
+                confidence: 0.95,
+                linked_fact_count: 2,
+                impacted_rules: ['RuleHighRev'],
+                attributes: { Rev: '150' },
+              },
+            ],
+          },
+          total_cards: 1,
+          avg_score_10: 8.6,
+        });
+      }
+      if (url.includes('/temporal/ltl') && init?.method === 'POST') {
+        return jsonResponse({
+          kind: 'EVENTUALLY',
+          satisfied: true,
+          checked_timestamps: [100, 150],
+          witness_or_counterexample_ts: 150,
+          detail: 'Witness found at t=150',
+          trace: [
+            { timestamp: 100, p_holds: false, q_holds: null },
+            { timestamp: 150, p_holds: true, q_holds: null },
+          ],
+        });
+      }
+      if (url.includes('/neuro/compile-rule') && init?.method === 'POST') {
+        return jsonResponse({
+          applied: false,
+          report: {
+            rule_name: 'RuleGeneratedNL',
+            generated_ddl: 'RuleGeneratedNL:RULE(Balance(X, V), LT(V, 100) => Alert(X, "AUTO"))',
+            inferred_relations: ['Balance', 'Alert'],
+            syntax_ok: true,
+            schema_ok: true,
+            stratified: true,
+            conflicts_count: 0,
+            example_results: [],
+            all_verified: true,
+            warnings: [],
+          },
+        });
+      }
+      return jsonResponse({
+        ...sampleWorkspaceDetail,
+        id: 'lab',
+        classes: [
+          {
+            id: 1,
+            name: 'Product',
+            categ: 'ITEM',
+            parents: [],
+            columns: [],
+            is_nucleo: false,
+          },
+          {
+            id: 2,
+            name: 'Quarter',
+            categ: 'ITEM',
+            parents: [],
+            columns: [],
+            is_nucleo: false,
+          },
+        ],
+        links: [
+          {
+            id: 3,
+            name: 'Sales',
+            ltype: 'REAL',
+            aspects: [],
+            keys: [],
+            is_nucleo: false,
+          },
+        ],
+      });
+    });
+
+    render(<InnovationLab kbId="lab" onWorkspaceMutated={vi.fn()} />);
+
+    // 1. AI2DTab 2D-Matrix card renders score badge and rule impact preview
+    expect(await screen.findByText('Sales(Alpha, Q1)')).toBeInTheDocument();
+    expect(screen.getByText('8.6/10')).toBeInTheDocument();
+    expect(screen.getByText(/RuleHighRev/)).toBeInTheDocument();
+
+    // 2. Switch to Temporal & LTL tab and verify formula
+    fireEvent.click(screen.getByRole('tab', { name: 'Temporal & LTL' }));
+    fireEvent.change(screen.getByLabelText('LTL predicate P'), {
+      target: { value: 'State(Alpha, Active)' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify LTL' }));
+    expect(await screen.findByText(/EVENTUALLY: SATISFIED/)).toBeInTheDocument();
+
+    // 3. Switch to Neuro-Symbolic & NL Compiler tab and dry-run compile
+    fireEvent.click(screen.getByRole('tab', { name: /Neuro-Symbolic/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Compile & Verify/ }));
+    expect(await screen.findByText(/Gate: ALL VERIFIED/)).toBeInTheDocument();
+    expect(screen.getByText(/RuleGeneratedNL:RULE/)).toBeInTheDocument();
   });
 });

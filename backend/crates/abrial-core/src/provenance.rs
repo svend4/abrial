@@ -53,6 +53,7 @@ impl Network {
             rel_name: atom.rel_name.clone(),
             args: atom.args.clone(),
             arg_roles: atom.arg_roles.clone(),
+            meta: None,
             span: atom.span,
         };
 
@@ -175,6 +176,7 @@ impl Network {
                             rel_name: fact_ast.rel_name.clone(),
                             args: c_args,
                             arg_roles: Vec::new(),
+                            meta: None,
                             span: fact_ast.span,
                         };
                         try_exec_fact_on_clone(self, &cf, is_event)
@@ -312,6 +314,7 @@ impl Network {
                                     rel_name: fact_ast.rel_name.clone(),
                                     args: normalized_args.clone(),
                                     arg_roles: Vec::new(),
+                                    meta: None,
                                     span: fact_ast.span,
                                 };
                                 try_exec_fact_on_clone(&cl, &cf, is_event)
