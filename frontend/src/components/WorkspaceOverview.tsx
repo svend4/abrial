@@ -1,0 +1,482 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  abrialApi,
+  ApiError,
+  LoadReport,
+  WorkspaceDetail,
+} from '../api/client';
+
+interface WorkspaceOverviewProps {
+  kbId: string;
+  onWorkspaceMutated: () => void;
+}
+
+type SchemaTab = 'classes' | 'links' | 'logic';
+
+const SAMPLE_DDL_SNIPPETS: Array<{ label: string; code: string }> = [
+  {
+    label: '3-ary Link + Fact',
+    code: [
+      'Supplier:CLASS()',
+      'Part:CLASS()',
+      'Project:CLASS()',
+      'Supply:LINK(S:{&Supplier}, P:{&Part}, J:{&Project}, Qty:[INT])',
+      'Acme:Supplier',
+      'Bolt:Part',
+      'Bridge:Project',
+      'Supply(Acme, Bolt, Bridge, 500)',
+    ].join('\n'),
+  },
+  {
+    label: 'VR Association',
+    code: [
+      'Node:CLASS()',
+      'Edge:LINK(From:{&Node}, To:{&Node})',
+      'TwoHop:LINK(Src:{&Node}, Dst:{&Node})',
+      'A:Node',
+      'B:Node',
+      'C:Node',
+      'Edge(A, B)',
+      'Edge(B, C)',
+      'TwoHop(X, Z) :- Edge(X, Y), Edge(Y, Z).',
+    ].join('\n'),
+  },
+];
+
+const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
+  kbId,
+  onWorkspaceMutated,
+}) => {
+  const [detail, setDetail] = useState<WorkspaceDetail | null>(null);
+  const [includeNucleo, setIncludeNucleo] = useState(false);
+  const [activeTab, setActiveTab] = useState<SchemaTab>('classes');
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [ddlInput, setDdlInput] = useState('');
+  const [runRules, setRunRules] = useState(true);
+  const [isSubmittingDdl, setIsSubmittingDdl] = useState(false);
+  const [loadReport, setLoadReport] = useState<LoadReport | null>(null);
+  const [ddlError, setDdlError] = useState<{ message: string; trace: string[] } | null>(null);
+
+  const [exportedDdl, setExportedDdl] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [copyMessage, setCopyMessage] = useState<string | null>(null);
+
+  const loadWorkspace = useCallback(async () => {
+    if (!kbId) return;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const data = await abrialApi.getWorkspace(kbId, includeNucleo);
+      setDetail(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to inspect workspace');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [kbId, includeNucleo]);
+
+  useEffect(() => {
+    setExportedDdl(null);
+    setLoadReport(null);
+    setDdlError(null);
+    void loadWorkspace();
+  }, [loadWorkspace]);
+
+  const handleLoadDdl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ddlInput.trim() || !kbId) return;
+
+    setIsSubmittingDdl(true);
+    setLoadReport(null);
+    setDdlError(null);
+    try {
+      const res = await abrialApi.loadDdl(kbId, ddlInput, runRules);
+      setLoadReport(res.load_report);
+      onWorkspaceMutated();
+      await loadWorkspace();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setDdlError({ message: `${err.code}: ${err.message}`, trace: err.trace });
+      } else {
+        setDdlError({
+          message: err instanceof Error ? err.message : 'DDL load failed',
+          trace: [],
+        });
+      }
+    } finally {
+      setIsSubmittingDdl(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (!kbId) return;
+    setIsExporting(true);
+    setCopyMessage(null);
+    try {
+      const res = await abrialApi.exportDdl(kbId);
+      setExportedDdl(res.ddl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleCopyExport = async () => {
+    if (!exportedDdl || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(exportedDdl);
+      setCopyMessage('Copied canonical .AB DDL');
+    } catch {
+      setCopyMessage('Clipboard unavailable');
+    }
+  };
+
+  if (!kbId) {
+    return <div className="empty-state">Select or create a knowledge base to inspect.</div>;
+  }
+
+  if (isLoading && !detail) {
+    return <div className="loading">Inspecting Abrial workspace schema...</div>;
+  }
+
+  if (error && !detail) {
+    return <div className="error">{error}</div>;
+  }
+
+  if (!detail) {
+    return null;
+  }
+
+  return (
+    <div className="workspace-overview">
+      <div className="panel-header">
+        <div>
+          <h2>{detail.name}</h2>
+          <p className="subtitle">{detail.description || 'Custom Abrial semantic network'}</p>
+        </div>
+        <div className="badge-row">
+          <span className="pill">ID: {detail.id}</span>
+          <span className="pill">Preset: {detail.preset}</span>
+          <span className="pill">{detail.strict_v16 ? 'Strict v1.6' : 'v3.0 compatible'}</span>
+        </div>
+      </div>
+
+      {error && <div className="error inline-alert">{error}</div>}
+
+      <div className="stats-grid">
+        <div className="stat-card">
+          <span className="stat-label">Classes (User / Total)</span>
+          <strong className="stat-value">
+            {detail.stats.user_classes} / {detail.stats.total_classes}
+          </strong>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">n-ary Links (User / Total)</span>
+          <strong className="stat-value">
+            {detail.stats.user_links} / {detail.stats.total_links}
+          </strong>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Objects (User / Total)</span>
+          <strong className="stat-value">
+            {detail.stats.user_objects} / {detail.stats.total_objects}
+          </strong>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Facts (User / Total)</span>
+          <strong className="stat-value">
+            {detail.stats.user_facts} / {detail.stats.total_facts}
+          </strong>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">VR / Active Rules</span>
+          <strong className="stat-value">
+            {detail.stats.associations} VR · {detail.stats.rules} Rules
+          </strong>
+        </div>
+      </div>
+
+      <section className="card">
+        <div className="section-toolbar">
+          <div className="tab-bar" role="tablist" aria-label="Schema sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'classes'}
+              className={activeTab === 'classes' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('classes')}
+            >
+              Classes ({detail.classes.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'links'}
+              className={activeTab === 'links' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('links')}
+            >
+              n-ary Links ({detail.links.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'logic'}
+              className={activeTab === 'logic' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('logic')}
+            >
+              VR &amp; Rules ({detail.associations.length + detail.rules.length})
+            </button>
+          </div>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={includeNucleo}
+              onChange={(e) => setIncludeNucleo(e.target.checked)}
+            />
+            Show Nucleo metamodel
+          </label>
+        </div>
+
+        {activeTab === 'classes' && (
+          <div className="table-wrap">
+            {detail.classes.length === 0 ? (
+              <p className="empty-state">No classes match the current filter.</p>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Class</th>
+                    <th>CATEG</th>
+                    <th>ISA Parents</th>
+                    <th>GENLK</th>
+                    <th>Scope</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {detail.classes.map((cls) => (
+                    <tr key={cls.id}>
+                      <td>{cls.id}</td>
+                      <td>
+                        <code>{cls.name}</code>
+                      </td>
+                      <td>
+                        <span className="tag">{cls.categ}</span>
+                      </td>
+                      <td>
+                        {cls.parents.length > 0 ? (
+                          cls.parents.map((p) => (
+                            <code key={p} className="inline-code-gap">
+                              {p}
+                            </code>
+                          ))
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td>{cls.genlk ? <code>{cls.genlk}</code> : <span className="muted">—</span>}</td>
+                      <td>
+                        <span className={cls.is_nucleo ? 'tag nucleo-tag' : 'tag user-tag'}>
+                          {cls.is_nucleo ? 'Nucleo' : 'User'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'links' && (
+          <div className="table-wrap">
+            {detail.links.length === 0 ? (
+              <p className="empty-state">No LINK definitions in this workspace.</p>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Link</th>
+                    <th>Type</th>
+                    <th>Arity</th>
+                    <th>Aspects (Name : Form)</th>
+                    <th>Keys</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {detail.links.map((link) => (
+                    <tr key={link.id}>
+                      <td>{link.id}</td>
+                      <td>
+                        <code>{link.name}</code>
+                      </td>
+                      <td>
+                        <span className="tag">{link.ltype}</span>
+                      </td>
+                      <td>{link.arity}-ary</td>
+                      <td>
+                        <div className="aspect-pill-list">
+                          {link.aspects.map((asp) => (
+                            <span
+                              key={asp.id}
+                              className="aspect-pill"
+                              title={`type=${asp.aspect_type} domain=${asp.domain} hold=${asp.hold}`}
+                            >
+                              <strong>{asp.name}</strong>: <code>{asp.form}</code>
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td>
+                        {link.keys.length > 0 ? (
+                          link.keys.map((k, idx) => (
+                            <code key={idx} className="inline-code-gap">
+                              KEY({k.join(', ')})
+                            </code>
+                          ))
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'logic' && (
+          <div className="logic-grid">
+            <div>
+              <h3>Virtual Associations (VR)</h3>
+              {detail.associations.length === 0 ? (
+                <p className="muted">No virtual associations declared.</p>
+              ) : (
+                <ul className="compact-list">
+                  {detail.associations.map((vr) => (
+                    <li key={vr.link_id}>
+                      <code>{vr.link_name}</code> — {vr.clause_count} Horn clause(s)
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div>
+              <h3>Active Production Rules (RULE)</h3>
+              {detail.rules.length === 0 ? (
+                <p className="muted">No active production rules declared.</p>
+              ) : (
+                <ul className="compact-list">
+                  {detail.rules.map((rule) => (
+                    <li key={rule.id}>
+                      <code>{rule.name}</code> — {rule.lhs_count} LHS atom(s),{' '}
+                      {rule.alternatives_count} RHS branch(es)
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <div className="two-col-grid">
+        <section className="card">
+          <div className="section-toolbar">
+            <h3>Load .AB DDL</h3>
+            <div className="pill-actions">
+              {SAMPLE_DDL_SNIPPETS.map((snippet) => (
+                <button
+                  key={snippet.label}
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setDdlInput(snippet.code)}
+                >
+                  + {snippet.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <form onSubmit={handleLoadDdl} className="ddl-form">
+            <textarea
+              aria-label="Abrial DDL source"
+              rows={8}
+              value={ddlInput}
+              onChange={(e) => setDdlInput(e.target.value)}
+              placeholder="Paste .AB declarations (CLASS, LINK, RULE, VR clauses, facts)..."
+              className="code-textarea"
+            />
+            <div className="form-footer">
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={runRules}
+                  onChange={(e) => setRunRules(e.target.checked)}
+                />
+                Run active production rules on loaded facts
+              </label>
+              <button type="submit" disabled={isSubmittingDdl || !ddlInput.trim()}>
+                {isSubmittingDdl ? 'Loading DDL...' : 'Apply DDL'}
+              </button>
+            </div>
+          </form>
+
+          {loadReport && (
+            <div className="success-box" role="status">
+              <strong>DDL loaded atomically:</strong> {loadReport.classes_loaded} classes,{' '}
+              {loadReport.links_loaded} links, {loadReport.objects_loaded} objects,{' '}
+              {loadReport.facts_loaded} facts, {loadReport.associations_loaded} VR,{' '}
+              {loadReport.rules_loaded} rules.
+            </div>
+          )}
+
+          {ddlError && (
+            <div className="error-box" role="alert">
+              <strong>DDL rejected (workspace unchanged):</strong> {ddlError.message}
+              {ddlError.trace.length > 0 && (
+                <ol className="trace-list">
+                  {ddlError.trace.map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className="card">
+          <div className="section-toolbar">
+            <h3>Canonical .AB Export</h3>
+            <div className="pill-actions">
+              <button type="button" onClick={handleExport} disabled={isExporting}>
+                {isExporting ? 'Exporting...' : 'Generate .AB Export'}
+              </button>
+              {exportedDdl !== null && (
+                <button type="button" className="btn-secondary" onClick={handleCopyExport}>
+                  Copy
+                </button>
+              )}
+            </div>
+          </div>
+          {copyMessage && <p className="hint-inline">{copyMessage}</p>}
+          {exportedDdl !== null ? (
+            <pre className="code-output">{exportedDdl}</pre>
+          ) : (
+            <p className="muted">
+              Click <strong>Generate .AB Export</strong> to serialize this workspace&apos;s user
+              schema, facts, VR associations, and rules back into canonical Abrial DDL.
+            </p>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};
+
+export default WorkspaceOverview;

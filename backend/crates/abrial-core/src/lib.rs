@@ -1,5 +1,6 @@
 pub mod ddl;
 pub mod error;
+pub mod graph;
 pub mod ids;
 pub mod json;
 pub mod nav;
@@ -13,7 +14,9 @@ pub mod vr;
 
 pub use ddl::{export_ddl, load_ddl, load_statements, parse_ddl, parse_query_atom, LoadReport};
 pub use error::{AbrialError, AbrialResult};
+pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
+pub use json::{parse_json, JsonValue};
 pub use nav::{AspectSummary, CursorPosition};
 pub use nucleo::NucleoIds;
 pub use primitives::PrimitiveOp;

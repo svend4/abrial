@@ -1,0 +1,212 @@
+use abrial_core::parse_json;
+use abrial_server::{spawn_server, ServerConfig};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+}
+
+fn send_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to test server");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status_line = head.lines().next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .unwrap();
+    (status, head.to_string(), resp_body.to_string())
+}
+
+#[test]
+fn end_to_end_http_api_covers_all_abrial_capabilities() {
+    let srv = spawn_server(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cors_origin: "*".to_string(),
+        static_dir: None,
+        load_demos: true,
+        roget_path: Some(repo_root().join("class1.AB")),
+    })
+    .expect("spawn abrial-server");
+    let addr = srv.addr;
+
+    // 1. Health & CORS preflight
+    let (st, head, body) = send_http(addr, "GET", "/api/v1/health", None);
+    assert_eq!(st, 200);
+    assert!(head.contains("Access-Control-Allow-Origin: *"));
+    let j = parse_json(&body).unwrap();
+    assert_eq!(j.get("status").and_then(|v| v.as_str()), Some("healthy"));
+    assert_eq!(j.get("workspaces").and_then(|v| v.as_u64()), Some(4));
+
+    let (opt_st, opt_head, _) = send_http(addr, "OPTIONS", "/api/v1/kb", None);
+    assert_eq!(opt_st, 204);
+    assert!(opt_head.contains("Access-Control-Allow-Methods:"));
+
+    // 2. List KBs & inspect `roget` (class1.AB)
+    let (st, _, body) = send_http(addr, "GET", "/api/v1/kb", None);
+    assert_eq!(st, 200);
+    let list = parse_json(&body).unwrap();
+    assert_eq!(list.get("count").and_then(|v| v.as_u64()), Some(4));
+
+    let (st, _, body) = send_http(addr, "GET", "/api/v1/kb/roget", None);
+    assert_eq!(st, 200);
+    let roget = parse_json(&body).unwrap();
+    assert_eq!(
+        roget
+            .get("stats")
+            .and_then(|s| s.get("user_links"))
+            .and_then(|v| v.as_u64()),
+        Some(16)
+    );
+
+    // 3. Bidirectional VR query + provenance trace + 422 UnboundAssociation guard on `family`
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/family/query",
+        Some(r#"{"expr":"Брат(Анна, B)","trace":true}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let qr = parse_json(&body).unwrap();
+    assert_eq!(qr.get("rows").and_then(|r| r.as_array()).map(|a| a.len()), Some(2));
+    assert!(body.contains("\"kind\":\"VIRT\""));
+
+    // Unbound VR rejected with 422
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/family/query",
+        Some(r#"{"expr":"Брат(X, Y)","open_scan":false}"#),
+    );
+    assert_eq!(st, 422, "body={body}");
+    assert!(body.contains("UNBOUND_ASSOCIATION"));
+
+    // 4. Active rules cascade & rollback trace on `calendar`
+    // Shift W1 start from 1 -> 10 (cascades W1=[10..14], W2=[15..17], W3=[18..19])
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/calendar/facts",
+        Some(r#"{"expr":"Beg(W1, 10)"}"#),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(body.contains("\"committed\":true"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/calendar/query",
+        Some(r#"{"expr":"End(W3, E)","trace":false}"#),
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("\"E\":19"), "body={body}");
+
+    // Violating Rule0 (`Beg(W1, 0)`) returns 409 with full rollback trace
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/calendar/facts",
+        Some(r#"{"expr":"Beg(W1, 0)"}"#),
+    );
+    assert_eq!(st, 409, "body={body}");
+    assert!(body.contains("TRANSACTION_ROLLBACK"));
+    assert!(body.contains("backtrack"));
+
+    // 5. Transient event on `banking` (`Transfer(Alice, Bob, 40)` succeeds, `Transfer(Alice, Bob, 500)` rolls back 409)
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/banking/events",
+        Some(r#"{"expr":"Transfer(Alice, Bob, 40)"}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("\"committed\":true"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb/banking/events",
+        Some(r#"{"expr":"Transfer(Alice, Bob, 500)"}"#),
+    );
+    assert_eq!(st, 409, "body={body}");
+    assert!(body.contains("TRANSACTION_ROLLBACK"));
+
+    // 6. Graph & object navigation
+    let (st, _, body) = send_http(addr, "GET", "/api/v1/kb/calendar/graph?mode=data", None);
+    assert_eq!(st, 200);
+    let g = parse_json(&body).unwrap();
+    let nodes = g.get("nodes").and_then(|n| n.as_array()).unwrap();
+    assert!(!nodes.is_empty());
+    let first_obj_id = nodes
+        .iter()
+        .find(|n| n.get("kind").and_then(|k| k.as_str()) == Some("object"))
+        .and_then(|n| n.get("object_id"))
+        .and_then(|v| v.as_u64())
+        .expect("object node in calendar graph");
+
+    let (st, _, nav_body) = send_http(
+        addr,
+        "GET",
+        &format!("/api/v1/kb/calendar/nav/{first_obj_id}"),
+        None,
+    );
+    assert_eq!(st, 200, "nav={nav_body}");
+    assert!(nav_body.contains("\"aspects\":["));
+
+    // 7. Create custom KB, load DDL, export canonical DDL, delete KB
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/kb",
+        Some(r#"{"name":"Sandbox KB","preset":"empty"}"#),
+    );
+    assert_eq!(st, 201, "body={body}");
+    let created = parse_json(&body).unwrap();
+    let kb_id = created.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/kb/{kb_id}/ddl"),
+        Some(r#"{"ddl":"Node:CLASS()\nEdge:LINK(A:{&Node},B:{&Node})\nEdge(N1,N2)\n","run_rules":false}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("\"facts_loaded\":1"));
+
+    let (st, _, export_text) = send_http(
+        addr,
+        "GET",
+        &format!("/api/v1/kb/{kb_id}/export"),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(export_text.contains("Edge(N1,N2)"), "export={export_text}");
+
+    let (st, _, _) = send_http(addr, "DELETE", &format!("/api/v1/kb/{kb_id}"), None);
+    assert_eq!(st, 204);
+
+    let (st, _, _) = send_http(addr, "GET", &format!("/api/v1/kb/{kb_id}"), None);
+    assert_eq!(st, 404);
+
+    srv.stop();
+}

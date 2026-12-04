@@ -1,0 +1,403 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api/v1').replace(/\/$/, '');
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  engine: string;
+  workspaces: number;
+  timestamp: number;
+}
+
+export interface NetworkStats {
+  total_classes: number;
+  user_classes: number;
+  total_links: number;
+  user_links: number;
+  total_objects: number;
+  user_objects: number;
+  total_facts: number;
+  user_facts: number;
+  associations: number;
+  rules: number;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  description: string;
+  preset: string;
+  strict_v16: boolean;
+  stats: NetworkStats;
+}
+
+export interface WorkspaceListResponse {
+  knowledge_bases: WorkspaceSummary[];
+  count: number;
+}
+
+export interface ClassDef {
+  id: number;
+  name: string;
+  categ: string;
+  parents: string[];
+  genlk: string | null;
+  is_nucleo: boolean;
+}
+
+export interface AspectDef {
+  id: number;
+  index: number;
+  name: string;
+  aspect_type: string;
+  form: string;
+  domain: string;
+  hold: boolean;
+  is_ref: boolean;
+  is_source: boolean;
+  is_poly: boolean;
+  is_local: boolean;
+}
+
+export interface LinkDef {
+  id: number;
+  name: string;
+  ltype: string;
+  arity: number;
+  aspects: AspectDef[];
+  keys: string[][];
+  is_nucleo: boolean;
+}
+
+export interface AssociationDef {
+  link_id: number;
+  link_name: string;
+  clause_count: number;
+}
+
+export interface RuleDef {
+  id: number;
+  name: string;
+  lhs_count: number;
+  alternatives_count: number;
+  is_nucleo: boolean;
+}
+
+export interface WorkspaceDetail extends WorkspaceSummary {
+  classes: ClassDef[];
+  links: LinkDef[];
+  associations: AssociationDef[];
+  rules: RuleDef[];
+}
+
+export interface CreateWorkspaceInput {
+  name: string;
+  description?: string;
+  preset?: string;
+  strict_v16?: boolean;
+  ddl?: string;
+}
+
+export interface LoadReport {
+  classes_loaded: number;
+  links_loaded: number;
+  objects_loaded: number;
+  facts_loaded: number;
+  associations_loaded: number;
+  rules_loaded: number;
+}
+
+export interface LoadDdlResponse {
+  ok: boolean;
+  load_report: LoadReport;
+  stats: NetworkStats;
+}
+
+export interface ExportDdlResponse {
+  id: string;
+  ddl: string;
+}
+
+export type GraphMode = 'data' | 'schema' | 'both';
+
+export interface GraphNode {
+  id: string;
+  object_id: number | null;
+  kind: string;
+  label: string;
+  class_name: string;
+  categ: string | null;
+  is_nucleo: boolean;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  relation: string;
+  aspect_name: string;
+  aspect_form: string;
+  fact_id: number | null;
+}
+
+export interface GraphPayload {
+  mode: string;
+  truncated: boolean;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface FactArg {
+  aspect: string;
+  object_id: number;
+  display: string;
+  class_name: string;
+}
+
+export interface FactRecord {
+  id: number;
+  link_id: number;
+  relation: string;
+  arity: number;
+  args: FactArg[];
+  is_nucleo: boolean;
+  is_event: boolean;
+}
+
+export interface FactListResponse {
+  facts: FactRecord[];
+  count: number;
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface TxReport {
+  root_fact: number | null;
+  committed: boolean;
+  steps: number;
+  trace: string[];
+}
+
+export interface AssertTxResponse {
+  ok: boolean;
+  tx: TxReport;
+  stats: NetworkStats;
+}
+
+export interface DerivationNode {
+  atom: string;
+  kind: string;
+  bindings: Record<string, string>;
+  children: DerivationNode[];
+}
+
+export interface QueryRow {
+  bindings: Record<string, string>;
+  values: Record<string, string | number | null>;
+  trace: DerivationNode | null;
+}
+
+export interface QueryResult {
+  relation: string;
+  columns: string[];
+  rows: QueryRow[];
+}
+
+export interface AspectSummary {
+  link_id: number;
+  link_name: string;
+  aspect_idx: number;
+  aspect_name: string;
+  aspect_type: string;
+  count: number;
+}
+
+export interface NavAspectGroup {
+  summary: AspectSummary;
+  facts: FactRecord[];
+}
+
+export interface NavObjectResponse {
+  object_id: number;
+  display: string;
+  class_name: string;
+  is_nucleo: boolean;
+  aspects: NavAspectGroup[];
+}
+
+interface ErrorEnvelope {
+  error?: {
+    code?: string;
+    message?: string;
+    trace?: string[];
+  };
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly trace: string[];
+
+  constructor(status: number, code: string, message: string, trace: string[] = []) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.trace = trace;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (init?.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      ...headers,
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+  });
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!response.ok) {
+    const env = (parsed ?? {}) as ErrorEnvelope;
+    const code = env.error?.code ?? `HTTP_${response.status}`;
+    const message = env.error?.message ?? (text || response.statusText || 'Request failed');
+    const trace = Array.isArray(env.error?.trace) ? env.error.trace : [];
+    throw new ApiError(response.status, code, message, trace);
+  }
+
+  return parsed as T;
+}
+
+function encodeId(id: string): string {
+  return encodeURIComponent(id);
+}
+
+export const abrialApi = {
+  getHealth(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>('/health');
+  },
+
+  listWorkspaces(): Promise<WorkspaceListResponse> {
+    return requestJson<WorkspaceListResponse>('/kb');
+  },
+
+  createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceSummary> {
+    return requestJson<WorkspaceSummary>('/kb', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteWorkspace(kbId: string): Promise<void> {
+    return requestJson<void>(`/kb/${encodeId(kbId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getWorkspace(kbId: string, includeNucleo = false): Promise<WorkspaceDetail> {
+    return requestJson<WorkspaceDetail>(
+      `/kb/${encodeId(kbId)}?include_nucleo=${includeNucleo ? 'true' : 'false'}`,
+    );
+  },
+
+  loadDdl(kbId: string, ddl: string, runRules = true): Promise<LoadDdlResponse> {
+    return requestJson<LoadDdlResponse>(`/kb/${encodeId(kbId)}/ddl`, {
+      method: 'POST',
+      body: JSON.stringify({ ddl, run_rules: runRules }),
+    });
+  },
+
+  exportDdl(kbId: string): Promise<ExportDdlResponse> {
+    return requestJson<ExportDdlResponse>(`/kb/${encodeId(kbId)}/export?format=json`);
+  },
+
+  getGraph(
+    kbId: string,
+    options: { mode?: GraphMode; includeNucleo?: boolean; limit?: number } = {},
+  ): Promise<GraphPayload> {
+    const params = new URLSearchParams();
+    params.set('mode', options.mode ?? 'data');
+    params.set('include_nucleo', options.includeNucleo ? 'true' : 'false');
+    params.set('limit', String(options.limit ?? 300));
+    return requestJson<GraphPayload>(`/kb/${encodeId(kbId)}/graph?${params.toString()}`);
+  },
+
+  listFacts(
+    kbId: string,
+    options: {
+      relation?: string;
+      includeNucleo?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<FactListResponse> {
+    const params = new URLSearchParams();
+    if (options.relation) {
+      params.set('relation', options.relation);
+    }
+    params.set('include_nucleo', options.includeNucleo ? 'true' : 'false');
+    params.set('limit', String(options.limit ?? 50));
+    params.set('offset', String(options.offset ?? 0));
+    return requestJson<FactListResponse>(`/kb/${encodeId(kbId)}/facts?${params.toString()}`);
+  },
+
+  assertFact(kbId: string, expr: string): Promise<AssertTxResponse> {
+    return requestJson<AssertTxResponse>(`/kb/${encodeId(kbId)}/facts`, {
+      method: 'POST',
+      body: JSON.stringify({ expr }),
+    });
+  },
+
+  deleteFact(kbId: string, factId: number): Promise<void> {
+    return requestJson<void>(`/kb/${encodeId(kbId)}/facts/${factId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  assertEvent(kbId: string, expr: string): Promise<AssertTxResponse> {
+    return requestJson<AssertTxResponse>(`/kb/${encodeId(kbId)}/events`, {
+      method: 'POST',
+      body: JSON.stringify({ expr }),
+    });
+  },
+
+  query(
+    kbId: string,
+    expr: string,
+    options: { trace?: boolean; openScan?: boolean } = {},
+  ): Promise<QueryResult> {
+    return requestJson<QueryResult>(`/kb/${encodeId(kbId)}/query`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expr,
+        trace: options.trace ?? true,
+        open_scan: options.openScan ?? false,
+      }),
+    });
+  },
+
+  navigateObject(kbId: string, objectId: number, includeNucleo = false): Promise<NavObjectResponse> {
+    return requestJson<NavObjectResponse>(
+      `/kb/${encodeId(kbId)}/nav/${objectId}?include_nucleo=${includeNucleo ? 'true' : 'false'}`,
+    );
+  },
+};

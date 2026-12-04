@@ -6,7 +6,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin abrial
+RUN cargo build --release --workspace
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -15,8 +15,16 @@ RUN useradd --create-home --shell /usr/sbin/nologin abrial
 
 WORKDIR /home/abrial
 COPY --from=builder /app/target/release/abrial /usr/local/bin/abrial
+COPY --from=builder /app/target/release/abrial-server /usr/local/bin/abrial-server
 
 USER abrial
 
-ENTRYPOINT ["/usr/local/bin/abrial"]
-CMD ["--help"]
+ENV API_HOST=0.0.0.0
+ENV API_PORT=8000
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/abrial-server", "--healthcheck", "127.0.0.1:8000"]
+
+ENTRYPOINT ["/usr/local/bin/abrial-server"]

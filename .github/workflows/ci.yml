@@ -8,7 +8,7 @@ on:
 
 jobs:
   test-core:
-    name: Abrial Core & CLI (Rust)
+    name: Abrial Core, CLI & Server (Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
         working-directory: backend
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
+      - name: Run workspace tests (core, CLI, live HTTP API)
         working-directory: backend
         run: cargo test --workspace
 
@@ -42,10 +42,41 @@ jobs:
           cargo run --bin abrial -- check ../TestDB.ab
           cargo run --bin abrial -- query ../class1.AB "ISA(Sub, List)"
 
-  # Stage 2: Web API & Frontend CI jobs will be enabled once abrial-api and frontend are implemented.
+  test-frontend:
+    name: Abrial Web UI (React + TypeScript + Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type-check
+        working-directory: frontend
+        run: npm run type-check
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run unit and component tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Production build
+        working-directory: frontend
+        run: npm run build
 
   docker-build:
-    name: Docker Build (CLI)
+    name: Docker Build (Backend & Frontend)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,12 +84,22 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Docker image
+      - name: Build backend Docker image
         uses: docker/build-push-action@v6
         with:
           context: ./backend
           file: ./backend/Dockerfile
           push: false
-          tags: abrial-cli:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: abrial-server:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: abrial-frontend:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
