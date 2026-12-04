@@ -10,6 +10,7 @@ import MacroStudio from './components/MacroStudio';
 import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
 import RuleDebugger from './components/RuleDebugger';
 import SemanticSearch from './components/SemanticSearch';
+import TrustGovernanceWorkbench from './components/TrustGovernanceWorkbench';
 import WorkspaceOverview from './components/WorkspaceOverview';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -2344,5 +2345,274 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Compare Branches' }));
     expect(await screen.findByText('improved')).toBeInTheDocument();
+  });
+
+  it('Stage 11 TrustGovernanceWorkbench renders Ed25519 actors, enforces Machine->Draft block, and switches 5-level Provenance tabs', async () => {
+    let seeded = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/trust/demo-seed') && method === 'POST') {
+        seeded = true;
+        return jsonResponse({
+          revision: 5,
+          verification: {
+            valid: true,
+            checked_events: 7,
+            valid_signatures: 7,
+            invalid_events: [],
+            head_hash: 'abcdef0123456789abcdef0123456789',
+            actors_count: 4,
+            proposals_count: 2,
+          },
+          demo_seeds: {
+            analyst_alice: 'a'.repeat(64),
+            ai_extractor: 'b'.repeat(64),
+            guardian_bob: 'c'.repeat(64),
+            steward_carol: 'd'.repeat(64),
+          },
+        });
+      }
+      if (url.includes('/trust/proposals/prop-0002/review') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.reviewer_id === 'ai_extractor') {
+          return jsonResponse(
+            {
+              error: {
+                code: 'MACHINE_CANNOT_APPROVE_CANON',
+                message: 'Machine actor ai_extractor is forbidden from approving Canon',
+              },
+            },
+            403,
+          );
+        }
+        return jsonResponse({
+          revision: 6,
+          proposal: {
+            id: 'prop-0002',
+            title: 'AI Draft',
+            ddl: 'Note:CLASS()',
+            rationale: 'AI',
+            source_anchors: [],
+            author_id: 'ai_extractor',
+            author_kind: 'machine',
+            status: 'canon',
+            prior_status_before_appeal: null,
+            created_at: 1000,
+            author_signature_hex: '11'.repeat(64),
+            reviewer_id: 'guardian_bob',
+            review_note: 'Verified',
+            reviewed_at: 1001,
+            review_signature_hex: '22'.repeat(64),
+            applied_fact_ids: [12],
+            applied_tx_hash: 'tx123',
+            appeals: [],
+          },
+        });
+      }
+      if (url.includes('/trust/actors')) {
+        return jsonResponse({
+          actors: seeded
+            ? [
+                {
+                  actor_id: 'ai_extractor',
+                  display_name: 'AI Bot',
+                  kind: 'machine',
+                  role: 'author',
+                  public_key_hex: 'aa'.repeat(32),
+                  registered_at: 1000,
+                  revoked: false,
+                  revoked_at: null,
+                  revoked_reason: null,
+                },
+                {
+                  actor_id: 'guardian_bob',
+                  display_name: 'Bob Guardian',
+                  kind: 'human',
+                  role: 'guardian',
+                  public_key_hex: 'bb'.repeat(32),
+                  registered_at: 1000,
+                  revoked: false,
+                  revoked_at: null,
+                  revoked_reason: null,
+                },
+              ]
+            : [],
+          count: seeded ? 2 : 0,
+          ledger_valid: true,
+          head_hash: 'abcdef0123456789',
+        });
+      }
+      if (url.includes('/trust/proposals')) {
+        return jsonResponse({
+          proposals: seeded
+            ? [
+                {
+                  id: 'prop-0002',
+                  title: 'AI Draft Proposal',
+                  ddl: 'Note:CLASS()',
+                  rationale: 'Extracted by LLM',
+                  source_anchors: [],
+                  author_id: 'ai_extractor',
+                  author_kind: 'machine',
+                  status: 'draft',
+                  prior_status_before_appeal: null,
+                  created_at: 1000,
+                  author_signature_hex: '11'.repeat(64),
+                  reviewer_id: null,
+                  review_note: null,
+                  reviewed_at: null,
+                  review_signature_hex: null,
+                  applied_fact_ids: [],
+                  applied_tx_hash: null,
+                  appeals: [],
+                },
+              ]
+            : [],
+          count: seeded ? 1 : 0,
+        });
+      }
+      if (url.includes('/trust/audit')) {
+        return jsonResponse({
+          trust_verification: {
+            valid: true,
+            checked_events: seeded ? 7 : 0,
+            valid_signatures: seeded ? 7 : 0,
+            invalid_events: [],
+            head_hash: 'abcdef0123456789',
+            actors_count: seeded ? 2 : 0,
+            proposals_count: seeded ? 1 : 0,
+          },
+          journal_verification: {
+            valid: true,
+            checked_entries: 1,
+            legacy_entries: 0,
+            head_hash: 'h1',
+            broken_at_seq: null,
+            reason: null,
+          },
+          events: [],
+          events_count: 0,
+          journal_entries: [],
+          journal_count: 0,
+        });
+      }
+      if (url.includes('/provenance/levels') && method === 'POST') {
+        return jsonResponse({
+          target_kind: 'query',
+          target_summary: 'ReachesVia(UI_SaveBtn, D_DbRecord)',
+          locale: 'ru',
+          verdict: 'VERIFIED_CANON',
+          executive: {
+            headline: 'Вердикт: VERIFIED_CANON',
+            summary: 'Независимая человеческая подпись подтверждена.',
+            verdict: 'VERIFIED_CANON',
+            confidence_score: 0.94,
+            escalation_decision: 'APPROVE',
+            signed_by_human_guardian: true,
+            has_active_appeal: false,
+            recommendations: ['Нарушений не выявлено.'],
+          },
+          manager: {
+            root_trigger: null,
+            derived_by_rule: 'RuleIndepReview',
+            failed_rule: null,
+            failed_contract: null,
+            rollback_reason: null,
+            rejected_alternatives: [],
+            counterfactual_fixes: [],
+            governance: null,
+            operational_summary: 'Операционный статус: проверено.',
+          },
+          analyst: {
+            confidence_score: 0.94,
+            ci_low: 0.89,
+            ci_high: 0.99,
+            confidence_factors: {
+              data_quality: 0.95,
+              rule_validity: 0.95,
+              model_agreement: 0.92,
+              data_freshness: 0.93,
+              semantic_coverage: 0.94,
+            },
+            confidence_source: 'canon',
+            temporal: null,
+            derivation_trees: [],
+            matched_rows: ['X=UI_SaveBtn, Y=D_DbRecord'],
+            execution_trace: ['Matched 1 row'],
+          },
+          evidence: {
+            supporting_facts: [
+              {
+                fact_id: 12,
+                relation: 'StepFlow',
+                fact_text: 'StepFlow(C_SaveOp, D_DbRecord)',
+                epistemic_status: 'human_verified',
+                is_applicable_claim: true,
+                proposal_id: 'prop-0001',
+              },
+            ],
+            source_anchors: [
+              {
+                file: 'cases_db.py',
+                anchor: 'add_deadline()',
+                version: 'v2',
+                content_hash: 'sha_db_1',
+                note: null,
+              },
+            ],
+            epistemic_warning: null,
+            review_rationales: ['Verified by guardian_bob'],
+          },
+          auditor: {
+            bundle_version: 'abrial-audit-v1',
+            target_kind: 'query',
+            target_summary: 'ReachesVia(UI_SaveBtn, D_DbRecord)',
+            verdict: 'VERIFIED_CANON',
+            tx_hash: 'tx123',
+            trust_ledger_head_hash: 'abcdef0123456789',
+            trust_ledger_valid: true,
+            checked_signatures: 7,
+            ed25519_all_valid: true,
+            supporting_fact_digests: [],
+            related_trust_events: [],
+            bundle_sha256: 'deadbeef'.repeat(8),
+            bundle_signer_id: 'steward_carol',
+            bundle_signer_pubkey_hex: 'cc'.repeat(32),
+            bundle_signature_hex: 'ee'.repeat(64),
+            markdown_report: '# Audit',
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(<TrustGovernanceWorkbench kbId="spec-matrix" revision={4} onWorkspaceMutated={vi.fn()} />);
+
+    // 1. Seed Ed25519 demo contour
+    fireEvent.click(await screen.findByRole('button', { name: 'Заполнить демо-контур Ed25519' }));
+    expect(await screen.findByText(/AI Draft Proposal/)).toBeInTheDocument();
+
+    // 2. Test Machine -> Canon block directly in UI
+    fireEvent.click(screen.getByRole('button', { name: 'Тест запрета: ИИ → Canon' }));
+    expect(
+      await screen.findByText(/Machine actor ai_extractor is forbidden from approving Canon/),
+    ).toBeInTheDocument();
+
+    // 3. Switch to 5-Level Provenance tab and verify Executive + Evidence + Auditor tabs
+    fireEvent.click(
+      screen.getByRole('button', { name: /3\. 5-уровневый Provenance/ }),
+    );
+    fireEvent.change(screen.getByLabelText('Provenance query expression'), {
+      target: { value: 'ReachesVia(UI_SaveBtn, D_DbRecord)' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Построить 5 уровней' }));
+    expect(await screen.findByText(/Независимая человеческая подпись подтверждена/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /4\. Evidence/ }));
+    expect(await screen.findByText('cases_db.py')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /5\. Auditor/ }));
+    expect(await screen.findByText(/ВСЕ ПОДПИСИ Ed25519 ВАЛИДНЫ/)).toBeInTheDocument();
   });
 });

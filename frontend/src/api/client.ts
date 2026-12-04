@@ -1608,6 +1608,183 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 11: Cryptographic Trust (Ed25519 + Human vs Machine) & 5-Level Provenance
+  listTrustActors(kbId: string): Promise<TrustActorsResponse> {
+    return requestJson<TrustActorsResponse>(`/kb/${encodeId(kbId)}/trust/actors`);
+  },
+
+  registerTrustActor(
+    kbId: string,
+    payload: {
+      actor_id: string;
+      display_name?: string;
+      kind: ActorKind;
+      role: TrustRole;
+      public_key_hex?: string;
+      passphrase?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; actor: TrustActorRecord; generated_seed_hex: string | null }> {
+    return requestJson(`/kb/${encodeId(kbId)}/trust/actors`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  revokeTrustActor(
+    kbId: string,
+    targetActorId: string,
+    payload: {
+      revoked_by: string;
+      reason: string;
+      signing_seed_hex?: string;
+      passphrase?: string;
+      signature_hex?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; actor: TrustActorRecord }> {
+    return requestJson(`/kb/${encodeId(kbId)}/trust/actors/${encodeId(targetActorId)}/revoke`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listTrustProposals(
+    kbId: string,
+    filters: { status?: string; author_id?: string; author_kind?: string } = {},
+  ): Promise<TrustProposalsResponse> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.author_id) params.set('author_id', filters.author_id);
+    if (filters.author_kind) params.set('author_kind', filters.author_kind);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return requestJson<TrustProposalsResponse>(`/kb/${encodeId(kbId)}/trust/proposals${qs}`);
+  },
+
+  submitTrustProposal(
+    kbId: string,
+    payload: {
+      author_id: string;
+      title: string;
+      ddl: string;
+      rationale: string;
+      source_anchors?: SourceAnchor[];
+      signing_seed_hex?: string;
+      passphrase?: string;
+      signature_hex?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; proposal: GovernanceProposal }> {
+    return requestJson(`/kb/${encodeId(kbId)}/trust/proposals`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reviewTrustProposal(
+    kbId: string,
+    proposalId: string,
+    payload: {
+      reviewer_id: string;
+      approve: boolean;
+      note: string;
+      signing_seed_hex?: string;
+      passphrase?: string;
+      signature_hex?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; proposal: GovernanceProposal }> {
+    return requestJson(`/kb/${encodeId(kbId)}/trust/proposals/${encodeId(proposalId)}/review`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  fileTrustAppeal(
+    kbId: string,
+    proposalId: string,
+    payload: {
+      appellant_id: string;
+      rationale: string;
+      signing_seed_hex?: string;
+      passphrase?: string;
+      signature_hex?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; proposal: GovernanceProposal }> {
+    return requestJson(`/kb/${encodeId(kbId)}/trust/proposals/${encodeId(proposalId)}/appeal`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resolveTrustAppeal(
+    kbId: string,
+    proposalId: string,
+    payload: {
+      resolver_id: string;
+      uphold: boolean;
+      note: string;
+      signing_seed_hex?: string;
+      passphrase?: string;
+      signature_hex?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; proposal: GovernanceProposal }> {
+    return requestJson(
+      `/kb/${encodeId(kbId)}/trust/proposals/${encodeId(proposalId)}/appeal/resolve`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  getTrustAudit(
+    kbId: string,
+    filters: {
+      performed_by?: string;
+      actor_kind?: string;
+      action?: string;
+      proposal_id?: string;
+    } = {},
+  ): Promise<TrustAuditResponse> {
+    const params = new URLSearchParams();
+    if (filters.performed_by?.trim()) params.set('performed_by', filters.performed_by.trim());
+    if (filters.actor_kind?.trim()) params.set('actor_kind', filters.actor_kind.trim());
+    if (filters.action?.trim()) params.set('action', filters.action.trim());
+    if (filters.proposal_id?.trim()) params.set('proposal_id', filters.proposal_id.trim());
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return requestJson<TrustAuditResponse>(`/kb/${encodeId(kbId)}/trust/audit${qs}`);
+  },
+
+  seedTrustDemo(
+    kbId: string,
+    expectedRevision?: number,
+  ): Promise<TrustDemoSeedResponse> {
+    return requestJson<TrustDemoSeedResponse>(`/kb/${encodeId(kbId)}/trust/demo-seed`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
+
+  getProvenanceLevels(
+    kbId: string,
+    payload: ProvenanceLevelsRequestInput,
+  ): Promise<ProvenanceLevelsReport> {
+    return requestJson<ProvenanceLevelsReport>(`/kb/${encodeId(kbId)}/provenance/levels`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -2133,4 +2310,225 @@ export interface PairwiseCompareReport {
   only_left_count: number;
   only_right_count: number;
   diffs: PairwiseCellDiff[];
+}
+
+// =============================================================================
+// Stage 11: Cryptographic Trust (Ed25519 + Human vs Machine) & 5-Level Provenance
+// =============================================================================
+
+export type ActorKind = 'human' | 'machine';
+export type TrustRole = 'reader' | 'author' | 'guardian' | 'steward';
+export type ProposalStatus = 'draft' | 'canon' | 'rejected' | 'appealed';
+export type AudienceLevel = 'executive' | 'manager' | 'analyst' | 'evidence' | 'auditor' | 'all';
+
+export interface TrustActorRecord {
+  actor_id: string;
+  display_name: string;
+  kind: ActorKind;
+  role: TrustRole;
+  public_key_hex: string;
+  registered_at: number;
+  revoked: boolean;
+  revoked_at: number | null;
+  revoked_reason: string | null;
+}
+
+export interface TrustActorsResponse {
+  actors: TrustActorRecord[];
+  count: number;
+  ledger_valid: boolean;
+  head_hash: string;
+}
+
+export interface AppealRecord {
+  appeal_id: string;
+  appellant_id: string;
+  rationale: string;
+  filed_at: number;
+  appellant_signature_hex: string;
+  outcome: 'pending' | 'upheld' | 'dismissed';
+  resolver_id: string | null;
+  resolution_note: string | null;
+  resolved_at: number | null;
+  resolver_signature_hex: string | null;
+}
+
+export interface GovernanceProposal {
+  id: string;
+  title: string;
+  ddl: string;
+  rationale: string;
+  source_anchors: SourceAnchor[];
+  author_id: string;
+  author_kind: ActorKind;
+  status: ProposalStatus;
+  prior_status_before_appeal: ProposalStatus | null;
+  created_at: number;
+  author_signature_hex: string;
+  reviewer_id: string | null;
+  review_note: string | null;
+  reviewed_at: number | null;
+  review_signature_hex: string | null;
+  applied_fact_ids: number[];
+  applied_tx_hash: string | null;
+  appeals: AppealRecord[];
+}
+
+export interface TrustProposalsResponse {
+  proposals: GovernanceProposal[];
+  count: number;
+}
+
+export interface SignedTrustEvent {
+  seq: number;
+  timestamp: number;
+  action: string;
+  actor_id: string;
+  actor_kind: ActorKind;
+  proposal_id: string | null;
+  summary: string;
+  payload_hash: string;
+  prev_hash: string;
+  event_hash: string;
+  public_key_hex: string;
+  signature_hex: string;
+}
+
+export interface InvalidTrustEvent {
+  seq: number;
+  action: string;
+  actor_id: string;
+  reason: string;
+}
+
+export interface TrustVerificationReport {
+  valid: boolean;
+  checked_events: number;
+  valid_signatures: number;
+  invalid_events: InvalidTrustEvent[];
+  head_hash: string;
+  actors_count: number;
+  proposals_count: number;
+}
+
+export interface TrustAuditResponse {
+  trust_verification: TrustVerificationReport;
+  journal_verification: ChainVerification;
+  events: SignedTrustEvent[];
+  events_count: number;
+  journal_entries: JournalEntry[];
+  journal_count: number;
+}
+
+export interface TrustDemoSeedResponse {
+  revision: number;
+  verification: TrustVerificationReport;
+  demo_seeds: Record<string, string>;
+}
+
+export interface ProvenanceLevelsRequestInput {
+  fact_id?: number;
+  query?: string;
+  why_not_expr?: string;
+  is_event?: boolean;
+  level?: AudienceLevel;
+  locale?: 'ru' | 'en';
+  now_ts?: number;
+  bundle_signing_seed_hex?: string;
+  bundle_signer_id?: string;
+}
+
+export interface ExecutiveProjection {
+  headline: string;
+  summary: string;
+  verdict: string;
+  confidence_score: number;
+  escalation_decision: string;
+  signed_by_human_guardian: boolean;
+  has_active_appeal: boolean;
+  recommendations: string[];
+}
+
+export interface GovernanceLineage {
+  proposal_id: string;
+  title: string;
+  status: string;
+  author_id: string;
+  author_kind: string;
+  reviewer_id: string | null;
+  review_note: string | null;
+  appeals_count: number;
+  active_appeal: boolean;
+  contested: boolean;
+}
+
+export interface ManagerProjection {
+  root_trigger: string | null;
+  derived_by_rule: string | null;
+  failed_rule: string | null;
+  failed_contract: string | null;
+  rollback_reason: string | null;
+  rejected_alternatives: string[];
+  counterfactual_fixes: WhyNotSuggestion[];
+  governance: GovernanceLineage | null;
+  operational_summary: string;
+}
+
+export interface AnalystProjection {
+  confidence_score: number;
+  ci_low: number;
+  ci_high: number;
+  confidence_factors: ConfidenceFactors;
+  confidence_source: string | null;
+  temporal: TemporalMeta | null;
+  derivation_trees: DerivationNode[];
+  matched_rows: string[];
+  execution_trace: string[];
+}
+
+export interface EvidenceFactItem {
+  fact_id: number;
+  relation: string;
+  fact_text: string;
+  epistemic_status: string;
+  is_applicable_claim: boolean;
+  proposal_id: string | null;
+}
+
+export interface EvidenceProjection {
+  supporting_facts: EvidenceFactItem[];
+  source_anchors: SourceAnchor[];
+  epistemic_warning: string | null;
+  review_rationales: string[];
+}
+
+export interface AuditorProjection {
+  bundle_version: string;
+  target_kind: string;
+  target_summary: string;
+  verdict: string;
+  tx_hash: string | null;
+  trust_ledger_head_hash: string;
+  trust_ledger_valid: boolean;
+  checked_signatures: number;
+  ed25519_all_valid: boolean;
+  supporting_fact_digests: string[];
+  related_trust_events: SignedTrustEvent[];
+  bundle_sha256: string;
+  bundle_signer_id: string | null;
+  bundle_signer_pubkey_hex: string | null;
+  bundle_signature_hex: string | null;
+  markdown_report: string;
+}
+
+export interface ProvenanceLevelsReport {
+  target_kind: string;
+  target_summary: string;
+  locale: string;
+  verdict: string;
+  executive: ExecutiveProjection | null;
+  manager: ManagerProjection | null;
+  analyst: AnalystProjection | null;
+  evidence: EvidenceProjection | null;
+  auditor: AuditorProjection | null;
 }

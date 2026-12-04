@@ -13,6 +13,7 @@ use crate::schema::{
     ObjectRecord, RuleDef,
 };
 use crate::temporal::TemporalMeta;
+use crate::trust::TrustStore;
 use crate::tx::{Savepoint, UndoEntry, UndoLog};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -155,6 +156,8 @@ pub struct Network {
     pub(crate) fact_confidence: HashMap<FactId, FactConfidence>,
     /// Optional explicit vector embeddings keyed by `ObjectId` (Stage 9D).
     pub(crate) embeddings: HashMap<ObjectId, EmbeddingRecord>,
+    /// Cryptographic actor registry, Human-vs-Machine proposals & signed Ed25519 ledger (Stage 11).
+    pub(crate) trust: TrustStore,
 
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
@@ -206,6 +209,7 @@ impl Network {
             fact_temporal: HashMap::new(),
             fact_confidence: HashMap::new(),
             embeddings: HashMap::new(),
+            trust: TrustStore::default(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),

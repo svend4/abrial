@@ -1,5 +1,5 @@
-use abrial_core::json::{json_opt_str, json_str};
-use abrial_core::{parse_json, sha256_hex, AbrialError, AbrialResult, JsonValue};
+use abrial_core::json::{json_opt_str, json_str, parse_trust_store_json, trust_store_to_json};
+use abrial_core::{parse_json, sha256_hex, AbrialError, AbrialResult, JsonValue, TrustStore};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,10 @@ pub struct JournalEntry {
     pub ddl_hash: String,
     pub prev_hash: String,
     pub entry_hash: String,
+    pub actor_id: Option<String>,
+    pub actor_kind: Option<String>,
+    pub public_key_hex: Option<String>,
+    pub signature_hex: Option<String>,
 }
 
 impl JournalEntry {
@@ -74,9 +78,27 @@ impl JournalEntry {
             ddl_hash: sha256_hex(ddl.as_bytes()),
             prev_hash: prev_hash.to_string(),
             entry_hash: String::new(),
+            actor_id: None,
+            actor_kind: None,
+            public_key_hex: None,
+            signature_hex: None,
         };
         entry.entry_hash = entry.compute_entry_hash();
         entry
+    }
+
+    pub fn with_actor(
+        mut self,
+        actor_id: Option<String>,
+        actor_kind: Option<String>,
+        public_key_hex: Option<String>,
+        signature_hex: Option<String>,
+    ) -> Self {
+        self.actor_id = actor_id;
+        self.actor_kind = actor_kind;
+        self.public_key_hex = public_key_hex;
+        self.signature_hex = signature_hex;
+        self
     }
 
     pub fn compute_entry_hash(&self) -> String {
@@ -95,7 +117,7 @@ impl JournalEntry {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{},\"ddl_hash\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
+            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{},\"ddl_hash\":{},\"prev_hash\":{},\"entry_hash\":{},\"actor_id\":{},\"actor_kind\":{},\"public_key_hex\":{},\"signature_hex\":{}}}",
             self.seq,
             self.revision,
             self.timestamp,
@@ -105,7 +127,11 @@ impl JournalEntry {
             self.events_count,
             json_str(&self.ddl_hash),
             json_str(&self.prev_hash),
-            json_str(&self.entry_hash)
+            json_str(&self.entry_hash),
+            json_opt_str(self.actor_id.as_deref()),
+            json_opt_str(self.actor_kind.as_deref()),
+            json_opt_str(self.public_key_hex.as_deref()),
+            json_opt_str(self.signature_hex.as_deref())
         )
     }
 
@@ -136,6 +162,19 @@ impl JournalEntry {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
+            actor_id: v.get("actor_id").and_then(|x| x.as_str()).map(String::from),
+            actor_kind: v
+                .get("actor_kind")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            public_key_hex: v
+                .get("public_key_hex")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            signature_hex: v
+                .get("signature_hex")
+                .and_then(|x| x.as_str())
+                .map(String::from),
         })
     }
 }
@@ -627,6 +666,26 @@ impl DiskStore {
         let _ = fs::remove_file(dir.join(format!("{branch}.ab")));
         let _ = fs::remove_file(dir.join(format!("{branch}.base.ab")));
         Ok(())
+    }
+
+    pub fn save_trust(&self, kb_id: &str, trust: &TrustStore) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        let json = trust_store_to_json(trust);
+        atomic_write(&dir.join("trust.json"), json.as_bytes())
+    }
+
+    pub fn load_trust(&self, kb_id: &str) -> AbrialResult<Option<TrustStore>> {
+        let path = self.safe_workspace_dir(kb_id)?.join("trust.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        let parsed = parse_json(&raw)
+            .map_err(|e| AbrialError::Schema(format!("corrupted trust.json: {e}")))?;
+        let store = parse_trust_store_json(&parsed)
+            .map_err(|e| AbrialError::Schema(format!("invalid trust.json schema: {e}")))?;
+        Ok(Some(store))
     }
 
     pub fn delete_workspace(&self, kb_id: &str) -> AbrialResult<()> {

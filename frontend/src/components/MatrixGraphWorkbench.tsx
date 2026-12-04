@@ -10,6 +10,7 @@ import {
   MatrixVerifyReport,
   PairwiseCompareReport,
 } from '../api/client';
+import ProvenanceLevelsPanel from './ProvenanceLevelsPanel';
 
 interface MatrixGraphWorkbenchProps {
   kbId: string;
@@ -822,6 +823,17 @@ const MatrixGraphWorkbench: React.FC<MatrixGraphWorkbenchProps> = ({
                   </ul>
                 </div>
               )}
+              <ProvenanceLevelsPanel
+                key={activeEdge.id}
+                kbId={kbId}
+                compact
+                initialFactId={activeEdge.fact_id ?? undefined}
+                initialQuery={
+                  activeEdge.fact_id == null
+                    ? `${activeEdge.relation}(${activeEdge.from_label}, ${activeEdge.to_label})`
+                    : undefined
+                }
+              />
             </div>
           )}
         </div>

@@ -143,7 +143,8 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("DELETE", ["kb", _])
             | ("POST", ["kb", _, "undo"])
             | ("POST", ["kb", _, "redo"])
-            | ("POST", ["kb", _, "reset"]) => Role::Admin,
+            | ("POST", ["kb", _, "reset"])
+            | ("POST", ["kb", _, "trust", "actors", _, "revoke"]) => Role::Admin,
 
             // Read-only GETs and stateless read/diagnostic POSTs
             ("GET", _)
@@ -159,7 +160,8 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("POST", ["kb", _, "neuro", "compile-rule"])
             | ("POST", ["kb", _, "matrix-graph", "project"])
             | ("POST", ["kb", _, "matrix-graph", "verify"])
-            | ("POST", ["kb", _, "matrix-graph", "compare"]) => Role::Viewer,
+            | ("POST", ["kb", _, "matrix-graph", "compare"])
+            | ("POST", ["kb", _, "provenance", "levels"]) => Role::Viewer,
 
             // All other mutating API calls require Editor
             _ => Role::Editor,

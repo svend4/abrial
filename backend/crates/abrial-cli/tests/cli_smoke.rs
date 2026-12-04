@@ -366,3 +366,120 @@ ReachesVia(X, Z) :- StepFlow(X, Y, A, R, V, S), ReachesVia(Y, Z).
 
     let _ = std::fs::remove_file(&tmp_ab);
 }
+
+#[test]
+fn cli_stage11_trust_ed25519_and_explain_levels() {
+    // 1. Keygen (RFC 8032 test vector 1 seed)
+    let kg = Command::new(abrial_bin())
+        .args([
+            "trust",
+            "keygen",
+            "--seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(kg.status.success());
+    let kg_out = String::from_utf8(kg.stdout).unwrap();
+    assert!(kg_out.contains("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"));
+
+    // 2. Sign & Verify
+    let sg = Command::new(abrial_bin())
+        .args([
+            "trust",
+            "sign",
+            "--seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "--message=",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sg.status.success());
+    let sg_out = String::from_utf8(sg.stdout).unwrap();
+    let expected_sig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    assert!(sg_out.contains(expected_sig), "sg_out: {sg_out}");
+
+    let vr = Command::new(abrial_bin())
+        .args([
+            "trust",
+            "verify",
+            "--pubkey=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "--message=",
+            &format!("--sig={expected_sig}"),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(vr.status.success());
+    assert!(String::from_utf8(vr.stdout)
+        .unwrap()
+        .contains("\"valid\":true"));
+
+    // 3. explain-levels -> export Auditor bundle -> verify-bundle -> tamper -> verify-bundle fails!
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_s11_{}.ab", std::process::id()));
+    let tmp_bundle =
+        std::env::temp_dir().join(format!("abrial_s11_{}.bundle.json", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nRuleNonNeg:RULE(Balance(A, V) => GE(V, 0))\nRuleTransfer:RULE(Transfer(F, T, Amt), Balance(F, Bf), Balance(T, Bt) => INT(nf, 0), ADD(nf, Bf), SUB(nf, Amt), LET(Bf, nf), INT(nt, 0), ADD(nt, Bt), ADD(nt, Amt), LET(Bt, nt))\nAlice:Account\nBob:Account\nBalance(Alice, 100)\nBalance(Bob, 50)\n",
+    )
+    .unwrap();
+
+    let ex = Command::new(abrial_bin())
+        .args([
+            "explain-levels",
+            tmp_ab.to_str().unwrap(),
+            "--why-not=Transfer(Alice, Bob, 500)",
+            "--event",
+            "--locale=ru",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ex.status.success(),
+        "explain-levels stderr: {}",
+        String::from_utf8_lossy(&ex.stderr)
+    );
+    let bundle_json = String::from_utf8(ex.stdout).unwrap();
+    assert!(bundle_json.contains("\"REJECTED_ROLLBACK\""));
+    std::fs::write(&tmp_bundle, &bundle_json).unwrap();
+
+    let vb = Command::new(abrial_bin())
+        .args([
+            "trust",
+            "verify-bundle",
+            tmp_bundle.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vb.status.success(),
+        "verify-bundle failed: {}",
+        String::from_utf8_lossy(&vb.stderr)
+    );
+    assert!(String::from_utf8(vb.stdout)
+        .unwrap()
+        .contains("\"valid\":true"));
+
+    // Tamper bundle -> must exit non-zero!
+    std::fs::write(
+        &tmp_bundle,
+        bundle_json.replace("REJECTED_ROLLBACK", "APPROVED_FAKE"),
+    )
+    .unwrap();
+    let vb_bad = Command::new(abrial_bin())
+        .args([
+            "trust",
+            "verify-bundle",
+            tmp_bundle.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!vb_bad.status.success());
+
+    let _ = std::fs::remove_file(&tmp_ab);
+    let _ = std::fs::remove_file(&tmp_bundle);
+}

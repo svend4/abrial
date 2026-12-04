@@ -9,16 +9,20 @@
 //!   `abrial_dealloc(ptr, len)`.
 
 use abrial_core::json::{
-    analysis_report_to_json, anchor_impact_report_to_json, crdt_sync_report_to_json,
-    hypertable_page_to_json, impact_report_to_json, intervention_report_to_json, json_str,
-    load_report_to_json, ltl_report_to_json, matrix2d_to_json, matrix_graph_projection_to_json,
-    matrix_verify_report_to_json, nl_compile_report_to_json, parse_crdt_op_json,
-    query_plan_to_json, query_result_to_json, rca_report_to_json, semantic_hit_to_json,
-    stats_to_json, test_suite_report_to_json, ukif_import_report_to_json,
+    analysis_report_to_json, anchor_impact_report_to_json, auditor_bundle_check_to_json,
+    crdt_sync_report_to_json, hypertable_page_to_json, impact_report_to_json,
+    intervention_report_to_json, json_str, load_report_to_json, ltl_report_to_json,
+    matrix2d_to_json, matrix_graph_projection_to_json, matrix_verify_report_to_json,
+    nl_compile_report_to_json, parse_crdt_op_json, parse_trust_store_json,
+    provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, rca_report_to_json,
+    semantic_hit_to_json, stats_to_json, test_suite_report_to_json,
+    trust_verification_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, parse_json, CrdtReplica, FactId,
-    HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network, NucleoConfig, QueryOptions,
+    export_ddl, export_ukif, import_ukif, load_ddl, parse_json, verify_auditor_bundle_json,
+    verify_signature_hex, verify_trust_store, AudienceLevel, CrdtReplica, Ed25519Keypair, FactId,
+    HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network, NucleoConfig,
+    ProvenanceLevelsRequest, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::BTreeMap;
@@ -756,6 +760,150 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("MATRIX_GRAPH_ERROR", &e.to_string()),
             }
         }
+        // Stage 11: Client-side RFC 8032 Ed25519 + Trust Verification + 5-Level Provenance
+        "ed25519_keygen" => {
+            let kp = if let Some(seed) = req.get("seed_hex").and_then(JsonValue::as_str) {
+                match Ed25519Keypair::from_seed_hex(seed) {
+                    Ok(k) => k,
+                    Err(e) => return err_json("INVALID_SEED", &e),
+                }
+            } else if let Some(pass) = req.get("passphrase").and_then(JsonValue::as_str) {
+                let actor = req
+                    .get("actor_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("actor");
+                Ed25519Keypair::from_passphrase(actor, pass)
+            } else {
+                Ed25519Keypair::generate()
+            };
+            format!(
+                "{{\"ok\":true,\"algorithm\":\"Ed25519-RFC8032\",\"public_key_hex\":{},\"seed_hex\":{}}}",
+                json_str(&kp.public_key_hex()),
+                json_str(&kp.seed_hex())
+            )
+        }
+        "ed25519_sign" => {
+            let Some(message) = req.get("message").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_MESSAGE", "Field 'message' is required");
+            };
+            let kp = if let Some(seed) = req.get("seed_hex").and_then(JsonValue::as_str) {
+                match Ed25519Keypair::from_seed_hex(seed) {
+                    Ok(k) => k,
+                    Err(e) => return err_json("INVALID_SEED", &e),
+                }
+            } else if let Some(pass) = req.get("passphrase").and_then(JsonValue::as_str) {
+                let actor = req
+                    .get("actor_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("actor");
+                Ed25519Keypair::from_passphrase(actor, pass)
+            } else {
+                return err_json("MISSING_SEED", "Provide 'seed_hex' or 'passphrase'");
+            };
+            let sig = kp.sign_hex(message.as_bytes());
+            format!(
+                "{{\"ok\":true,\"public_key_hex\":{},\"signature_hex\":{}}}",
+                json_str(&kp.public_key_hex()),
+                json_str(&sig)
+            )
+        }
+        "ed25519_verify" => {
+            let Some(pk) = req.get("public_key_hex").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_PUBKEY", "Field 'public_key_hex' is required");
+            };
+            let Some(message) = req.get("message").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_MESSAGE", "Field 'message' is required");
+            };
+            let Some(sig) = req.get("signature_hex").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_SIG", "Field 'signature_hex' is required");
+            };
+            match verify_signature_hex(pk, message.as_bytes(), sig) {
+                Ok(()) => "{\"ok\":true,\"valid\":true}".to_string(),
+                Err(e) => format!(
+                    "{{\"ok\":true,\"valid\":false,\"reason\":{}}}",
+                    json_str(&e)
+                ),
+            }
+        }
+        "trust_verify_ledger" => {
+            let Some(trust_val) = req.get("trust") else {
+                return err_json("MISSING_TRUST", "Field 'trust' object is required");
+            };
+            match parse_trust_store_json(trust_val) {
+                Ok(store) => {
+                    let rep = verify_trust_store(&store);
+                    format!(
+                        "{{\"ok\":true,\"report\":{}}}",
+                        trust_verification_report_to_json(&rep)
+                    )
+                }
+                Err(e) => err_json("INVALID_TRUST_JSON", &e),
+            }
+        }
+        "verify_auditor_bundle" => {
+            let target = req.get("bundle").unwrap_or(&req);
+            let check = verify_auditor_bundle_json(target);
+            format!(
+                "{{\"ok\":true,\"check\":{}}}",
+                auditor_bundle_check_to_json(&check)
+            )
+        }
+        "provenance_levels" => {
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let fact_id = req
+                .get("fact_id")
+                .and_then(JsonValue::as_u64)
+                .and_then(FactId::new);
+            let query = req
+                .get("query")
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            let why_not_expr = req
+                .get("why_not_expr")
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            let is_event = req
+                .get("is_event")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let level = req
+                .get("level")
+                .and_then(JsonValue::as_str)
+                .and_then(AudienceLevel::parse);
+            let locale = req
+                .get("locale")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ru")
+                .to_string();
+            let bundle_signing_seed_hex = req
+                .get("bundle_signing_seed_hex")
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            let bundle_signer_id = req
+                .get("bundle_signer_id")
+                .and_then(JsonValue::as_str)
+                .map(String::from);
+            match net.project_provenance_levels(&ProvenanceLevelsRequest {
+                fact_id,
+                query,
+                why_not_expr,
+                is_event,
+                level,
+                locale,
+                bundle_signing_seed_hex,
+                bundle_signer_id,
+                ..Default::default()
+            }) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    provenance_levels_report_to_json(&rep)
+                ),
+                Err(e) => err_json("PROVENANCE_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -858,5 +1006,41 @@ mod tests {
             }"#,
         );
         assert!(mg.contains("\"all_ok\":true"), "matrix_graph_verify: {mg}");
+
+        // 6. Stage 11 WASM ops: RFC 8032 Ed25519 Test 1 + 5-Level Provenance
+        let sig_res = exec_json_str(
+            r#"{
+              "op": "ed25519_sign",
+              "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+              "message": ""
+            }"#,
+        );
+        assert!(
+            sig_res.contains("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            "RFC 8032 test 1 mismatch in WASM: {sig_res}"
+        );
+        let ver_res = exec_json_str(
+            r#"{
+              "op": "ed25519_verify",
+              "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+              "message": "",
+              "signature_hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            }"#,
+        );
+        assert!(ver_res.contains("\"valid\":true"), "verify out: {ver_res}");
+
+        let pl = exec_json_str(
+            r#"{
+              "op": "provenance_levels",
+              "ddl": "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nRuleNonNeg:RULE(Balance(A, V) => GE(V, 0))\nRuleTransfer:RULE(Transfer(F, T, Amt), Balance(F, Bf), Balance(T, Bt) => INT(nf, 0), ADD(nf, Bf), SUB(nf, Amt), LET(Bf, nf), INT(nt, 0), ADD(nt, Bt), ADD(nt, Amt), LET(Bt, nt))\nAlice:Account\nBob:Account\nBalance(Alice, 100)\nBalance(Bob, 50)",
+              "why_not_expr": "Transfer(Alice, Bob, 500)",
+              "is_event": true,
+              "locale": "ru"
+            }"#,
+        );
+        assert!(
+            pl.contains("\"REJECTED_ROLLBACK\""),
+            "provenance_levels out: {pl}"
+        );
     }
 }

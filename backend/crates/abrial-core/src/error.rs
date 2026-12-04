@@ -44,6 +44,10 @@ pub enum AbrialError {
         trace: Vec<String>,
         events: Vec<TxTraceEvent>,
     },
+    TrustViolation {
+        code: String,
+        message: String,
+    },
     Io(std::io::Error),
 }
 
@@ -96,6 +100,9 @@ impl fmt::Display for AbrialError {
             Self::StepLimitExceeded(limit) => write!(f, "recursion or step limit ({limit}) exceeded"),
             Self::TransactionRollback { reason, .. } => {
                 write!(f, "transaction rolled back: {reason}")
+            }
+            Self::TrustViolation { code, message } => {
+                write!(f, "trust violation [{code}]: {message}")
             }
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }

@@ -106,7 +106,22 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/matrix-graph/project": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Build lossless reversible Graph-Matrix projection (REAL + VIRT derived paths + honest denominators)", "responses": {{"200": {{"description": "MatrixGraphProjection"}}}}}}}},
     "/kb/{{id}}/matrix-graph/verify": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Verify edges<->cells reversibility, anchor uniqueness, path compatibility, and independent reviewer rule", "responses": {{"200": {{"description": "MatrixVerifyReport"}}}}}}}},
     "/kb/{{id}}/matrix-graph/impact": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Reverse impact analysis on source file/anchor change with optional transactional stale marking", "responses": {{"200": {{"description": "AnchorImpactReport"}}}}}}}},
-    "/kb/{{id}}/matrix-graph/compare": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Pairwise comparison matrix between two branches or timestamps (Match/Improved/Regression/Unmeasured)", "responses": {{"200": {{"description": "PairwiseCompareReport"}}}}}}}}
+    "/kb/{{id}}/matrix-graph/compare": {{"post": {{"tags": ["Stage 10: Matrix <-> Graph"], "summary": "Pairwise comparison matrix between two branches or timestamps (Match/Improved/Regression/Unmeasured)", "responses": {{"200": {{"description": "PairwiseCompareReport"}}}}}}}},
+    "/kb/{{id}}/trust/actors": {{
+      "get": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "List registered Human/Machine actors and Ed25519 public keys", "responses": {{"200": {{"description": "Actor list"}}}}}},
+      "post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Register Human/Machine actor with Ed25519 key (rejects Machine as Guardian/Steward)", "responses": {{"201": {{"description": "Registered actor"}}}}}}
+    }},
+    "/kb/{{id}}/trust/actors/{{actor_id}}/revoke": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Revoke an actor Ed25519 key with signed Human Guardian/Steward attestation (Admin)", "responses": {{"200": {{"description": "Revoked actor"}}}}}}}},
+    "/kb/{{id}}/trust/proposals": {{
+      "get": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "List Draft/Canon/Rejected/Appealed governance proposals", "responses": {{"200": {{"description": "Proposal list"}}}}}},
+      "post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Submit an Ed25519-signed Draft proposal (allowed for Human and Machine; does not mutate Canon)", "responses": {{"201": {{"description": "Draft proposal"}}}}}}
+    }},
+    "/kb/{{id}}/trust/proposals/{{pid}}/review": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Independent Human Guardian Ed25519-signed review (Approve atomically promotes Draft -> Canon with active rules)", "responses": {{"200": {{"description": "Reviewed proposal"}}}}}}}},
+    "/kb/{{id}}/trust/proposals/{{pid}}/appeal": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "File a signed Human appeal against a Canon or Rejected proposal", "responses": {{"200": {{"description": "Appealed proposal"}}}}}}}},
+    "/kb/{{id}}/trust/proposals/{{pid}}/appeal/resolve": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Adjudicate an appeal (uphold/dismiss) with independent Human Guardian/Steward Ed25519 signature", "responses": {{"200": {{"description": "Resolved appeal"}}}}}}}},
+    "/kb/{{id}}/trust/audit": {{"get": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Filterable compliance audit log (?performed_by, ?actor_kind, ?action, ?proposal_id) with live SHA-256 + Ed25519 verification", "responses": {{"200": {{"description": "Audit log & cryptographic verification"}}}}}}}},
+    "/kb/{{id}}/trust/demo-seed": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "Seed 4 RFC 8032 Ed25519 demo actors (Human Analyst, Machine Bot, Guardian, Steward) & sample proposals", "responses": {{"200": {{"description": "Seeded trust demo"}}}}}}}},
+    "/kb/{{id}}/provenance/levels": {{"post": {{"tags": ["Stage 11: Trust & Provenance"], "summary": "5-Level Audience-Projected Provenance (Executive -> Manager -> Analyst -> Evidence -> Auditor Ed25519 bundle)", "responses": {{"200": {{"description": "ProvenanceLevelsReport"}}}}}}}}
   }}
 }}"#
     )

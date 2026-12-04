@@ -61,4 +61,51 @@ export class AbrialWasmEngine {
       this.exports.abrial_dealloc(ptr, encoded.length);
     }
   }
+
+  /** Stage 11: Generates or derives an RFC 8032 Ed25519 keypair locally in WASM. */
+  ed25519Keygen(opts: { seed_hex?: string; actor_id?: string; passphrase?: string } = {}) {
+    return this.exec<{
+      ok: boolean;
+      algorithm?: string;
+      public_key_hex?: string;
+      seed_hex?: string;
+      error?: { code: string; message: string };
+    }>({ op: "ed25519_keygen", ...opts });
+  }
+
+  /** Stage 11: Signs a message locally in browser/Node WASM using RFC 8032 Ed25519. */
+  ed25519Sign(opts: { message: string; seed_hex?: string; actor_id?: string; passphrase?: string }) {
+    return this.exec<{
+      ok: boolean;
+      public_key_hex?: string;
+      signature_hex?: string;
+      error?: { code: string; message: string };
+    }>({ op: "ed25519_sign", ...opts });
+  }
+
+  /** Stage 11: Verifies an RFC 8032 Ed25519 signature locally in WASM. */
+  ed25519Verify(public_key_hex: string, message: string, signature_hex: string) {
+    return this.exec<{ ok: boolean; valid?: boolean; reason?: string }>({
+      op: "ed25519_verify",
+      public_key_hex,
+      message,
+      signature_hex,
+    });
+  }
+
+  /** Stage 11: Offline verification of an exported Auditor bundle JSON inside WASM. */
+  verifyAuditorBundle(bundle: Record<string, unknown>) {
+    return this.exec<{
+      ok: boolean;
+      check?: {
+        valid: boolean;
+        bundle_sha256_valid: boolean;
+        bundle_signature_present: boolean;
+        bundle_signature_valid: boolean | null;
+        checked_events: number;
+        valid_event_signatures: number;
+        errors: string[];
+      };
+    }>({ op: "verify_auditor_bundle", bundle });
+  }
 }

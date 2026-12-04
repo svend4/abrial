@@ -4,8 +4,12 @@ use crate::crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtSyncReport};
 use crate::custom_prim::CustomPrimitiveDef;
 use crate::ddl::LoadReport;
 use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
+use crate::explain_levels::{
+    AnalystProjection, AuditorBundleCheck, AuditorProjection, EvidenceFactItem, EvidenceProjection,
+    ExecutiveProjection, GovernanceLineage, ManagerProjection, ProvenanceLevelsReport,
+};
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
-use crate::ids::Value;
+use crate::ids::{FactId, Value};
 use crate::matrix_graph::{
     AnchorImpactReport, CoverageDenominator, MatrixGraphEdge, MatrixGraphProjection,
     MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport, SourceAnchor,
@@ -22,6 +26,10 @@ use crate::rules::{TestCaseReport, TestSuiteReport, TxReport};
 use crate::schema::{AssociationDef, ClassDef, FactRecord, LinkDef, RuleDef};
 use crate::storage::{Network, NetworkStats};
 use crate::temporal::{LtlReport, LtlStepEval, PastNotPresentReport, SweepReport, TemporalMeta};
+use crate::trust::{
+    ActorKind, ActorRecord, AppealOutcome, AppealRecord, GovernanceProposal, InvalidTrustEvent,
+    ProposalStatus, SignedTrustEvent, TrustRole, TrustStore, TrustVerificationReport,
+};
 use crate::tx::TxTraceEvent;
 use crate::ukif::UkifImportReport;
 use crate::views::{
@@ -1739,5 +1747,661 @@ pub fn pairwise_compare_report_to_json(r: &PairwiseCompareReport) -> String {
         r.only_left_count,
         r.only_right_count,
         diffs.join(",")
+    )
+}
+
+// =============================================================================
+// Stage 11: Cryptographic Trust, Governance & 5-Level Provenance JSON
+// =============================================================================
+
+pub fn actor_record_to_json(a: &ActorRecord) -> String {
+    let rev_at = a
+        .revoked_at
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"actor_id\":{},\"display_name\":{},\"kind\":{},\"role\":{},\"public_key_hex\":{},\"registered_at\":{},\"revoked\":{},\"revoked_at\":{},\"revoked_reason\":{}}}",
+        json_str(&a.actor_id),
+        json_str(&a.display_name),
+        json_str(a.kind.as_str()),
+        json_str(a.role.as_str()),
+        json_str(&a.public_key_hex),
+        a.registered_at,
+        a.revoked,
+        rev_at,
+        json_opt_str(a.revoked_reason.as_deref())
+    )
+}
+
+pub fn parse_actor_record_json(v: &JsonValue) -> Result<ActorRecord, String> {
+    let actor_id = v
+        .get("actor_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing actor_id")?
+        .to_string();
+    let display_name = v
+        .get("display_name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&actor_id)
+        .to_string();
+    let kind = v
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .and_then(ActorKind::parse)
+        .ok_or("invalid actor kind")?;
+    let role = v
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .and_then(TrustRole::parse)
+        .ok_or("invalid actor role")?;
+    let public_key_hex = v
+        .get("public_key_hex")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing public_key_hex")?
+        .to_string();
+    Ok(ActorRecord {
+        actor_id,
+        display_name,
+        kind,
+        role,
+        public_key_hex,
+        registered_at: v
+            .get("registered_at")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        revoked: v
+            .get("revoked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        revoked_at: v.get("revoked_at").and_then(JsonValue::as_u64),
+        revoked_reason: v
+            .get("revoked_reason")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+    })
+}
+
+pub fn appeal_record_to_json(a: &AppealRecord) -> String {
+    let res_at = a
+        .resolved_at
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"appeal_id\":{},\"appellant_id\":{},\"rationale\":{},\"filed_at\":{},\"appellant_signature_hex\":{},\"outcome\":{},\"resolver_id\":{},\"resolution_note\":{},\"resolved_at\":{},\"resolver_signature_hex\":{}}}",
+        json_str(&a.appeal_id),
+        json_str(&a.appellant_id),
+        json_str(&a.rationale),
+        a.filed_at,
+        json_str(&a.appellant_signature_hex),
+        json_str(a.outcome.as_str()),
+        json_opt_str(a.resolver_id.as_deref()),
+        json_opt_str(a.resolution_note.as_deref()),
+        res_at,
+        json_opt_str(a.resolver_signature_hex.as_deref())
+    )
+}
+
+pub fn parse_appeal_record_json(v: &JsonValue) -> Result<AppealRecord, String> {
+    Ok(AppealRecord {
+        appeal_id: v
+            .get("appeal_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing appeal_id")?
+            .to_string(),
+        appellant_id: v
+            .get("appellant_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing appellant_id")?
+            .to_string(),
+        rationale: v
+            .get("rationale")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        filed_at: v.get("filed_at").and_then(JsonValue::as_u64).unwrap_or(0),
+        appellant_signature_hex: v
+            .get("appellant_signature_hex")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        outcome: v
+            .get("outcome")
+            .and_then(JsonValue::as_str)
+            .and_then(AppealOutcome::parse)
+            .unwrap_or(AppealOutcome::Pending),
+        resolver_id: v
+            .get("resolver_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        resolution_note: v
+            .get("resolution_note")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        resolved_at: v.get("resolved_at").and_then(JsonValue::as_u64),
+        resolver_signature_hex: v
+            .get("resolver_signature_hex")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+    })
+}
+
+pub fn parse_source_anchor_json(v: &JsonValue) -> Result<SourceAnchor, String> {
+    let file = v
+        .get("file")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing anchor file")?
+        .to_string();
+    let anchor = v
+        .get("anchor")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing anchor text")?
+        .to_string();
+    Ok(SourceAnchor {
+        file,
+        anchor,
+        version: v
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        content_hash: v
+            .get("content_hash")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        note: v.get("note").and_then(JsonValue::as_str).map(String::from),
+    })
+}
+
+pub fn governance_proposal_to_json(p: &GovernanceProposal) -> String {
+    let anchors: Vec<String> = p.source_anchors.iter().map(source_anchor_to_json).collect();
+    let fids: Vec<String> = p
+        .applied_fact_ids
+        .iter()
+        .map(|f| f.get().to_string())
+        .collect();
+    let appeals: Vec<String> = p.appeals.iter().map(appeal_record_to_json).collect();
+    let rev_at = p
+        .reviewed_at
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let prior = p.prior_status_before_appeal.map(ProposalStatus::as_str);
+    format!(
+        "{{\"id\":{},\"title\":{},\"ddl\":{},\"rationale\":{},\"source_anchors\":[{}],\"author_id\":{},\"author_kind\":{},\"status\":{},\"prior_status_before_appeal\":{},\"created_at\":{},\"author_signature_hex\":{},\"reviewer_id\":{},\"review_note\":{},\"reviewed_at\":{},\"review_signature_hex\":{},\"applied_fact_ids\":[{}],\"applied_tx_hash\":{},\"appeals\":[{}]}}",
+        json_str(&p.id),
+        json_str(&p.title),
+        json_str(&p.ddl),
+        json_str(&p.rationale),
+        anchors.join(","),
+        json_str(&p.author_id),
+        json_str(p.author_kind.as_str()),
+        json_str(p.status.as_str()),
+        json_opt_str(prior),
+        p.created_at,
+        json_str(&p.author_signature_hex),
+        json_opt_str(p.reviewer_id.as_deref()),
+        json_opt_str(p.review_note.as_deref()),
+        rev_at,
+        json_opt_str(p.review_signature_hex.as_deref()),
+        fids.join(","),
+        json_opt_str(p.applied_tx_hash.as_deref()),
+        appeals.join(",")
+    )
+}
+
+pub fn parse_governance_proposal_json(v: &JsonValue) -> Result<GovernanceProposal, String> {
+    let anchors = v
+        .get("source_anchors")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| parse_source_anchor_json(x).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let applied_fact_ids = v
+        .get("applied_fact_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_u64)
+                .filter_map(FactId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+    let appeals = v
+        .get("appeals")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| parse_appeal_record_json(x).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(GovernanceProposal {
+        id: v
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing proposal id")?
+            .to_string(),
+        title: v
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        ddl: v
+            .get("ddl")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        rationale: v
+            .get("rationale")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        source_anchors: anchors,
+        author_id: v
+            .get("author_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing author_id")?
+            .to_string(),
+        author_kind: v
+            .get("author_kind")
+            .and_then(JsonValue::as_str)
+            .and_then(ActorKind::parse)
+            .unwrap_or(ActorKind::Human),
+        status: v
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .and_then(ProposalStatus::parse)
+            .unwrap_or(ProposalStatus::Draft),
+        prior_status_before_appeal: v
+            .get("prior_status_before_appeal")
+            .and_then(JsonValue::as_str)
+            .and_then(ProposalStatus::parse),
+        created_at: v.get("created_at").and_then(JsonValue::as_u64).unwrap_or(0),
+        author_signature_hex: v
+            .get("author_signature_hex")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        reviewer_id: v
+            .get("reviewer_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        review_note: v
+            .get("review_note")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        reviewed_at: v.get("reviewed_at").and_then(JsonValue::as_u64),
+        review_signature_hex: v
+            .get("review_signature_hex")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        applied_fact_ids,
+        applied_tx_hash: v
+            .get("applied_tx_hash")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        appeals,
+    })
+}
+
+pub fn signed_trust_event_to_json(e: &SignedTrustEvent) -> String {
+    format!(
+        "{{\"seq\":{},\"timestamp\":{},\"action\":{},\"actor_id\":{},\"actor_kind\":{},\"proposal_id\":{},\"summary\":{},\"payload_hash\":{},\"prev_hash\":{},\"event_hash\":{},\"public_key_hex\":{},\"signature_hex\":{}}}",
+        e.seq,
+        e.timestamp,
+        json_str(&e.action),
+        json_str(&e.actor_id),
+        json_str(e.actor_kind.as_str()),
+        json_opt_str(e.proposal_id.as_deref()),
+        json_str(&e.summary),
+        json_str(&e.payload_hash),
+        json_str(&e.prev_hash),
+        json_str(&e.event_hash),
+        json_str(&e.public_key_hex),
+        json_str(&e.signature_hex)
+    )
+}
+
+pub fn parse_signed_trust_event_json(v: &JsonValue) -> Result<SignedTrustEvent, String> {
+    Ok(SignedTrustEvent {
+        seq: v
+            .get("seq")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing seq")?,
+        timestamp: v.get("timestamp").and_then(JsonValue::as_u64).unwrap_or(0),
+        action: v
+            .get("action")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing action")?
+            .to_string(),
+        actor_id: v
+            .get("actor_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing actor_id")?
+            .to_string(),
+        actor_kind: v
+            .get("actor_kind")
+            .and_then(JsonValue::as_str)
+            .and_then(ActorKind::parse)
+            .unwrap_or(ActorKind::Human),
+        proposal_id: v
+            .get("proposal_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        summary: v
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        payload_hash: v
+            .get("payload_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        prev_hash: v
+            .get("prev_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        event_hash: v
+            .get("event_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        public_key_hex: v
+            .get("public_key_hex")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        signature_hex: v
+            .get("signature_hex")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+pub fn trust_store_to_json(s: &TrustStore) -> String {
+    let actors: Vec<String> = s.actors.values().map(actor_record_to_json).collect();
+    let props: Vec<String> = s
+        .proposals
+        .values()
+        .map(governance_proposal_to_json)
+        .collect();
+    let ledger: Vec<String> = s.ledger.iter().map(signed_trust_event_to_json).collect();
+    format!(
+        "{{\"version\":1,\"next_proposal_seq\":{},\"next_appeal_seq\":{},\"actors\":[{}],\"proposals\":[{}],\"ledger\":[{}]}}",
+        s.next_proposal_seq,
+        s.next_appeal_seq,
+        actors.join(","),
+        props.join(","),
+        ledger.join(",")
+    )
+}
+
+pub fn parse_trust_store_json(v: &JsonValue) -> Result<TrustStore, String> {
+    let mut store = TrustStore {
+        next_proposal_seq: v
+            .get("next_proposal_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        next_appeal_seq: v
+            .get("next_appeal_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        ..TrustStore::default()
+    };
+    if let Some(arr) = v.get("actors").and_then(JsonValue::as_array) {
+        for item in arr {
+            let rec = parse_actor_record_json(item)?;
+            store.actors.insert(rec.actor_id.clone(), rec);
+        }
+    }
+    if let Some(arr) = v.get("proposals").and_then(JsonValue::as_array) {
+        for item in arr {
+            let prop = parse_governance_proposal_json(item)?;
+            store.proposals.insert(prop.id.clone(), prop);
+        }
+    }
+    if let Some(arr) = v.get("ledger").and_then(JsonValue::as_array) {
+        for item in arr {
+            store.ledger.push(parse_signed_trust_event_json(item)?);
+        }
+    }
+    store.rebuild_indexes();
+    Ok(store)
+}
+
+pub fn invalid_trust_event_to_json(e: &InvalidTrustEvent) -> String {
+    format!(
+        "{{\"seq\":{},\"action\":{},\"actor_id\":{},\"reason\":{}}}",
+        e.seq,
+        json_str(&e.action),
+        json_str(&e.actor_id),
+        json_str(&e.reason)
+    )
+}
+
+pub fn trust_verification_report_to_json(r: &TrustVerificationReport) -> String {
+    let inv: Vec<String> = r
+        .invalid_events
+        .iter()
+        .map(invalid_trust_event_to_json)
+        .collect();
+    format!(
+        "{{\"valid\":{},\"checked_events\":{},\"valid_signatures\":{},\"invalid_events\":[{}],\"head_hash\":{},\"actors_count\":{},\"proposals_count\":{}}}",
+        r.valid,
+        r.checked_events,
+        r.valid_signatures,
+        inv.join(","),
+        json_str(&r.head_hash),
+        r.actors_count,
+        r.proposals_count
+    )
+}
+
+pub fn executive_projection_to_json(e: &ExecutiveProjection) -> String {
+    let recs: Vec<String> = e.recommendations.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"headline\":{},\"summary\":{},\"verdict\":{},\"confidence_score\":{:.4},\"escalation_decision\":{},\"signed_by_human_guardian\":{},\"has_active_appeal\":{},\"recommendations\":[{}]}}",
+        json_str(&e.headline),
+        json_str(&e.summary),
+        json_str(&e.verdict),
+        e.confidence_score,
+        json_str(&e.escalation_decision),
+        e.signed_by_human_guardian,
+        e.has_active_appeal,
+        recs.join(",")
+    )
+}
+
+pub fn governance_lineage_to_json(g: &GovernanceLineage) -> String {
+    format!(
+        "{{\"proposal_id\":{},\"title\":{},\"status\":{},\"author_id\":{},\"author_kind\":{},\"reviewer_id\":{},\"review_note\":{},\"appeals_count\":{},\"active_appeal\":{},\"contested\":{}}}",
+        json_str(&g.proposal_id),
+        json_str(&g.title),
+        json_str(&g.status),
+        json_str(&g.author_id),
+        json_str(&g.author_kind),
+        json_opt_str(g.reviewer_id.as_deref()),
+        json_opt_str(g.review_note.as_deref()),
+        g.appeals_count,
+        g.active_appeal,
+        g.contested
+    )
+}
+
+pub fn manager_projection_to_json(m: &ManagerProjection) -> String {
+    let rej: Vec<String> = m
+        .rejected_alternatives
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    let fixes: Vec<String> = m
+        .counterfactual_fixes
+        .iter()
+        .map(why_not_suggestion_to_json)
+        .collect();
+    let gov = m
+        .governance
+        .as_ref()
+        .map(governance_lineage_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"root_trigger\":{},\"derived_by_rule\":{},\"failed_rule\":{},\"failed_contract\":{},\"rollback_reason\":{},\"rejected_alternatives\":[{}],\"counterfactual_fixes\":[{}],\"governance\":{},\"operational_summary\":{}}}",
+        json_opt_str(m.root_trigger.as_deref()),
+        json_opt_str(m.derived_by_rule.as_deref()),
+        json_opt_str(m.failed_rule.as_deref()),
+        json_opt_str(m.failed_contract.as_deref()),
+        json_opt_str(m.rollback_reason.as_deref()),
+        rej.join(","),
+        fixes.join(","),
+        gov,
+        json_str(&m.operational_summary)
+    )
+}
+
+pub fn analyst_projection_to_json(a: &AnalystProjection) -> String {
+    let temp = a
+        .temporal
+        .as_ref()
+        .map(temporal_meta_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    let trees: Vec<String> = a.derivation_trees.iter().map(derivation_to_json).collect();
+    let rows: Vec<String> = a.matched_rows.iter().map(|s| json_str(s)).collect();
+    let trace: Vec<String> = a.execution_trace.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"confidence_score\":{:.4},\"ci_low\":{:.4},\"ci_high\":{:.4},\"confidence_factors\":{},\"confidence_source\":{},\"temporal\":{},\"derivation_trees\":[{}],\"matched_rows\":[{}],\"execution_trace\":[{}]}}",
+        a.confidence_score,
+        a.ci_low,
+        a.ci_high,
+        confidence_factors_to_json(&a.confidence_factors),
+        json_opt_str(a.confidence_source.as_deref()),
+        temp,
+        trees.join(","),
+        rows.join(","),
+        trace.join(",")
+    )
+}
+
+pub fn evidence_fact_item_to_json(f: &EvidenceFactItem) -> String {
+    format!(
+        "{{\"fact_id\":{},\"relation\":{},\"fact_text\":{},\"epistemic_status\":{},\"is_applicable_claim\":{},\"proposal_id\":{}}}",
+        f.fact_id,
+        json_str(&f.relation),
+        json_str(&f.fact_text),
+        json_str(&f.epistemic_status),
+        f.is_applicable_claim,
+        json_opt_str(f.proposal_id.as_deref())
+    )
+}
+
+pub fn evidence_projection_to_json(e: &EvidenceProjection) -> String {
+    let facts: Vec<String> = e
+        .supporting_facts
+        .iter()
+        .map(evidence_fact_item_to_json)
+        .collect();
+    let anchors: Vec<String> = e.source_anchors.iter().map(source_anchor_to_json).collect();
+    let rats: Vec<String> = e.review_rationales.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"supporting_facts\":[{}],\"source_anchors\":[{}],\"epistemic_warning\":{},\"review_rationales\":[{}]}}",
+        facts.join(","),
+        anchors.join(","),
+        json_opt_str(e.epistemic_warning.as_deref()),
+        rats.join(",")
+    )
+}
+
+pub fn auditor_projection_to_json(a: &AuditorProjection) -> String {
+    let fdig: Vec<String> = a
+        .supporting_fact_digests
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    let evs: Vec<String> = a
+        .related_trust_events
+        .iter()
+        .map(signed_trust_event_to_json)
+        .collect();
+    format!(
+        "{{\"bundle_version\":{},\"target_kind\":{},\"target_summary\":{},\"verdict\":{},\"tx_hash\":{},\"trust_ledger_head_hash\":{},\"trust_ledger_valid\":{},\"checked_signatures\":{},\"ed25519_all_valid\":{},\"supporting_fact_digests\":[{}],\"related_trust_events\":[{}],\"bundle_sha256\":{},\"bundle_signer_id\":{},\"bundle_signer_pubkey_hex\":{},\"bundle_signature_hex\":{},\"markdown_report\":{}}}",
+        json_str(&a.bundle_version),
+        json_str(&a.target_kind),
+        json_str(&a.target_summary),
+        json_str(&a.verdict),
+        json_opt_str(a.tx_hash.as_deref()),
+        json_str(&a.trust_ledger_head_hash),
+        a.trust_ledger_valid,
+        a.checked_signatures,
+        a.ed25519_all_valid,
+        fdig.join(","),
+        evs.join(","),
+        json_str(&a.bundle_sha256),
+        json_opt_str(a.bundle_signer_id.as_deref()),
+        json_opt_str(a.bundle_signer_pubkey_hex.as_deref()),
+        json_opt_str(a.bundle_signature_hex.as_deref()),
+        json_str(&a.markdown_report)
+    )
+}
+
+pub fn provenance_levels_report_to_json(r: &ProvenanceLevelsReport) -> String {
+    let exec = r
+        .executive
+        .as_ref()
+        .map(executive_projection_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    let mgr = r
+        .manager
+        .as_ref()
+        .map(manager_projection_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    let ana = r
+        .analyst
+        .as_ref()
+        .map(analyst_projection_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    let evi = r
+        .evidence
+        .as_ref()
+        .map(evidence_projection_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    let aud = r
+        .auditor
+        .as_ref()
+        .map(auditor_projection_to_json)
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"target_kind\":{},\"target_summary\":{},\"locale\":{},\"verdict\":{},\"executive\":{},\"manager\":{},\"analyst\":{},\"evidence\":{},\"auditor\":{}}}",
+        json_str(&r.target_kind),
+        json_str(&r.target_summary),
+        json_str(&r.locale),
+        json_str(&r.verdict),
+        exec,
+        mgr,
+        ana,
+        evi,
+        aud
+    )
+}
+
+pub fn auditor_bundle_check_to_json(c: &AuditorBundleCheck) -> String {
+    let sig_valid = match c.bundle_signature_valid {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    let errs: Vec<String> = c.errors.iter().map(|s| json_str(s)).collect();
+    format!(
+        "{{\"valid\":{},\"bundle_sha256_valid\":{},\"bundle_signature_present\":{},\"bundle_signature_valid\":{},\"checked_events\":{},\"valid_event_signatures\":{},\"errors\":[{}]}}",
+        c.valid,
+        c.bundle_sha256_valid,
+        c.bundle_signature_present,
+        sig_valid,
+        c.checked_events,
+        c.valid_event_signatures,
+        errs.join(",")
     )
 }

@@ -368,9 +368,12 @@ impl WorkspaceManager {
                         }
                     };
 
-                    let Some((net, ddl, effective_rev)) = loaded else {
+                    let Some((mut net, ddl, effective_rev)) = loaded else {
                         continue;
                     };
+                    if let Ok(Some(trust_store)) = disk.load_trust(&meta.id) {
+                        net.set_trust_store(trust_store);
+                    }
 
                     let mut journal = disk.read_journal(&meta.id).unwrap_or_default();
                     if journal.len() > JOURNAL_COMPACT_THRESHOLD {
@@ -688,6 +691,7 @@ impl WorkspaceManager {
         )?;
         if let Some(ref disk) = self.store {
             disk.save_branch_snapshot(id, &active_branch, &snap)?;
+            disk.save_trust(id, staged_network.trust())?;
         }
 
         let ws = self.workspaces.get_mut(id).unwrap();
@@ -718,6 +722,35 @@ impl WorkspaceManager {
             let _ = disk.save_branches_meta(id, &bf);
         }
         Ok(new_rev)
+    }
+
+    /// Commits a Stage 11 trust/governance mutation with explicit cryptographic actor attribution
+    /// on the workspace `JournalEntry` and atomic `trust.json` persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_trust_mutation(
+        &mut self,
+        id: &str,
+        staged_network: Network,
+        op: &str,
+        summary: impl Into<String>,
+        actor_id: Option<String>,
+        actor_kind: Option<String>,
+        public_key_hex: Option<String>,
+        signature_hex: Option<String>,
+    ) -> AbrialResult<u64> {
+        let rev = self.commit_staged_mutation(id, staged_network, op, summary, 1, 0)?;
+        if let Some(ws) = self.workspaces.get_mut(id) {
+            if let Some(last) = ws.journal.last_mut() {
+                last.actor_id = actor_id;
+                last.actor_kind = actor_kind;
+                last.public_key_hex = public_key_hex;
+                last.signature_hex = signature_hex;
+            }
+            if let Some(ref disk) = self.store {
+                let _ = disk.compact_journal(id, &ws.journal);
+            }
+        }
+        Ok(rev)
     }
 
     /// Records an already-applied mutation into session undo history, audit journal, and disk snapshot.

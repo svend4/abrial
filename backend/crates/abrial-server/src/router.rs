@@ -466,6 +466,39 @@ fn handle_api_v1(
             crate::stage10::handle_matrix_graph_compare(req, id, state)
         }
 
+        // Stage 11: Cryptographic Trust (Ed25519 + Human vs Machine) & 5-Level Audience Provenance
+        ("GET", ["kb", id, "trust", "actors"]) => {
+            crate::stage11::handle_list_trust_actors(id, state)
+        }
+        ("POST", ["kb", id, "trust", "actors"]) => {
+            crate::stage11::handle_register_trust_actor(req, id, state)
+        }
+        ("POST", ["kb", id, "trust", "actors", actor_id, "revoke"]) => {
+            crate::stage11::handle_revoke_trust_actor(req, id, actor_id, state)
+        }
+        ("GET", ["kb", id, "trust", "proposals"]) => {
+            crate::stage11::handle_list_trust_proposals(req, id, state)
+        }
+        ("POST", ["kb", id, "trust", "proposals"]) => {
+            crate::stage11::handle_submit_trust_proposal(req, id, state)
+        }
+        ("POST", ["kb", id, "trust", "proposals", pid, "review"]) => {
+            crate::stage11::handle_review_trust_proposal(req, id, pid, state)
+        }
+        ("POST", ["kb", id, "trust", "proposals", pid, "appeal"]) => {
+            crate::stage11::handle_file_trust_appeal(req, id, pid, state)
+        }
+        ("POST", ["kb", id, "trust", "proposals", pid, "appeal", "resolve"]) => {
+            crate::stage11::handle_resolve_trust_appeal(req, id, pid, state)
+        }
+        ("GET", ["kb", id, "trust", "audit"]) => crate::stage11::handle_trust_audit(req, id, state),
+        ("POST", ["kb", id, "trust", "demo-seed"]) => {
+            crate::stage11::handle_trust_demo_seed(req, id, state)
+        }
+        ("POST", ["kb", id, "provenance", "levels"]) => {
+            crate::stage11::handle_provenance_levels(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }
@@ -2187,6 +2220,21 @@ pub(crate) fn map_abrial_error(err: AbrialError) -> HttpResponse {
             "HOLDING_ASPECT_PROTECTED",
             &err.to_string(),
         ),
+        AbrialError::TrustViolation { code, message } => {
+            let (status, reason) = match code.as_str() {
+                "ACTOR_NOT_FOUND" | "PROPOSAL_NOT_FOUND" => (404, "Not Found"),
+                "ACTOR_ALREADY_EXISTS" | "INVALID_PROPOSAL_STATE" | "NO_PENDING_APPEAL" => {
+                    (409, "Conflict")
+                }
+                "INVALID_ACTOR_ID"
+                | "INVALID_PUBLIC_KEY"
+                | "INVALID_SIGNING_SEED"
+                | "EMPTY_PROPOSAL_DDL"
+                | "EMPTY_APPEAL_RATIONALE" => (400, "Bad Request"),
+                _ => (403, "Forbidden"),
+            };
+            HttpResponse::error_json(status, reason, &code, &message)
+        }
         AbrialError::ImmutableNucleo(_)
         | AbrialError::UniqViolation { .. }
         | AbrialError::KeyViolation { .. }

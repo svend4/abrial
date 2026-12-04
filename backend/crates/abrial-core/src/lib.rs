@@ -3,8 +3,10 @@ pub mod analysis;
 pub mod crdt;
 pub mod custom_prim;
 pub mod ddl;
+pub mod ed25519;
 pub mod error;
 pub mod explain;
+pub mod explain_levels;
 pub mod graph;
 pub mod ids;
 pub mod json;
@@ -21,6 +23,7 @@ pub mod schema;
 pub mod sha256;
 pub mod storage;
 pub mod temporal;
+pub mod trust;
 pub mod tx;
 pub mod ukif;
 pub mod views;
@@ -36,8 +39,19 @@ pub use ddl::{
     export_ddl, export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_query_atom,
     ExportScope, LoadReport,
 };
+pub use ed25519::{
+    bytes_to_hex, hex_to_bytes_32, hex_to_bytes_64, sha512_bytes, sha512_hex,
+    validate_public_key_bytes, validate_public_key_hex, verify_signature, verify_signature_hex,
+    Ed25519Keypair,
+};
 pub use error::{AbrialError, AbrialResult};
 pub use explain::{ExplainClausePlan, ExplainStep, QueryPlan};
+pub use explain_levels::{
+    compute_auditor_bundle_sha256, verify_auditor_bundle_json, AnalystProjection, AudienceLevel,
+    AuditorBundleCheck, AuditorProjection, EvidenceFactItem, EvidenceProjection,
+    ExecutiveProjection, GovernanceLineage, ManagerProjection, ProvenanceLevelsReport,
+    ProvenanceLevelsRequest,
+};
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 pub use json::{parse_json, JsonValue};
@@ -71,6 +85,12 @@ pub use sha256::{sha256_bytes, sha256_hex};
 pub use storage::{AspectInput, Network, NetworkStats};
 pub use temporal::{
     LtlFormula, LtlReport, LtlStepEval, PastNotPresentReport, SweepReport, TemporalMeta,
+};
+pub use trust::{
+    canonical_trust_message, compute_trust_event_hash, verify_trust_store, ActorKind, ActorRecord,
+    AppealOutcome, AppealRecord, AuditLedgerFilter, GovernanceProposal, InvalidTrustEvent,
+    ProposalStatus, SignedTrustEvent, SigningProof, TrustRole, TrustStore, TrustVerificationReport,
+    TRUST_GENESIS_HASH,
 };
 pub use tx::{Savepoint, TxTraceEvent};
 pub use ukif::{export_ukif, import_ukif, UkifImportReport};

@@ -19,6 +19,7 @@ import KnowledgeGraph from './components/KnowledgeGraph';
 import MacroStudio from './components/MacroStudio';
 import MatrixGraphWorkbench from './components/MatrixGraphWorkbench';
 import SemanticSearch from './components/SemanticSearch';
+import TrustGovernanceWorkbench from './components/TrustGovernanceWorkbench';
 import WorkspaceOverview from './components/WorkspaceOverview';
 
 const BUILTIN_PRESETS = [
@@ -298,6 +299,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/matrix-graph" className={({ isActive }) => (isActive ? 'active' : '')}>
           Matrix ↔ Graph
         </NavLink>
+        <NavLink to="/trust" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Trust &amp; Provenance
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -468,6 +472,16 @@ export const AppShell: React.FC = () => {
                 kbId={selectedKbId}
                 currentRevision={activeWorkspace?.revision}
                 refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/trust"
+            element={
+              <TrustGovernanceWorkbench
+                kbId={selectedKbId}
+                revision={activeWorkspace?.revision}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
             }

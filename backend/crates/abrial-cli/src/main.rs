@@ -3,13 +3,16 @@ mod lsp;
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
-    analysis_report_to_json, coverage_denominator_to_json, impact_report_to_json, json_str,
-    load_report_to_json, matrix_verify_report_to_json, query_plan_to_json, query_result_to_json,
-    stats_to_json, test_suite_report_to_json, ukif_import_report_to_json,
+    analysis_report_to_json, auditor_bundle_check_to_json, coverage_denominator_to_json,
+    impact_report_to_json, json_str, load_report_to_json, matrix_verify_report_to_json,
+    provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, stats_to_json,
+    test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, DerivationNode,
-    MatrixGraphFilter, Network, NucleoConfig, QueryOptions,
+    export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
+    verify_auditor_bundle_json, verify_signature_hex, AudienceLevel, DerivationNode,
+    Ed25519Keypair, FactId, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest,
+    QueryOptions,
 };
 use std::collections::HashMap;
 use std::env;
@@ -48,6 +51,16 @@ COMMANDS:
       Import and verify a UKIF v1.0 JSON file (optionally exporting canonical .AB DDL).
   matrix check <file.ab> [--row-class=Cls] [--col-class=Cls] [--no-derived] [--json]
       Verify Graph-Matrix reversibility (edges<->cells), anchor uniqueness, paths, and denominators.
+  trust keygen [--passphrase=actor:secret] [--seed-hex=<hex>] [--json]
+      Generate or derive an RFC 8032 Ed25519 keypair.
+  trust sign --seed-hex=<hex> --message=<text> [--json]
+      Sign a message with an Ed25519 private seed (RFC 8032).
+  trust verify --pubkey=<hex> --message=<text> --sig=<hex> [--json]
+      Verify an Ed25519 signature over a message.
+  trust verify-bundle <bundle.json> [--json]
+      Verify SHA-256 integrity and every Ed25519 signature of an exported Auditor bundle.
+  explain-levels <file.ab> [--fact-id=<n> | --query=<expr> | --why-not=<expr>] [--event] [--level=all|executive|manager|analyst|evidence|auditor] [--locale=ru|en] [--run-rules] [--json]
+      Generate 5-Level Audience-Projected Provenance (Executive -> Auditor) offline.
   lsp
       Start a JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio for .AB files.
   macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
@@ -253,6 +266,69 @@ fn main() -> ExitCode {
                     row_flag,
                     col_flag,
                     !has_flag("--no-derived"),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "trust" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            match rest.first().map(String::as_str) {
+                Some("keygen") => cmd_trust_keygen(
+                    get_flag("--passphrase="),
+                    get_flag("--seed-hex="),
+                    has_flag("--json"),
+                ),
+                Some("sign") => cmd_trust_sign(
+                    get_flag("--seed-hex="),
+                    get_flag("--message="),
+                    has_flag("--json"),
+                ),
+                Some("verify") => cmd_trust_verify(
+                    get_flag("--pubkey="),
+                    get_flag("--message="),
+                    get_flag("--sig="),
+                    has_flag("--json"),
+                ),
+                Some("verify-bundle") => {
+                    if rest.len() != 2 {
+                        Err("usage: abrial trust verify-bundle <bundle.json> [--json]".to_string())
+                    } else {
+                        cmd_trust_verify_bundle(PathBuf::from(&rest[1]), has_flag("--json"))
+                    }
+                }
+                _ => Err(
+                    "usage: abrial trust <keygen|sign|verify|verify-bundle> [options]".to_string(),
+                ),
+            }
+        }
+        "explain-levels" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 1 {
+                Err(
+                    "usage: abrial explain-levels <file.ab> [--fact-id=N | --query=EXPR | --why-not=EXPR] [--event] [--level=all] [--locale=ru|en] [--run-rules] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_explain_levels(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    get_flag("--fact-id="),
+                    get_flag("--query="),
+                    get_flag("--why-not="),
+                    has_flag("--event"),
+                    get_flag("--level="),
+                    get_flag("--locale=").unwrap_or_else(|| "ru".to_string()),
+                    has_flag("--run-rules"),
                     has_flag("--json"),
                 )
             }
@@ -1086,4 +1162,194 @@ fn cmd_matrix_check(
             verify.errors.len()
         ))
     }
+}
+
+fn cmd_trust_keygen(
+    passphrase: Option<String>,
+    seed_hex: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let kp = if let Some(seed) = seed_hex {
+        Ed25519Keypair::from_seed_hex(&seed)?
+    } else if let Some(pass) = passphrase {
+        let (actor, secret) = pass.split_once(':').unwrap_or(("actor", pass.as_str()));
+        Ed25519Keypair::from_passphrase(actor, secret)
+    } else {
+        Ed25519Keypair::generate()
+    };
+    if json {
+        println!(
+            "{{\"algorithm\":\"Ed25519-RFC8032\",\"public_key_hex\":{},\"seed_hex\":{}}}",
+            json_str(&kp.public_key_hex()),
+            json_str(&kp.seed_hex())
+        );
+    } else {
+        println!("Ed25519 (RFC 8032) Keypair:");
+        println!("  public_key_hex: {}", kp.public_key_hex());
+        println!("  seed_hex:       {}", kp.seed_hex());
+    }
+    Ok(())
+}
+
+fn cmd_trust_sign(
+    seed_hex: Option<String>,
+    message: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let seed = seed_hex.ok_or("missing --seed-hex=<64-hex-chars>")?;
+    let msg = message.ok_or("missing --message=<text>")?;
+    let kp = Ed25519Keypair::from_seed_hex(&seed)?;
+    let sig = kp.sign_hex(msg.as_bytes());
+    if json {
+        println!(
+            "{{\"public_key_hex\":{},\"signature_hex\":{}}}",
+            json_str(&kp.public_key_hex()),
+            json_str(&sig)
+        );
+    } else {
+        println!("public_key_hex: {}", kp.public_key_hex());
+        println!("signature_hex:  {sig}");
+    }
+    Ok(())
+}
+
+fn cmd_trust_verify(
+    pubkey: Option<String>,
+    message: Option<String>,
+    sig: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let pk = pubkey.ok_or("missing --pubkey=<64-hex-chars>")?;
+    let msg = message.ok_or("missing --message=<text>")?;
+    let sig_hex = sig.ok_or("missing --sig=<128-hex-chars>")?;
+    let res = verify_signature_hex(&pk, msg.as_bytes(), &sig_hex);
+    if json {
+        match &res {
+            Ok(()) => println!("{{\"valid\":true}}"),
+            Err(e) => println!("{{\"valid\":false,\"error\":{}}}", json_str(e)),
+        }
+    } else {
+        match &res {
+            Ok(()) => println!("Ed25519 verification: VALID"),
+            Err(e) => println!("Ed25519 verification: INVALID ({e})"),
+        }
+    }
+    res
+}
+
+fn cmd_trust_verify_bundle(file: PathBuf, json: bool) -> Result<(), String> {
+    let raw = fs::read_to_string(&file)
+        .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+    let parsed = parse_json(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let check = verify_auditor_bundle_json(&parsed);
+    if json {
+        println!("{}", auditor_bundle_check_to_json(&check));
+    } else {
+        println!(
+            "Auditor bundle '{}' verification: {}",
+            file.display(),
+            if check.valid { "VALID" } else { "INVALID" }
+        );
+        println!(
+            "  bundle_sha256_valid={} events_checked={} valid_event_sigs={} bundle_sig_valid={:?}",
+            check.bundle_sha256_valid,
+            check.checked_events,
+            check.valid_event_signatures,
+            check.bundle_signature_valid
+        );
+        for err in &check.errors {
+            println!("  [ERR] {err}");
+        }
+    }
+    if check.valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "Auditor bundle verification failed ({} error(s))",
+            check.errors.len()
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_explain_levels(
+    config: NucleoConfig,
+    file: PathBuf,
+    fact_id: Option<String>,
+    query: Option<String>,
+    why_not: Option<String>,
+    is_event: bool,
+    level: Option<String>,
+    locale: String,
+    run_rules: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, run_rules)?;
+    let fid = match fact_id {
+        Some(s) => {
+            let n = s
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --fact-id '{s}'"))?;
+            Some(FactId::new(n).ok_or("fact_id must be > 0")?)
+        }
+        None => None,
+    };
+    let parsed_level = match level.as_deref() {
+        None | Some("all") | Some("") => None,
+        Some(raw) => Some(AudienceLevel::parse(raw).ok_or_else(|| {
+            format!("unknown --level '{raw}' (executive|manager|analyst|evidence|auditor|all)")
+        })?),
+    };
+    let rep = net
+        .project_provenance_levels(&ProvenanceLevelsRequest {
+            fact_id: fid,
+            query,
+            why_not_expr: why_not,
+            is_event,
+            level: parsed_level,
+            locale,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", provenance_levels_report_to_json(&rep));
+    } else {
+        println!(
+            "5-Level Provenance ({}) — Verdict: {}",
+            rep.target_summary, rep.verdict
+        );
+        if let Some(ref e) = rep.executive {
+            println!(
+                "[1. Executive] {} (conf {:.0}%, {})",
+                e.summary,
+                e.confidence_score * 100.0,
+                e.escalation_decision
+            );
+        }
+        if let Some(ref m) = rep.manager {
+            println!("[2. Manager]   {}", m.operational_summary);
+        }
+        if let Some(ref a) = rep.analyst {
+            println!(
+                "[3. Analyst]   rows={} traces={} trees={}",
+                a.matched_rows.len(),
+                a.execution_trace.len(),
+                a.derivation_trees.len()
+            );
+        }
+        if let Some(ref ev) = rep.evidence {
+            println!(
+                "[4. Evidence]  facts={} anchors={}",
+                ev.supporting_facts.len(),
+                ev.source_anchors.len()
+            );
+        }
+        if let Some(ref aud) = rep.auditor {
+            println!(
+                "[5. Auditor]   sha256={} ledger_valid={} sigs={}",
+                aud.bundle_sha256, aud.trust_ledger_valid, aud.checked_signatures
+            );
+        }
+    }
+    Ok(())
 }
