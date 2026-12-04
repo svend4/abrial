@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   abrialApi,
   ApiError,
   DerivationNode,
   QueryResult,
 } from '../api/client';
+import {
+  extractHighlightFromDerivation,
+  extractHighlightFromResult,
+} from '../utils/provenance';
 
 interface SemanticSearchProps {
   kbId: string;
@@ -69,6 +74,7 @@ const ProvenanceTree: React.FC<ProvenanceTreeProps> = ({ node, depth = 0 }) => {
 };
 
 const SemanticSearch: React.FC<SemanticSearchProps> = ({ kbId, preset }) => {
+  const navigate = useNavigate();
   const suggestions = PRESET_QUERIES[preset] ?? ['ISA(Sub, Super)'];
 
   const [queryExpr, setQueryExpr] = useState(suggestions[0] ?? '');
@@ -224,19 +230,34 @@ const SemanticSearch: React.FC<SemanticSearchProps> = ({ kbId, preset }) => {
             <span>
               Relation: <code>{result.relation}</code>
             </span>
-            {result.columns.length === 0 ? (
-              <span
-                className={
-                  result.rows.length > 0 ? 'truth-badge truth-true' : 'truth-badge truth-false'
-                }
-              >
-                {result.rows.length > 0 ? 'TRUE (ground match)' : 'FALSE (no derivation)'}
-              </span>
-            ) : (
-              <span className="result-count">
-                {result.rows.length} {result.rows.length === 1 ? 'result' : 'results'}
-              </span>
-            )}
+            <div className="pill-actions">
+              {result.rows.some((r) => r.trace !== null) && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() =>
+                    navigate('/graph', {
+                      state: { highlight: extractHighlightFromResult(queryExpr, result) },
+                    })
+                  }
+                >
+                  Highlight All on Graph
+                </button>
+              )}
+              {result.columns.length === 0 ? (
+                <span
+                  className={
+                    result.rows.length > 0 ? 'truth-badge truth-true' : 'truth-badge truth-false'
+                  }
+                >
+                  {result.rows.length > 0 ? 'TRUE (ground match)' : 'FALSE (no derivation)'}
+                </span>
+              ) : (
+                <span className="result-count">
+                  {result.rows.length} {result.rows.length === 1 ? 'result' : 'results'}
+                </span>
+              )}
+            </div>
           </div>
 
           {result.columns.length === 0 ? (
@@ -279,13 +300,31 @@ const SemanticSearch: React.FC<SemanticSearchProps> = ({ kbId, preset }) => {
                         ))}
                         <td>
                           {row.trace ? (
-                            <button
-                              type="button"
-                              className="btn-ghost"
-                              onClick={() => toggleRowTrace(idx)}
-                            >
-                              {expandedRows[idx] ? 'Hide Derivation' : 'Show Derivation'}
-                            </button>
+                            <div className="pill-actions">
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                onClick={() => toggleRowTrace(idx)}
+                              >
+                                {expandedRows[idx] ? 'Hide Derivation' : 'Show Derivation'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                onClick={() =>
+                                  navigate('/graph', {
+                                    state: {
+                                      highlight: extractHighlightFromDerivation(
+                                        row.trace?.atom ?? queryExpr,
+                                        row.trace,
+                                      ),
+                                    },
+                                  })
+                                }
+                              >
+                                Highlight on Graph
+                              </button>
+                            </div>
                           ) : (
                             <span className="muted">Trace off</span>
                           )}

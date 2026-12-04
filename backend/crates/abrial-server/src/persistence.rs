@@ -5,6 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Maximum number of immutable revision `.ab` snapshots retained per workspace.
+pub const MAX_SAVED_REVISIONS: usize = 100;
+
 /// Current UTC Unix timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -206,6 +209,53 @@ impl DiskStore {
             return Ok(String::new());
         }
         Ok(fs::read_to_string(path)?)
+    }
+
+    pub fn save_revision_snapshot(&self, kb_id: &str, rev: u64, ddl: &str) -> AbrialResult<()> {
+        let rev_dir = self.safe_workspace_dir(kb_id)?.join("revisions");
+        fs::create_dir_all(&rev_dir)?;
+        let path = rev_dir.join(format!("rev-{rev}.ab"));
+        atomic_write(&path, ddl.as_bytes())?;
+
+        // Prune oldest revision files if over MAX_SAVED_REVISIONS.
+        let revs = self.list_revisions(kb_id)?;
+        if revs.len() > MAX_SAVED_REVISIONS {
+            for old_rev in &revs[..revs.len() - MAX_SAVED_REVISIONS] {
+                let _ = fs::remove_file(rev_dir.join(format!("rev-{old_rev}.ab")));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_revision_snapshot(&self, kb_id: &str, rev: u64) -> AbrialResult<Option<String>> {
+        let path = self
+            .safe_workspace_dir(kb_id)?
+            .join("revisions")
+            .join(format!("rev-{rev}.ab"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(fs::read_to_string(path)?))
+    }
+
+    pub fn list_revisions(&self, kb_id: &str) -> AbrialResult<Vec<u64>> {
+        let rev_dir = self.safe_workspace_dir(kb_id)?.join("revisions");
+        if !rev_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut revs = Vec::new();
+        for entry in fs::read_dir(rev_dir)? {
+            let Ok(entry) = entry else { continue };
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if let Some(num_str) = name.strip_prefix("rev-").and_then(|s| s.strip_suffix(".ab")) {
+                if let Ok(r) = num_str.parse::<u64>() {
+                    revs.push(r);
+                }
+            }
+        }
+        revs.sort_unstable();
+        Ok(revs)
     }
 
     pub fn append_journal(&self, kb_id: &str, entry: &JournalEntry) -> AbrialResult<()> {

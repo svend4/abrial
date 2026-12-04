@@ -587,10 +587,22 @@ pub fn graph_edge_to_json(e: &GraphEdge) -> String {
 pub fn graph_payload_to_json(g: &GraphPayload) -> String {
     let nodes: Vec<String> = g.nodes.iter().map(graph_node_to_json).collect();
     let edges: Vec<String> = g.edges.iter().map(graph_edge_to_json).collect();
+    let focus = match g.focus_object_id {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let hops = match g.hops {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\"mode\":{},\"truncated\":{},\"nodes\":[{}],\"edges\":[{}]}}",
+        "{{\"mode\":{},\"truncated\":{},\"total_nodes\":{},\"total_edges\":{},\"focus_object_id\":{},\"hops\":{},\"nodes\":[{}],\"edges\":[{}]}}",
         json_str(&g.mode),
         g.truncated,
+        g.total_nodes,
+        g.total_edges,
+        focus,
+        hops,
         nodes.join(","),
         edges.join(",")
     )
@@ -603,10 +615,21 @@ pub fn derivation_to_json(node: &DerivationNode) -> String {
         .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
         .collect();
     let children: Vec<String> = node.children.iter().map(derivation_to_json).collect();
+    let fid = match node.fact_id {
+        Some(f) => f.get().to_string(),
+        None => "null".to_string(),
+    };
+    let oids: Vec<String> = node
+        .object_ids
+        .iter()
+        .map(|o| o.get().to_string())
+        .collect();
     format!(
-        "{{\"atom\":{},\"kind\":{},\"bindings\":{{{}}},\"children\":[{}]}}",
+        "{{\"atom\":{},\"kind\":{},\"fact_id\":{},\"object_ids\":[{}],\"bindings\":{{{}}},\"children\":[{}]}}",
         json_str(&node.atom),
         json_str(&node.kind),
+        fid,
+        oids.join(","),
         bindings.join(","),
         children.join(",")
     )

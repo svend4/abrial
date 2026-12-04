@@ -147,6 +147,32 @@ impl Network {
         }
     }
 
+    /// Returns Abrial v3.0 metadata annotations (`NICKNAME` / `COMMENT`) stored in the network.
+    pub fn v3_metadata(&self) -> Vec<(String, String, String)> {
+        let nuc = self.nucleo();
+        let mut out = Vec::new();
+        for (rel_name, rel_opt) in [
+            ("NICKNAME", nuc.rel_nickname),
+            ("COMMENT", nuc.rel_comment),
+        ] {
+            let Some(lid) = rel_opt else { continue };
+            for fid in self.facts_of_link(lid) {
+                let Some(f) = self.fact(fid) else { continue };
+                if f.is_nucleo || f.args.len() < 2 {
+                    continue;
+                }
+                let target = self.display_object(f.args[0]);
+                let text = self
+                    .object(f.args[1])
+                    .and_then(|o| o.value.as_ref())
+                    .map(|v| v.to_abrial_string())
+                    .unwrap_or_else(|| self.display_object(f.args[1]));
+                out.push((rel_name.to_string(), target, text));
+            }
+        }
+        out
+    }
+
     // -------------------------------------------------------------------------
     // ID Allocation & Bootstrap helpers
     // -------------------------------------------------------------------------

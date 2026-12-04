@@ -280,7 +280,11 @@ describe('Abrial Frontend UI', () => {
       });
     });
 
-    render(<SemanticSearch kbId="family" preset="family" />);
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <SemanticSearch kbId="family" preset="family" />
+      </MemoryRouter>,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Run Query' }));
 
@@ -460,7 +464,11 @@ describe('Abrial Frontend UI', () => {
       return jsonResponse({ error: { code: 'NOT_FOUND', message: 'not mocked' } }, 404);
     });
 
-    const { container } = render(<KnowledgeGraph kbId="supply" />);
+    const { container } = render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <KnowledgeGraph kbId="supply" />
+      </MemoryRouter>,
+    );
 
     expect(await screen.findByText(/2 nodes · 1 edges/)).toBeInTheDocument();
     await waitFor(() => {
@@ -672,5 +680,242 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Last' }));
     expect(screen.getByText('Step 4 / 4')).toBeInTheDocument();
+  });
+
+  it('supports LIST MOVE reordering, Ego-Graph focus, and VR path highlighting in KnowledgeGraph', async () => {
+    const requestedUrls: string[] = [];
+    let moveBody: Record<string, unknown> | null = null;
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/list/move') && init?.method === 'POST') {
+        moveBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({
+          ok: true,
+          revision: 2,
+          workspace: sampleWorkspaces.knowledge_bases[0],
+        });
+      }
+      if (url.includes('/query') && init?.method === 'POST') {
+        return jsonResponse({
+          relation: 'Contains',
+          columns: ['T'],
+          rows: [
+            {
+              bindings: { T: 'T2' },
+              values: {},
+              trace: {
+                atom: 'Contains(Mix, T2)',
+                kind: 'REAL',
+                fact_id: 11,
+                object_ids: [50, 52],
+                bindings: {},
+                children: [],
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/graph?')) {
+        return jsonResponse({
+          mode: 'data',
+          truncated: false,
+          total_nodes: 3,
+          total_edges: 2,
+          focus_object_id: url.includes('focus=50') ? 50 : null,
+          hops: url.includes('focus=50') ? 1 : null,
+          nodes: [
+            {
+              id: 'obj:50',
+              object_id: 50,
+              kind: 'object',
+              label: 'Mix',
+              class_name: 'Playlist',
+              categ: 'ITEM',
+              is_nucleo: false,
+            },
+          ],
+          edges: [],
+        });
+      }
+      if (url.includes('/nav/50')) {
+        return jsonResponse({
+          object_id: 50,
+          display: 'Mix',
+          class_name: 'Playlist',
+          is_nucleo: false,
+          aspects: [
+            {
+              summary: {
+                link_id: 30,
+                link_name: 'Contains',
+                aspect_idx: 0,
+                aspect_name: 'Pl',
+                aspect_type: 'LIST',
+                count: 2,
+              },
+              facts: [
+                {
+                  id: 10,
+                  link_id: 30,
+                  relation: 'Contains',
+                  arity: 2,
+                  args: [
+                    { aspect: 'Pl', object_id: 50, display: 'Mix', class_name: 'Playlist' },
+                    { aspect: 'Item', object_id: 51, display: 'T1', class_name: 'Track' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                },
+                {
+                  id: 11,
+                  link_id: 30,
+                  relation: 'Contains',
+                  arity: 2,
+                  args: [
+                    { aspect: 'Pl', object_id: 50, display: 'Mix', class_name: 'Playlist' },
+                    { aspect: 'Item', object_id: 52, display: 'T2', class_name: 'Track' },
+                  ],
+                  is_nucleo: false,
+                  is_event: false,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse(sampleWorkspaceDetail);
+    });
+
+    const { container } = render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <KnowledgeGraph kbId="playlist" onWorkspaceMutated={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('circle')).not.toBeNull();
+    });
+    const entityGroup = container.querySelector('circle')?.parentElement;
+    if (entityGroup) {
+      fireEvent.click(entityGroup);
+    }
+
+    const moveUpBtn = await screen.findByLabelText('Move fact #11 up');
+    fireEvent.click(moveUpBtn);
+    await waitFor(() => {
+      expect(moveBody).not.toBeNull();
+    });
+    expect(moveBody).toMatchObject({
+      link_name: 'Contains',
+      aspect_name: 'Pl',
+      object_id: 50,
+      fact_id: 11,
+      new_pos: 0,
+    });
+
+    // Focus 1-hop Ego-Graph
+    fireEvent.click(screen.getByRole('button', { name: 'Focus Ego (1h)' }));
+    await waitFor(() => {
+      expect(requestedUrls.some((u) => u.includes('focus=50') && u.includes('hops=1'))).toBe(true);
+    });
+
+    // Highlight VR path
+    fireEvent.change(screen.getByLabelText('Highlight VR query on graph'), {
+      target: { value: 'Contains(Mix, T)' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Highlight Path' }));
+    expect(await screen.findByText(/VR Proof Highlight:/)).toBeInTheDocument();
+  });
+
+  it('displays v3.0 metadata, compares .AB revision diff, and restores a saved revision', async () => {
+    let restoreCalled = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/revisions/1/restore') && init?.method === 'POST') {
+        restoreCalled = true;
+        return jsonResponse({
+          ok: true,
+          restored_from: 1,
+          workspace: { ...sampleWorkspaces.knowledge_bases[0], revision: 3 },
+        });
+      }
+      if (url.includes('/revisions')) {
+        return jsonResponse({
+          id: 'family',
+          current_revision: 2,
+          revisions: [1, 2],
+        });
+      }
+      if (url.includes('/diff?')) {
+        return jsonResponse({
+          from_rev: 1,
+          to_rev: 2,
+          added: 1,
+          removed: 0,
+          unchanged: 1,
+          lines: [
+            { kind: 'same', old_line: 1, new_line: 1, text: 'Личность:CLASS()' },
+            { kind: 'add', old_line: null, new_line: 2, text: ' Пол(Папа,Муж)' },
+          ],
+        });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({
+          id: 'family',
+          revision: 2,
+          can_undo: true,
+          can_redo: false,
+          undo_label: 'Assert Пол(Папа, Муж)',
+          redo_label: null,
+          total: 2,
+          entries: [
+            {
+              seq: 2,
+              revision: 2,
+              timestamp: 1700000100,
+              op: 'assert_fact',
+              summary: 'Assert Пол(Папа, Муж)',
+              steps: 1,
+              events_count: 2,
+            },
+            {
+              seq: 1,
+              revision: 1,
+              timestamp: 1700000000,
+              op: 'create',
+              summary: 'Created workspace',
+              steps: 0,
+              events_count: 0,
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        ...sampleWorkspaceDetail,
+        revision: 2,
+        metadata: [
+          { relation: 'NICKNAME', target: 'CLASS', text: 'TestDB' },
+          { relation: 'COMMENT', target: 'CLASS', text: 'Analysis DB' },
+        ],
+      });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={vi.fn()} />);
+
+    expect(await screen.findByText(/TestDB/)).toBeInTheDocument();
+    expect(screen.getByText(/Analysis DB/)).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('tab', { name: /History \(2\)/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Compare .AB' }));
+    expect(await screen.findByText('+1')).toBeInTheDocument();
+    expect(screen.getByText(/Пол\(Папа,Муж\)/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Restore rev #1' }));
+    await waitFor(() => {
+      expect(restoreCalled).toBe(true);
+    });
+    expect(await screen.findByText(/Restored workspace from rev #1/)).toBeInTheDocument();
   });
 });

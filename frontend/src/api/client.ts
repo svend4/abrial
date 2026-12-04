@@ -89,7 +89,15 @@ export interface RuleDef {
   is_nucleo: boolean;
 }
 
+export interface WorkspaceMetadataItem {
+  relation: string;
+  target: string;
+  text: string;
+}
+
 export interface WorkspaceDetail extends WorkspaceSummary {
+  revisions?: number[];
+  metadata?: WorkspaceMetadataItem[];
   classes: ClassDef[];
   links: LinkDef[];
   associations: AssociationDef[];
@@ -151,6 +159,10 @@ export interface GraphEdge {
 export interface GraphPayload {
   mode: string;
   truncated: boolean;
+  total_nodes?: number;
+  total_edges?: number;
+  focus_object_id?: number | null;
+  hops?: number | null;
   nodes: GraphNode[];
   edges: GraphEdge[];
 }
@@ -232,9 +244,53 @@ export interface HistoryMutationResponse {
   workspace: WorkspaceSummary;
 }
 
+export interface RevisionsResponse {
+  id: string;
+  current_revision: number;
+  revisions: number[];
+}
+
+export interface DiffLine {
+  kind: 'same' | 'add' | 'remove';
+  old_line: number | null;
+  new_line: number | null;
+  text: string;
+}
+
+export interface DiffResponse {
+  from_rev: number;
+  to_rev: number;
+  added: number;
+  removed: number;
+  unchanged: number;
+  lines: DiffLine[];
+}
+
+export interface RestoreRevisionResponse {
+  ok: boolean;
+  restored_from: number;
+  workspace: WorkspaceSummary;
+}
+
+export interface MoveListFactInput {
+  link_name: string;
+  aspect_name: string;
+  object_id: number;
+  fact_id: number;
+  new_pos: number;
+}
+
+export interface MoveListFactResponse {
+  ok: boolean;
+  revision: number;
+  workspace: WorkspaceSummary;
+}
+
 export interface DerivationNode {
   atom: string;
   kind: string;
+  fact_id?: number | null;
+  object_ids?: number[];
   bindings: Record<string, string>;
   children: DerivationNode[];
 }
@@ -412,6 +468,43 @@ export const abrialApi = {
     });
   },
 
+  listRevisions(kbId: string): Promise<RevisionsResponse> {
+    return requestJson<RevisionsResponse>(`/kb/${encodeId(kbId)}/revisions`);
+  },
+
+  diffRevisions(kbId: string, fromRev: number, toRev: number): Promise<DiffResponse> {
+    return requestJson<DiffResponse>(
+      `/kb/${encodeId(kbId)}/diff?from=${fromRev}&to=${toRev}`,
+    );
+  },
+
+  restoreRevision(
+    kbId: string,
+    targetRev: number,
+    expectedRevision?: number,
+  ): Promise<RestoreRevisionResponse> {
+    return requestJson<RestoreRevisionResponse>(
+      `/kb/${encodeId(kbId)}/revisions/${targetRev}/restore`,
+      {
+        method: 'POST',
+        headers: revisionHeaders(expectedRevision),
+        body: '{}',
+      },
+    );
+  },
+
+  moveListFact(
+    kbId: string,
+    input: MoveListFactInput,
+    expectedRevision?: number,
+  ): Promise<MoveListFactResponse> {
+    return requestJson<MoveListFactResponse>(`/kb/${encodeId(kbId)}/list/move`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    });
+  },
+
   loadDdl(
     kbId: string,
     ddl: string,
@@ -431,12 +524,34 @@ export const abrialApi = {
 
   getGraph(
     kbId: string,
-    options: { mode?: GraphMode; includeNucleo?: boolean; limit?: number } = {},
+    options: {
+      mode?: GraphMode;
+      includeNucleo?: boolean;
+      limit?: number;
+      search?: string;
+      relation?: string;
+      classFilter?: string;
+      focus?: number | null;
+      hops?: number;
+    } = {},
   ): Promise<GraphPayload> {
     const params = new URLSearchParams();
     params.set('mode', options.mode ?? 'data');
     params.set('include_nucleo', options.includeNucleo ? 'true' : 'false');
     params.set('limit', String(options.limit ?? 300));
+    if (options.search?.trim()) {
+      params.set('search', options.search.trim());
+    }
+    if (options.relation?.trim()) {
+      params.set('relation', options.relation.trim());
+    }
+    if (options.classFilter?.trim()) {
+      params.set('class', options.classFilter.trim());
+    }
+    if (options.focus !== undefined && options.focus !== null) {
+      params.set('focus', String(options.focus));
+      params.set('hops', String(options.hops ?? 1));
+    }
     return requestJson<GraphPayload>(`/kb/${encodeId(kbId)}/graph?${params.toString()}`);
   },
 

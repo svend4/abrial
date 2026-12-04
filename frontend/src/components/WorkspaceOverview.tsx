@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   abrialApi,
   ApiError,
+  DiffResponse,
   HistoryResponse,
   LoadReport,
   TxTraceEvent,
@@ -32,6 +33,22 @@ const SAMPLE_DDL_SNIPPETS: Array<{ label: string; code: string }> = [
     ].join('\n'),
   },
   {
+    label: 'LIST Playlist',
+    code: [
+      'Playlist:CLASS()',
+      'Track:CLASS()',
+      'Contains:LINK(Pl:(&Playlist), Item:(&Track))',
+      'Mix:Playlist',
+      'T1:Track',
+      'T2:Track',
+      'T3:Track',
+      'Contains(Mix, T1)',
+      'Contains(Mix, T2)',
+      'Contains(Mix, T3)',
+      'NICKNAME(CLASS:CLASS, "Demo Playlist")',
+    ].join('\n'),
+  },
+  {
     label: 'VR Association',
     code: [
       'Node:CLASS()',
@@ -59,6 +76,14 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
 }) => {
   const [detail, setDetail] = useState<WorkspaceDetail | null>(null);
   const [history, setHistory] = useState<HistoryResponse | null>(null);
+  const [savedRevisions, setSavedRevisions] = useState<number[]>([]);
+  const [diffFrom, setDiffFrom] = useState<number>(1);
+  const [diffTo, setDiffTo] = useState<number>(1);
+  const [diffResult, setDiffResult] = useState<DiffResponse | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [historyMsg, setHistoryMsg] = useState<string | null>(null);
+
   const [includeNucleo, setIncludeNucleo] = useState(false);
   const [activeTab, setActiveTab] = useState<SchemaTab>('classes');
   const [isLoading, setIsLoading] = useState(true);
@@ -92,13 +117,25 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     }
   }, [kbId, includeNucleo]);
 
-  const loadHistory = useCallback(async () => {
+  const loadHistoryAndRevisions = useCallback(async () => {
     if (!kbId) return;
     try {
-      const h = await abrialApi.getHistory(kbId, 100);
+      const [h, revResp] = await Promise.all([
+        abrialApi.getHistory(kbId, 100),
+        abrialApi.listRevisions(kbId).catch(() => null),
+      ]);
       setHistory(h);
+      const revs = revResp?.revisions ?? (h ? [h.revision] : []);
+      setSavedRevisions(revs);
+      if (revs.length > 0) {
+        const latest = revs[revs.length - 1];
+        const prev = revs.length >= 2 ? revs[revs.length - 2] : latest;
+        setDiffTo(latest);
+        setDiffFrom(prev);
+      }
     } catch {
       setHistory(null);
+      setSavedRevisions([]);
     }
   }, [kbId]);
 
@@ -106,9 +143,46 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     setExportedDdl(null);
     setLoadReport(null);
     setDdlError(null);
+    setDiffResult(null);
+    setHistoryMsg(null);
     void loadWorkspace();
-    void loadHistory();
-  }, [loadWorkspace, loadHistory, refreshKey]);
+    void loadHistoryAndRevisions();
+  }, [loadWorkspace, loadHistoryAndRevisions, refreshKey]);
+
+  const handleCompareRevisions = async (fromRev: number, toRev: number) => {
+    if (!kbId) return;
+    setDiffLoading(true);
+    setError(null);
+    try {
+      const res = await abrialApi.diffRevisions(kbId, fromRev, toRev);
+      setDiffFrom(fromRev);
+      setDiffTo(toRev);
+      setDiffResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to compute revision diff');
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleRestoreRevision = async (targetRev: number) => {
+    if (!kbId) return;
+    setRestoreBusy(true);
+    setError(null);
+    setHistoryMsg(null);
+    try {
+      const res = await abrialApi.restoreRevision(kbId, targetRev, detail?.revision);
+      setHistoryMsg(
+        `Restored workspace from rev #${res.restored_from} (now at rev #${res.workspace.revision ?? '—'}).`,
+      );
+      onWorkspaceMutated();
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to restore revision');
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
 
   const handleLoadDdl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,7 +195,7 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
       const res = await abrialApi.loadDdl(kbId, ddlInput, runRules, detail?.revision);
       setLoadReport(res.load_report);
       onWorkspaceMutated();
-      await Promise.all([loadWorkspace(), loadHistory()]);
+      await Promise.all([loadWorkspace(), loadHistoryAndRevisions()]);
     } catch (err) {
       if (err instanceof ApiError) {
         setDdlError({
@@ -223,6 +297,8 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
     return null;
   }
 
+  const savedRevSet = new Set<number>(savedRevisions);
+
   return (
     <div className="workspace-overview">
       <div className="panel-header">
@@ -237,6 +313,17 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
           <span className="pill">{detail.strict_v16 ? 'Strict v1.6' : 'v3.0 compatible'}</span>
         </div>
       </div>
+
+      {detail.metadata && detail.metadata.length > 0 && (
+        <div className="metadata-banner" aria-label="Abrial v3.0 metadata">
+          {detail.metadata.map((m, idx) => (
+            <span key={`${m.relation}-${idx}`} className="meta-chip">
+              <span className="tag nucleo-tag">{m.relation}</span>
+              <code>{m.target}</code>: {m.text}
+            </span>
+          ))}
+        </div>
+      )}
 
       {error && <div className="error inline-alert">{error}</div>}
 
@@ -472,39 +559,161 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
         )}
 
         {activeTab === 'history' && (
-          <div className="table-wrap">
-            {!history || history.entries.length === 0 ? (
-              <p className="empty-state">No journal entries recorded yet.</p>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Seq</th>
-                    <th>Rev</th>
-                    <th>Operation</th>
-                    <th>Summary</th>
-                    <th>Rule Steps</th>
-                    <th>Timestamp</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {history.entries.map((entry) => (
-                    <tr key={entry.seq}>
-                      <td>#{entry.seq}</td>
-                      <td>
-                        <code>rev #{entry.revision}</code>
-                      </td>
-                      <td>
-                        <span className={`tag op-tag-${entry.op}`}>{entry.op}</span>
-                      </td>
-                      <td>{entry.summary}</td>
-                      <td>{entry.steps > 0 ? `${entry.steps} steps` : '—'}</td>
-                      <td className="muted">{formatUnixTime(entry.timestamp)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <div className="history-panel">
+            {historyMsg && (
+              <div className="success-box" role="status">
+                {historyMsg}
+              </div>
             )}
+
+            {savedRevisions.length >= 2 && (
+              <div className="diff-toolbar" aria-label="Revision diff comparator">
+                <strong>Compare .AB Revisions:</strong>
+                <label className="select-label">
+                  From:
+                  <select
+                    aria-label="Diff from revision"
+                    value={diffFrom}
+                    onChange={(e) => setDiffFrom(Number(e.target.value))}
+                  >
+                    {savedRevisions.map((r) => (
+                      <option key={r} value={r}>
+                        rev #{r}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="select-label">
+                  To:
+                  <select
+                    aria-label="Diff to revision"
+                    value={diffTo}
+                    onChange={(e) => setDiffTo(Number(e.target.value))}
+                  >
+                    {savedRevisions.map((r) => (
+                      <option key={r} value={r}>
+                        rev #{r}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={diffLoading}
+                  onClick={() => void handleCompareRevisions(diffFrom, diffTo)}
+                >
+                  {diffLoading ? 'Comparing...' : 'Compare .AB'}
+                </button>
+              </div>
+            )}
+
+            {diffResult && (
+              <div className="diff-viewer" aria-label="Revision .AB diff output">
+                <div className="diff-header">
+                  <span>
+                    Diff <code>rev #{diffResult.from_rev}</code> → <code>rev #{diffResult.to_rev}</code>
+                  </span>
+                  <div className="pill-actions">
+                    <span className="diff-stat-add">+{diffResult.added}</span>
+                    <span className="diff-stat-rem">-{diffResult.removed}</span>
+                    <span className="muted">{diffResult.unchanged} unchanged</span>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setDiffResult(null)}
+                    >
+                      Close Diff
+                    </button>
+                  </div>
+                </div>
+                <div className="diff-lines">
+                  {diffResult.lines.map((line, idx) => (
+                    <div key={idx} className={`diff-line diff-${line.kind}`}>
+                      <span className="diff-ln">{line.old_line ?? ''}</span>
+                      <span className="diff-ln">{line.new_line ?? ''}</span>
+                      <span className="diff-sign">
+                        {line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}
+                      </span>
+                      <span className="diff-text">{line.text}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="table-wrap">
+              {!history || history.entries.length === 0 ? (
+                <p className="empty-state">No journal entries recorded yet.</p>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Seq</th>
+                      <th>Rev</th>
+                      <th>Operation</th>
+                      <th>Summary</th>
+                      <th>Rule Steps</th>
+                      <th>Timestamp</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.entries.map((entry) => {
+                      const hasSnap = savedRevSet.has(entry.revision);
+                      const prevRev = savedRevisions
+                        .slice()
+                        .reverse()
+                        .find((r) => r < entry.revision);
+                      return (
+                        <tr key={entry.seq}>
+                          <td>#{entry.seq}</td>
+                          <td>
+                            <code>rev #{entry.revision}</code>
+                          </td>
+                          <td>
+                            <span className={`tag op-tag-${entry.op}`}>{entry.op}</span>
+                          </td>
+                          <td>{entry.summary}</td>
+                          <td>{entry.steps > 0 ? `${entry.steps} steps` : '—'}</td>
+                          <td className="muted">{formatUnixTime(entry.timestamp)}</td>
+                          <td>
+                            {hasSnap ? (
+                              <div className="pill-actions">
+                                {prevRev !== undefined && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    disabled={diffLoading}
+                                    onClick={() =>
+                                      void handleCompareRevisions(prevRev, entry.revision)
+                                    }
+                                  >
+                                    Diff
+                                  </button>
+                                )}
+                                {entry.revision !== detail.revision && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    disabled={restoreBusy}
+                                    onClick={() => void handleRestoreRevision(entry.revision)}
+                                  >
+                                    Restore rev #{entry.revision}
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
       </section>

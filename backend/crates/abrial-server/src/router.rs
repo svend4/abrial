@@ -1,3 +1,4 @@
+use crate::diff::diff_lines;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::state::{Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
@@ -9,8 +10,8 @@ use abrial_core::json::{
     tx_trace_event_to_json,
 };
 use abrial_core::{
-    export_ddl, load_ddl, parse_ddl, parse_json, AbrialError, FactId, GraphMode, LinkType,
-    NucleoConfig, ObjectId, QueryOptions,
+    export_ddl, load_ddl, parse_ddl, parse_json, AbrialError, FactId, GraphMode, GraphQuery,
+    LinkType, NucleoConfig, ObjectId, QueryOptions,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -99,6 +100,20 @@ fn handle_api_v1(
         // GET /api/v1/kb/{id}/history
         ("GET", ["kb", id, "history"]) => handle_history(req, id, state),
 
+        // GET /api/v1/kb/{id}/revisions
+        ("GET", ["kb", id, "revisions"]) => handle_list_revisions(id, state),
+
+        // GET /api/v1/kb/{id}/diff
+        ("GET", ["kb", id, "diff"]) => handle_diff_revisions(req, id, state),
+
+        // POST /api/v1/kb/{id}/revisions/{rev}/restore
+        ("POST", ["kb", id, "revisions", rev_str, "restore"]) => {
+            handle_restore_revision(req, id, rev_str, state)
+        }
+
+        // POST /api/v1/kb/{id}/list/move
+        ("POST", ["kb", id, "list", "move"]) => handle_move_list_fact(req, id, state),
+
         // POST /api/v1/kb/{id}/undo
         ("POST", ["kb", id, "undo"]) => handle_undo_redo_reset(req, id, state, HistoryAction::Undo),
 
@@ -145,7 +160,36 @@ fn handle_api_v1(
                 .unwrap_or(GraphMode::Data);
             let include_nucleo = req.query_bool("include_nucleo", false);
             let limit = req.query_usize("limit", 300).clamp(1, 2000);
-            let payload = ws.network.to_graph(mode, include_nucleo, limit);
+            let search = req
+                .query
+                .get("search")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let relation = req
+                .query
+                .get("relation")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let class_filter = req
+                .query
+                .get("class")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let focus_object_id = req
+                .query
+                .get("focus")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let hops = req.query_usize("hops", 1).clamp(1, 3);
+            let payload = ws.network.to_graph_filtered(&GraphQuery {
+                mode,
+                include_nucleo,
+                limit,
+                search,
+                relation,
+                class_filter,
+                focus_object_id,
+                hops,
+            });
             HttpResponse::ok_json(graph_payload_to_json(&payload))
         }
 
@@ -308,9 +352,26 @@ fn handle_inspect_kb(
         .collect();
     let associations: Vec<String> = net.associations().map(association_def_to_json).collect();
     let rules: Vec<String> = net.rules().map(rule_def_to_json).collect();
+    let metadata: Vec<String> = net
+        .v3_metadata()
+        .into_iter()
+        .map(|(rel, target, text)| {
+            format!(
+                "{{\"relation\":{},\"target\":{},\"text\":{}}}",
+                json_str(&rel),
+                json_str(&target),
+                json_str(&text)
+            )
+        })
+        .collect();
+    let saved_revs: Vec<String> = ws
+        .saved_revisions()
+        .into_iter()
+        .map(|r| r.to_string())
+        .collect();
 
     HttpResponse::ok_json(format!(
-        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}]}}",
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"revisions\":[{}],\"metadata\":[{}],\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}]}}",
         json_str(&ws.id),
         json_str(&ws.name),
         json_str(&ws.description),
@@ -322,12 +383,229 @@ fn handle_inspect_kb(
         !ws.redo_stack.is_empty(),
         json_opt_str(ws.undo_label()),
         json_opt_str(ws.redo_label()),
+        saved_revs.join(","),
+        metadata.join(","),
         stats_to_json(&net.stats()),
         classes.join(","),
         links.join(","),
         associations.join(","),
         rules.join(",")
     ))
+}
+
+fn handle_list_revisions(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = state.read().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let revs: Vec<String> = ws
+        .saved_revisions()
+        .into_iter()
+        .map(|r| r.to_string())
+        .collect();
+    HttpResponse::ok_json(format!(
+        "{{\"id\":{},\"current_revision\":{},\"revisions\":[{}]}}",
+        json_str(&ws.id),
+        ws.revision,
+        revs.join(",")
+    ))
+}
+
+fn handle_diff_revisions(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let mgr = state.read().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let saved = ws.saved_revisions();
+    let to_rev = req
+        .query
+        .get("to")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(ws.revision);
+    let default_from = saved
+        .iter()
+        .rev()
+        .copied()
+        .find(|&r| r < to_rev)
+        .unwrap_or(to_rev);
+    let from_rev = req
+        .query
+        .get("from")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(default_from);
+
+    let Some(from_ddl) = ws.snapshot_for_revision(from_rev) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "REVISION_NOT_FOUND",
+            &format!("Revision #{from_rev} snapshot not found"),
+        );
+    };
+    let Some(to_ddl) = ws.snapshot_for_revision(to_rev) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "REVISION_NOT_FOUND",
+            &format!("Revision #{to_rev} snapshot not found"),
+        );
+    };
+
+    let result = diff_lines(from_rev, &from_ddl, to_rev, &to_ddl);
+    HttpResponse::ok_json(result.to_json())
+}
+
+fn handle_restore_revision(
+    req: &HttpRequest,
+    id: &str,
+    rev_str: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let Ok(target_rev) = rev_str.parse::<u64>() else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_REVISION",
+            "Invalid revision number",
+        );
+    };
+    let mut mgr = state.write().unwrap();
+    let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
+        return kb_not_found(id);
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+    match mgr.restore_revision(id, target_rev) {
+        Ok(ws) => HttpResponse::ok_json(format!(
+            "{{\"ok\":true,\"restored_from\":{},\"workspace\":{}}}",
+            target_rev,
+            workspace_summary_json(ws)
+        )),
+        Err(e) => map_abrial_error(e),
+    }
+}
+
+fn handle_move_list_fact(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(link_name) = body
+        .get("link_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FIELD",
+            "Field 'link_name' is required",
+        );
+    };
+    let Some(aspect_name) = body
+        .get("aspect_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FIELD",
+            "Field 'aspect_name' is required",
+        );
+    };
+    let Some(obj_id) = body
+        .get("object_id")
+        .and_then(|v| v.as_u64())
+        .and_then(ObjectId::new)
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_OBJECT_ID",
+            "Valid 'object_id' is required",
+        );
+    };
+    let Some(fact_id) = body
+        .get("fact_id")
+        .and_then(|v| v.as_u64())
+        .and_then(FactId::new)
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "INVALID_FACT_ID",
+            "Valid 'fact_id' is required",
+        );
+    };
+    let Some(new_pos) = body.get("new_pos").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FIELD",
+            "Numeric 'new_pos' (0-based) is required",
+        );
+    };
+
+    let mut mgr = state.write().unwrap();
+    let (before_net, current_rev) = match mgr.workspaces.get(id) {
+        Some(ws) => (ws.network.clone(), ws.revision),
+        None => return kb_not_found(id),
+    };
+    if let Some(resp) = check_if_match(req, current_rev) {
+        return resp;
+    }
+
+    let mut staged = before_net.clone();
+    let Some(link_id) = staged.link_id(link_name) else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "LINK_NOT_FOUND",
+            &format!("Link '{link_name}' not found"),
+        );
+    };
+    let Some(aspect_idx) = staged
+        .link_def(link_id)
+        .and_then(|l| l.aspects.iter().position(|a| a.name == aspect_name))
+    else {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "ASPECT_NOT_FOUND",
+            &format!("Aspect '{aspect_name}' not found on link '{link_name}'"),
+        );
+    };
+
+    match staged.move_list_fact(link_id, aspect_idx, obj_id, fact_id, new_pos) {
+        Ok(()) => {
+            if let Some(ws) = mgr.workspaces.get_mut(id) {
+                ws.network = staged;
+            }
+            let summary = format!("Move {link_name}.{aspect_name} fact #{fact_id} -> pos {new_pos}");
+            let rev = match mgr.record_mutation(id, before_net, "move_list", summary, 0, 0) {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
+            HttpResponse::ok_json(format!(
+                "{{\"ok\":true,\"revision\":{},\"workspace\":{}}}",
+                rev,
+                workspace_summary_json(&mgr.workspaces[id])
+            ))
+        }
+        Err(e) => map_abrial_error(e),
+    }
 }
 
 fn handle_history(

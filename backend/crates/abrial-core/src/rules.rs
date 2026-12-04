@@ -551,6 +551,30 @@ impl RuleRunner {
             return Ok((ok, next_guards, Vec::new()));
         }
 
+        if op == PrimitiveOp::Name {
+            let (ro, rv_opt) = resolve_term_for_prim(net, rhs, env);
+            let name_str = if let Some(oid) = ro {
+                net.display_object(oid)
+            } else if let Some(rv) = rv_opt {
+                rv.to_abrial_string()
+            } else {
+                return Ok((false, next_guards, Vec::new()));
+            };
+            let val = Value::Str(name_str);
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
+                let (_, lv_opt) = resolve_term_for_prim(net, lhs, env);
+                return Ok((
+                    lhs.simple_ident() == Some("_")
+                        || lv_opt.is_some_and(|lv| values_equal(&lv, &val)),
+                    next_guards,
+                    Vec::new(),
+                ));
+            };
+            let oid = net.create_value_object(val);
+            env.insert(var.to_string(), oid);
+            return Ok((true, next_guards, Vec::new()));
+        }
+
         if op.is_constructor_or_converter() {
             let (_, rv_opt) = resolve_term_for_prim(net, rhs, env);
             let Some(rv) = rv_opt else {
@@ -686,6 +710,17 @@ impl RuleRunner {
             net.rollback_to(sp);
             if sub.is_empty() {
                 return self.match_lhs_atoms(net, atoms, idx + 1, env);
+            }
+            return Ok(Vec::new());
+        }
+
+        // Handle `^` existential once-cut in LHS (`ddl.htm:541-545`).
+        if atom.quantifier == Quantifier::Once {
+            let mut plain = atom.clone();
+            plain.quantifier = Quantifier::None;
+            let sub = self.match_lhs_single(net, &plain, env)?;
+            if let Some(first_env) = sub.into_iter().next() {
+                return self.match_lhs_atoms(net, atoms, idx + 1, first_env);
             }
             return Ok(Vec::new());
         }

@@ -1,11 +1,12 @@
 use crate::ids::{LinkType, ObjectId};
 use crate::storage::Network;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Graph projection mode for visualizing an Abrial semantic network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GraphMode {
     /// Materialized domain objects and facts (binary edges + hyperedge hubs for arity >= 3).
+    #[default]
     Data,
     /// Reflexive schema graph: `CLASS` nodes, `ISA` inheritance edges, and `LINK` hubs to domains.
     Schema,
@@ -19,6 +20,34 @@ impl GraphMode {
             "schema" => Self::Schema,
             "both" => Self::Both,
             _ => Self::Data,
+        }
+    }
+}
+
+/// Filtering and ego-graph parameters for `Network::to_graph_filtered`.
+#[derive(Debug, Clone)]
+pub struct GraphQuery {
+    pub mode: GraphMode,
+    pub include_nucleo: bool,
+    pub limit: usize,
+    pub search: Option<String>,
+    pub relation: Option<String>,
+    pub class_filter: Option<String>,
+    pub focus_object_id: Option<u64>,
+    pub hops: usize,
+}
+
+impl Default for GraphQuery {
+    fn default() -> Self {
+        Self {
+            mode: GraphMode::Data,
+            include_nucleo: false,
+            limit: 300,
+            search: None,
+            relation: None,
+            class_filter: None,
+            focus_object_id: None,
+            hops: 1,
         }
     }
 }
@@ -48,25 +77,37 @@ pub struct GraphEdge {
     pub fact_id: Option<u64>,
 }
 
-/// Complete graph projection payload returned by `Network::to_graph`.
+/// Complete graph projection payload returned by `Network::to_graph` / `to_graph_filtered`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphPayload {
     pub mode: String,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub focus_object_id: Option<u64>,
+    pub hops: Option<usize>,
     pub truncated: bool,
 }
 
 impl Network {
-    /// Projects the semantic network into a visualizable graph preserving n-ary relations:
+    /// Projects the semantic network into a visualizable graph preserving n-ary relations.
+    pub fn to_graph(&self, mode: GraphMode, include_nucleo: bool, limit: usize) -> GraphPayload {
+        self.to_graph_filtered(&GraphQuery {
+            mode,
+            include_nucleo,
+            limit,
+            ..Default::default()
+        })
+    }
+
+    /// Projects the semantic network with server-side search, relation/class filtering, and BFS ego-graph support.
     /// - Binary facts (`arity == 2`) render as a direct edge between arg 0 and arg 1.
     /// - Unary facts (`arity == 1`) render as a self-loop edge on arg 0.
     /// - N-ary facts (`arity >= 3`) render via an explicit `hyperedge` hub node linked to all $n$ participants.
-    pub fn to_graph(&self, mode: GraphMode, include_nucleo: bool, limit: usize) -> GraphPayload {
+    pub fn to_graph_filtered(&self, query: &GraphQuery) -> GraphPayload {
         let mut nodes_map: BTreeMap<String, GraphNode> = BTreeMap::new();
         let mut edges: Vec<GraphEdge> = Vec::new();
-        let mut truncated = false;
-        let max_nodes = limit.max(1);
         let nuc = self.nucleo();
 
         let skip_reflexive = [
@@ -83,15 +124,11 @@ impl Network {
             nuc.rel_genlk,
         ];
 
-        // 1. Schema view (`CLASS` nodes + `ISA` edges + `LINK` aspect edges)
-        if matches!(mode, GraphMode::Schema | GraphMode::Both) {
+        // 1. Schema view (`CLASS` nodes + `ISA` edges + `LINK` hubs to domains)
+        if matches!(query.mode, GraphMode::Schema | GraphMode::Both) {
             for cdef in self.classes() {
-                if !include_nucleo && cdef.is_nucleo {
+                if !query.include_nucleo && cdef.is_nucleo {
                     continue;
-                }
-                if nodes_map.len() >= max_nodes {
-                    truncated = true;
-                    break;
                 }
                 let nid = format!("cls:{}", cdef.id.get());
                 nodes_map.insert(
@@ -108,7 +145,6 @@ impl Network {
                 );
             }
 
-            // ISA edges between included classes
             let present_classes: HashSet<String> = nodes_map.keys().cloned().collect();
             for cdef in self.classes() {
                 let src = format!("cls:{}", cdef.id.get());
@@ -117,17 +153,20 @@ impl Network {
                 }
                 for &parent_id in &cdef.parents {
                     let dst = format!("cls:{}", parent_id.get());
-                    if !present_classes.contains(&dst) {
+                    if !nodes_map.contains_key(&dst) {
                         if let Some(pdef) = self.class_def(parent_id) {
-                            nodes_map.entry(dst.clone()).or_insert_with(|| GraphNode {
-                                id: dst.clone(),
-                                object_id: Some(pdef.id.get()),
-                                kind: "class".to_string(),
-                                label: pdef.name.clone(),
-                                class_name: "CLASS".to_string(),
-                                categ: Some(pdef.categ.as_str().to_string()),
-                                is_nucleo: pdef.is_nucleo,
-                            });
+                            nodes_map.insert(
+                                dst.clone(),
+                                GraphNode {
+                                    id: dst.clone(),
+                                    object_id: Some(pdef.id.get()),
+                                    kind: "class".to_string(),
+                                    label: pdef.name.clone(),
+                                    class_name: "CLASS".to_string(),
+                                    categ: Some(pdef.categ.as_str().to_string()),
+                                    is_nucleo: pdef.is_nucleo,
+                                },
+                            );
                         }
                     }
                     edges.push(GraphEdge {
@@ -142,14 +181,9 @@ impl Network {
                 }
             }
 
-            // LINK hub nodes connecting their domain classes via aspect-labeled edges
             for ldef in self.links() {
-                if (!include_nucleo && ldef.is_nucleo) || ldef.ltype == LinkType::Event {
+                if (!query.include_nucleo && ldef.is_nucleo) || ldef.ltype == LinkType::Event {
                     continue;
-                }
-                if nodes_map.len() >= max_nodes {
-                    truncated = true;
-                    break;
                 }
                 let lid_key = format!("lnk:{}", ldef.id.get());
                 nodes_map.insert(
@@ -191,7 +225,7 @@ impl Network {
         }
 
         // 2. Data view (objects + facts with explicit hyperedges for arity >= 3)
-        if matches!(mode, GraphMode::Data | GraphMode::Both) {
+        if matches!(query.mode, GraphMode::Data | GraphMode::Both) {
             let ensure_obj_node = |net: &Network,
                                    oid: ObjectId,
                                    map: &mut BTreeMap<String, GraphNode>|
@@ -220,7 +254,6 @@ impl Network {
                 key
             };
 
-            // Add isolated named user objects first (so empty/new entities still show up).
             for obj in self.objects.values() {
                 if obj.is_nucleo
                     || obj.value.is_some()
@@ -232,24 +265,16 @@ impl Network {
                 {
                     continue;
                 }
-                if nodes_map.len() >= max_nodes {
-                    truncated = true;
-                    break;
-                }
                 ensure_obj_node(self, obj.id, &mut nodes_map);
             }
 
-            // Add materialized facts.
             for fact in self.facts() {
                 if fact.is_event {
                     continue;
                 }
-                if !include_nucleo && (fact.is_nucleo || skip_reflexive.contains(&fact.link_id)) {
+                if !query.include_nucleo && (fact.is_nucleo || skip_reflexive.contains(&fact.link_id))
+                {
                     continue;
-                }
-                if nodes_map.len() >= max_nodes && edges.len() >= max_nodes * 2 {
-                    truncated = true;
-                    break;
                 }
                 let Some(ldef) = self.link_def(fact.link_id) else {
                     continue;
@@ -289,7 +314,6 @@ impl Network {
                         });
                     }
                     _ => {
-                        // True n-ary hyperedge hub for arity >= 3!
                         let hub_id = format!("hyp:{}", fact.id.get());
                         nodes_map.insert(
                             hub_id.clone(),
@@ -320,16 +344,199 @@ impl Network {
             }
         }
 
+        let total_nodes = nodes_map.len();
+        let total_edges = edges.len();
+
+        // 3. Relation filter
+        if let Some(rel) = query
+            .relation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            edges.retain(|e| e.relation.eq_ignore_ascii_case(rel));
+            let incident: HashSet<String> = edges
+                .iter()
+                .flat_map(|e| [e.source.clone(), e.target.clone()])
+                .collect();
+            nodes_map.retain(|id, _| incident.contains(id));
+        }
+
+        // 4. Class filter
+        if let Some(cls) = query
+            .class_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let matched: HashSet<String> = nodes_map
+                .values()
+                .filter(|n| {
+                    n.class_name.eq_ignore_ascii_case(cls)
+                        || (n.kind == "class" && n.label.eq_ignore_ascii_case(cls))
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            let mut keep = matched.clone();
+            // Include hyperedge hubs that connect at least one matched node.
+            for e in &edges {
+                if matched.contains(&e.target)
+                    && nodes_map.get(&e.source).is_some_and(|n| n.kind == "hyperedge")
+                {
+                    keep.insert(e.source.clone());
+                }
+            }
+            nodes_map.retain(|id, _| keep.contains(id));
+            edges.retain(|e| keep.contains(&e.source) && keep.contains(&e.target));
+        }
+
+        // 5. BFS Ego-Graph around `focus_object_id` (1..=3 logical hops, stepping smoothly across hyperedge hubs)
+        let mut priority_ids: HashSet<String> = HashSet::new();
+        let active_hops = if let Some(focus_oid) = query.focus_object_id {
+            let max_hops = query.hops.clamp(1, 3);
+            let seeds: Vec<String> = nodes_map
+                .values()
+                .filter(|n| n.object_id == Some(focus_oid))
+                .map(|n| n.id.clone())
+                .collect();
+            for s in &seeds {
+                priority_ids.insert(s.clone());
+            }
+            if !seeds.is_empty() {
+                let adj = build_undirected_adj(&edges);
+                let visited = bfs_ego(&nodes_map, &adj, &seeds, max_hops);
+                nodes_map.retain(|id, _| visited.contains(id));
+                edges.retain(|e| visited.contains(&e.source) && visited.contains(&e.target));
+            } else {
+                nodes_map.clear();
+                edges.clear();
+            }
+            Some(max_hops)
+        } else {
+            None
+        };
+
+        // 6. Search filter (matched nodes + immediate 1-hop neighborhood for context)
+        if let Some(needle_raw) = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = needle_raw.to_lowercase();
+            let matched: Vec<String> = nodes_map
+                .values()
+                .filter(|n| {
+                    n.label.to_lowercase().contains(&needle)
+                        || n.class_name.to_lowercase().contains(&needle)
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            for m in &matched {
+                priority_ids.insert(m.clone());
+            }
+            if matched.is_empty() {
+                nodes_map.clear();
+                edges.clear();
+            } else {
+                let adj = build_undirected_adj(&edges);
+                let keep = bfs_ego(&nodes_map, &adj, &matched, 1);
+                nodes_map.retain(|id, _| keep.contains(id));
+                edges.retain(|e| keep.contains(&e.source) && keep.contains(&e.target));
+            }
+        }
+
+        // 7. Apply node limit (retaining focus/search priority nodes first)
+        let max_nodes = query.limit.max(1);
+        let truncated = nodes_map.len() > max_nodes;
+        let nodes: Vec<GraphNode> = if truncated {
+            let mut prioritized = Vec::with_capacity(max_nodes);
+            let mut rest = Vec::new();
+            for node in nodes_map.into_values() {
+                if priority_ids.contains(&node.id) {
+                    prioritized.push(node);
+                } else {
+                    rest.push(node);
+                }
+            }
+            prioritized.extend(rest);
+            prioritized.truncate(max_nodes);
+            let kept: HashSet<String> = prioritized.iter().map(|n| n.id.clone()).collect();
+            edges.retain(|e| kept.contains(&e.source) && kept.contains(&e.target));
+            prioritized
+        } else {
+            nodes_map.into_values().collect()
+        };
+
         GraphPayload {
-            mode: match mode {
+            mode: match query.mode {
                 GraphMode::Data => "data",
                 GraphMode::Schema => "schema",
                 GraphMode::Both => "both",
             }
             .to_string(),
-            nodes: nodes_map.into_values().collect(),
+            nodes,
             edges,
+            total_nodes,
+            total_edges,
+            focus_object_id: query.focus_object_id,
+            hops: active_hops,
             truncated,
         }
     }
+}
+
+fn build_undirected_adj(edges: &[GraphEdge]) -> HashMap<String, Vec<String>> {
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for e in edges {
+        adj.entry(e.source.clone())
+            .or_default()
+            .push(e.target.clone());
+        adj.entry(e.target.clone())
+            .or_default()
+            .push(e.source.clone());
+    }
+    adj
+}
+
+/// 0-1 BFS where stepping *into* a `hyperedge` or `link` hub costs 0 extra hop, so traversing
+/// `EntityA -> hyperedge -> EntityB` counts as 1 logical hop.
+fn bfs_ego(
+    nodes_map: &BTreeMap<String, GraphNode>,
+    adj: &HashMap<String, Vec<String>>,
+    seeds: &[String],
+    max_hops: usize,
+) -> HashSet<String> {
+    let mut dist: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for s in seeds {
+        dist.insert(s.clone(), 0);
+        queue.push_back(s.clone());
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        let d = dist[&curr];
+        let Some(neighbors) = adj.get(&curr) else {
+            continue;
+        };
+        for nb in neighbors {
+            let is_hub = nodes_map
+                .get(nb)
+                .is_some_and(|n| n.kind == "hyperedge" || n.kind == "link");
+            let step_cost = if is_hub { 0 } else { 1 };
+            let next_d = d + step_cost;
+            if next_d > max_hops {
+                continue;
+            }
+            if dist.get(nb).is_none_or(|&prev| next_d < prev) {
+                dist.insert(nb.clone(), next_d);
+                if step_cost == 0 {
+                    queue.push_front(nb.clone());
+                } else {
+                    queue.push_back(nb.clone());
+                }
+            }
+        }
+    }
+    dist.into_keys().collect()
 }

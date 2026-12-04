@@ -372,7 +372,13 @@ export const AppShell: React.FC = () => {
           />
           <Route
             path="/graph"
-            element={<KnowledgeGraph kbId={selectedKbId} refreshKey={refreshTick} />}
+            element={
+              <KnowledgeGraph
+                kbId={selectedKbId}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
           />
           <Route
             path="/query"

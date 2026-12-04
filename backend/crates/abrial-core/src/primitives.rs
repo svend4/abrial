@@ -3,13 +3,14 @@ use crate::ids::{ObjectId, Value};
 use crate::storage::Network;
 use std::cmp::Ordering;
 
-/// All 19 built-in Abrial primitive operations (`vr.htm:276-429`, `ddl.htm:584-659`).
+/// Built-in Abrial primitive operations (19 core 2006 primitives + v3.0 `MOD`, `STRLEN`, `NAME`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimitiveOp {
     Add,
     Sub,
     Mul,
     Div,
+    Mod,
     Cat,
     Int,
     Num,
@@ -17,6 +18,8 @@ pub enum PrimitiveOp {
     ToInt,
     ToNum,
     ToStr,
+    StrLen,
+    Name,
     Eq,
     Ne,
     Gt,
@@ -34,6 +37,7 @@ impl PrimitiveOp {
             "SUB" => Some(Self::Sub),
             "MUL" => Some(Self::Mul),
             "DIV" => Some(Self::Div),
+            "MOD" => Some(Self::Mod),
             "CAT" => Some(Self::Cat),
             "INT" => Some(Self::Int),
             "NUM" => Some(Self::Num),
@@ -41,6 +45,8 @@ impl PrimitiveOp {
             "TOINT" => Some(Self::ToInt),
             "TONUM" => Some(Self::ToNum),
             "TOSTR" => Some(Self::ToStr),
+            "STRLEN" => Some(Self::StrLen),
+            "NAME" => Some(Self::Name),
             "EQ" => Some(Self::Eq),
             "NE" => Some(Self::Ne),
             "GT" => Some(Self::Gt),
@@ -56,14 +62,20 @@ impl PrimitiveOp {
     pub fn is_constructor_or_converter(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Num | Self::Str | Self::ToInt | Self::ToNum | Self::ToStr
+            Self::Int
+                | Self::Num
+                | Self::Str
+                | Self::ToInt
+                | Self::ToNum
+                | Self::ToStr
+                | Self::StrLen
         )
     }
 
     pub fn is_mutating_arith_or_cat(self) -> bool {
         matches!(
             self,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Cat
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod | Self::Cat
         )
     }
 
@@ -107,6 +119,14 @@ pub fn apply_mutating_op(op: PrimitiveOp, lhs: &Value, rhs: &Value) -> AbrialRes
             (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(*a as f64 / b))),
             _ => Ok(None),
         },
+        PrimitiveOp::Mod => match (lhs, rhs) {
+            (Value::Int(_), Value::Int(0)) => Ok(None),
+            (Value::Int(a), Value::Int(b)) => Ok(a.checked_rem(*b).map(Value::Int)),
+            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(a % b))),
+            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(Some(Value::num(a % *b as f64))),
+            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num((*a as f64) % b))),
+            _ => Ok(None),
+        },
         PrimitiveOp::Cat => match lhs {
             Value::Str(s) => Ok(Some(Value::Str(format!("{s}{}", rhs.to_abrial_string())))),
             _ => Ok(None),
@@ -117,12 +137,13 @@ pub fn apply_mutating_op(op: PrimitiveOp, lhs: &Value, rhs: &Value) -> AbrialRes
     }
 }
 
-/// Evaluates constructor / converter `INT`, `NUM`, `STR`, `TOINT`, `TONUM`, `TOSTR`.
+/// Evaluates constructor / converter `INT`, `NUM`, `STR`, `TOINT`, `TONUM`, `TOSTR`, `STRLEN`.
 pub fn apply_construct_or_convert(op: PrimitiveOp, src: &Value) -> Option<Value> {
     match op {
         PrimitiveOp::Int | PrimitiveOp::ToInt => src.as_i64().map(Value::Int),
         PrimitiveOp::Num | PrimitiveOp::ToNum => src.as_f64().map(Value::num),
         PrimitiveOp::Str | PrimitiveOp::ToStr => Some(Value::Str(src.to_abrial_string())),
+        PrimitiveOp::StrLen => Some(Value::Int(src.to_abrial_string().chars().count() as i64)),
         _ => None,
     }
 }

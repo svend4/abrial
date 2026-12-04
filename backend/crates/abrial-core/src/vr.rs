@@ -1,7 +1,7 @@
 use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, TermAst};
 use crate::ddl::parse_query_atom;
 use crate::error::{AbrialError, AbrialResult};
-use crate::ids::{AspectType, LinkType, ObjectId, Value};
+use crate::ids::{AspectType, FactId, LinkType, ObjectId, Value};
 use crate::primitives::{
     apply_construct_or_convert, apply_mutating_op, coerce_for_let, eval_comparison, values_equal,
     PrimitiveOp,
@@ -45,6 +45,8 @@ impl Default for QueryOptions {
 pub struct DerivationNode {
     pub atom: String,
     pub kind: String,
+    pub fact_id: Option<FactId>,
+    pub object_ids: Vec<ObjectId>,
     pub bindings: BTreeMap<String, String>,
     pub children: Vec<DerivationNode>,
 }
@@ -276,6 +278,8 @@ impl<'a> VrEvaluator<'a> {
                     Some(DerivationNode {
                         atom: format!("{}({})", ldef.name, arg_strs.join(", ")),
                         kind: ldef.ltype.as_str().to_string(),
+                        fact_id: Some(fid),
+                        object_ids: fact.args.clone(),
                         bindings: frame
                             .env
                             .iter()
@@ -334,7 +338,7 @@ impl<'a> VrEvaluator<'a> {
                 clause.head_args.iter().zip(args.iter()).enumerate()
             {
                 let dom_cls = ldef.aspects[idx].form.domain_class;
-                if let Some(hvar) = head_term.simple_ident() {
+                if let Some(hvar) = head_term.simple_ident().filter(|&v| v != "_") {
                     head_vars.insert(hvar.to_string());
                     match call_arg {
                         QueryArg::BoundObj(oid) => {
@@ -410,7 +414,9 @@ impl<'a> VrEvaluator<'a> {
                     clause.head_args.iter().zip(args.iter()).enumerate()
                 {
                     let dom_cls = ldef.aspects[idx].form.domain_class;
-                    let resolved_head = if let Some(hvar) = head_term.simple_ident() {
+                    let resolved_head = if head_term.simple_ident() == Some("_") {
+                        Some(QueryArg::Wildcard)
+                    } else if let Some(hvar) = head_term.simple_ident() {
                         match sol_frame.env.get(hvar) {
                             Some(Binding::Obj(oid)) => Some(QueryArg::BoundObj(*oid)),
                             Some(Binding::Temp(tidx)) => {
@@ -496,9 +502,20 @@ impl<'a> VrEvaluator<'a> {
                                 None => format!("{t:?}"),
                             })
                             .collect();
+                        let head_obj_ids: Vec<ObjectId> = clause
+                            .head_args
+                            .iter()
+                            .filter_map(|t| {
+                                t.simple_ident()
+                                    .filter(|&v| v != "_")
+                                    .and_then(|v| sol_frame.get_obj(v))
+                            })
+                            .collect();
                         Some(DerivationNode {
                             atom: format!("{}({})", ldef.name, rendered_head.join(", ")),
                             kind: "VIRT".to_string(),
+                            fact_id: None,
+                            object_ids: head_obj_ids,
                             bindings: caller_frame
                                 .env
                                 .iter()
@@ -870,6 +887,29 @@ impl<'a> VrEvaluator<'a> {
             ));
         }
 
+        if op == PrimitiveOp::Name {
+            let (rhs_obj, rhs_val) = self.eval_term_readonly(rhs, frame);
+            let name_str = if let Some(oid) = rhs_obj {
+                self.net.display_object(oid)
+            } else if let Some(rv) = rhs_val {
+                rv.to_abrial_string()
+            } else {
+                return Ok(false);
+            };
+            let constructed = Value::Str(name_str);
+            let Some(var) = lhs.simple_ident().filter(|&v| v != "_") else {
+                let (_, lv) = self.eval_term_readonly(lhs, frame);
+                return Ok(lhs.simple_ident() == Some("_")
+                    || lv.is_some_and(|v| values_equal(&v, &constructed)));
+            };
+            if let Some(existing) = frame.get_val(self.net, var) {
+                return Ok(values_equal(&existing, &constructed));
+            }
+            let tidx = frame.alloc_temp(constructed);
+            frame.env.insert(var.to_string(), Binding::Temp(tidx));
+            return Ok(true);
+        }
+
         if op.is_constructor_or_converter() {
             let (_, rhs_val) = self.eval_term_readonly(rhs, frame);
             let Some(rv) = rhs_val else {
@@ -1001,6 +1041,8 @@ impl<'a> VrEvaluator<'a> {
         Some(DerivationNode {
             atom: format!("{}({} args)", atom.rel_name, atom.args.len()),
             kind: kind.to_string(),
+            fact_id: None,
+            object_ids: Vec::new(),
             bindings: frame
                 .env
                 .iter()

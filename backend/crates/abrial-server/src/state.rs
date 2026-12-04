@@ -1,4 +1,6 @@
-use crate::persistence::{now_unix_secs, DiskStore, JournalEntry, WorkspaceMeta};
+use crate::persistence::{
+    now_unix_secs, DiskStore, JournalEntry, WorkspaceMeta, MAX_SAVED_REVISIONS,
+};
 use abrial_core::{export_ddl, load_ddl, AbrialError, AbrialResult, Network, NucleoConfig};
 use std::collections::BTreeMap;
 use std::fs;
@@ -105,6 +107,7 @@ pub struct Workspace {
     pub undo_stack: Vec<HistorySnapshot>,
     pub redo_stack: Vec<HistorySnapshot>,
     pub journal: Vec<JournalEntry>,
+    pub revision_snapshots: BTreeMap<u64, String>,
 }
 
 impl Workspace {
@@ -126,6 +129,31 @@ impl Workspace {
 
     pub fn redo_label(&self) -> Option<&str> {
         self.redo_stack.last().map(|s| s.label.as_str())
+    }
+
+    pub fn record_revision_snapshot(&mut self, rev: u64, ddl: String) {
+        self.revision_snapshots.insert(rev, ddl);
+        while self.revision_snapshots.len() > MAX_SAVED_REVISIONS {
+            if let Some(&oldest) = self.revision_snapshots.keys().next() {
+                self.revision_snapshots.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn saved_revisions(&self) -> Vec<u64> {
+        self.revision_snapshots.keys().copied().collect()
+    }
+
+    pub fn snapshot_for_revision(&self, rev: u64) -> Option<String> {
+        if let Some(s) = self.revision_snapshots.get(&rev) {
+            return Some(s.clone());
+        }
+        if rev == self.revision {
+            return Some(export_ddl(&self.network));
+        }
+        None
     }
 }
 
@@ -172,6 +200,15 @@ impl WorkspaceManager {
                         load_ddl(&mut net, &ddl, false)?;
                     }
                     let journal = disk.read_journal(&meta.id)?;
+                    let mut revision_snapshots = BTreeMap::new();
+                    for rev in disk.list_revisions(&meta.id)? {
+                        if let Some(snap) = disk.load_revision_snapshot(&meta.id, rev)? {
+                            revision_snapshots.insert(rev, snap);
+                        }
+                    }
+                    revision_snapshots
+                        .entry(meta.revision)
+                        .or_insert_with(|| ddl.clone());
                     mgr.workspaces.insert(
                         meta.id.clone(),
                         Workspace {
@@ -185,6 +222,7 @@ impl WorkspaceManager {
                             undo_stack: Vec::new(),
                             redo_stack: Vec::new(),
                             journal,
+                            revision_snapshots,
                         },
                     );
                 }
@@ -284,6 +322,9 @@ impl WorkspaceManager {
             steps: 0,
             events_count: 0,
         };
+        let initial_snap = export_ddl(&net);
+        let mut revision_snapshots = BTreeMap::new();
+        revision_snapshots.insert(1, initial_snap);
         let ws = Workspace {
             id: id.to_string(),
             name: name.to_string(),
@@ -295,6 +336,7 @@ impl WorkspaceManager {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             journal: vec![entry.clone()],
+            revision_snapshots,
         };
         self.workspaces.insert(id.to_string(), ws);
         self.persist_workspace_and_journal(id, Some(&entry))?;
@@ -338,7 +380,10 @@ impl WorkspaceManager {
                 events_count,
             };
             ws.journal.push(entry.clone());
-            (ws.revision, entry)
+            let snap = export_ddl(&ws.network);
+            let rev = ws.revision;
+            ws.record_revision_snapshot(rev, snap);
+            (rev, entry)
         };
         self.persist_workspace_and_journal(id, Some(&entry))?;
         Ok(new_rev)
@@ -375,6 +420,9 @@ impl WorkspaceManager {
                 events_count: 0,
             };
             ws.journal.push(entry.clone());
+            let snap = export_ddl(&ws.network);
+            let rev = ws.revision;
+            ws.record_revision_snapshot(rev, snap);
             entry
         };
         self.persist_workspace_and_journal(id, Some(&entry))?;
@@ -412,9 +460,44 @@ impl WorkspaceManager {
                 events_count: 0,
             };
             ws.journal.push(entry.clone());
+            let snap = export_ddl(&ws.network);
+            let rev = ws.revision;
+            ws.record_revision_snapshot(rev, snap);
             entry
         };
         self.persist_workspace_and_journal(id, Some(&entry))?;
+        Ok(self.workspaces.get(id).unwrap())
+    }
+
+    /// Restores workspace `id` to a previously saved revision snapshot (undoable via `undo`).
+    pub fn restore_revision(&mut self, id: &str, target_rev: u64) -> AbrialResult<&Workspace> {
+        let (ddl, config) = {
+            let ws = self.workspaces.get(id).ok_or_else(|| {
+                AbrialError::Schema(format!("workspace '{id}' not found"))
+            })?;
+            let ddl = ws.snapshot_for_revision(target_rev).ok_or_else(|| {
+                AbrialError::Schema(format!(
+                    "revision #{target_rev} is not available for workspace '{id}'"
+                ))
+            })?;
+            (ddl, ws.network.config())
+        };
+        let mut restored_net = Network::with_config(config)?;
+        if !ddl.trim().is_empty() {
+            load_ddl(&mut restored_net, &ddl, false)?;
+        }
+        let before_net = {
+            let ws = self.workspaces.get_mut(id).unwrap();
+            std::mem::replace(&mut ws.network, restored_net)
+        };
+        self.record_mutation(
+            id,
+            before_net,
+            "restore_rev",
+            format!("Restore revision #{target_rev}"),
+            0,
+            0,
+        )?;
         Ok(self.workspaces.get(id).unwrap())
     }
 
@@ -495,6 +578,7 @@ impl WorkspaceManager {
         if let Some(ws) = self.workspaces.get(id) {
             let ddl = export_ddl(&ws.network);
             disk.save_snapshot(id, &ddl)?;
+            disk.save_revision_snapshot(id, ws.revision, &ddl)?;
             if let Some(j) = entry {
                 disk.append_journal(id, j)?;
             }

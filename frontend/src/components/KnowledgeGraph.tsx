@@ -1,16 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
+import { useLocation } from 'react-router-dom';
 import {
   abrialApi,
+  ApiError,
   GraphMode,
   GraphNode,
   GraphPayload,
+  LinkDef,
   NavObjectResponse,
 } from '../api/client';
+import { extractHighlightFromResult, GraphHighlight } from '../utils/provenance';
 
 interface KnowledgeGraphProps {
   kbId: string;
   refreshKey?: number;
+  onWorkspaceMutated?: () => void;
+}
+
+interface GraphLocationState {
+  highlight?: GraphHighlight;
 }
 
 interface SimNode extends d3.SimulationNodeDatum {
@@ -48,6 +57,8 @@ function nodeColor(kind: string): string {
       return '#0d9488';
     case 'hyperedge':
       return '#d97706';
+    case 'link':
+      return '#0284c7';
     default:
       return '#2563eb';
   }
@@ -56,18 +67,60 @@ function nodeColor(kind: string): string {
 const SVG_WIDTH = 780;
 const SVG_HEIGHT = 540;
 
-const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 }) => {
+const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
+  kbId,
+  refreshKey = 0,
+  onWorkspaceMutated,
+}) => {
+  const location = useLocation();
+  const navState = (location.state ?? null) as GraphLocationState | null;
+
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [mode, setMode] = useState<GraphMode>('data');
   const [includeNucleo, setIncludeNucleo] = useState(false);
+  const [searchInput, setSearchInput] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [relationFilter, setRelationFilter] = useState('');
+  const [focusObjectId, setFocusObjectId] = useState<number | null>(null);
+  const [focusLabel, setFocusLabel] = useState<string>('');
+  const [hops, setHops] = useState<number>(1);
+  const [workspaceLinks, setWorkspaceLinks] = useState<LinkDef[]>([]);
+
   const [graphData, setGraphData] = useState<GraphPayload | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [highlightExpr, setHighlightExpr] = useState('');
+  const [highlight, setHighlight] = useState<GraphHighlight | null>(navState?.highlight ?? null);
+  const [highlightError, setHighlightError] = useState<string | null>(null);
+  const [isHighlighting, setIsHighlighting] = useState(false);
 
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
   const [navDetail, setNavDetail] = useState<NavObjectResponse | null>(null);
   const [navLoading, setNavLoading] = useState(false);
   const [navError, setNavError] = useState<string | null>(null);
+
+  const [quickFactExpr, setQuickFactExpr] = useState('');
+  const [navActionBusy, setNavActionBusy] = useState(false);
+  const [navActionMsg, setNavActionMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (navState?.highlight) {
+      setHighlight(navState.highlight);
+      setHighlightExpr(navState.highlight.label);
+    }
+  }, [navState]);
+
+  const highlightedFacts = useMemo(
+    () => new Set<number>(highlight?.factIds ?? []),
+    [highlight],
+  );
+  const highlightedObjects = useMemo(
+    () => new Set<number>(highlight?.objectIds ?? []),
+    [highlight],
+  );
+  const hasActiveHighlight =
+    highlightedFacts.size > 0 || highlightedObjects.size > 0;
 
   const inspectObject = useCallback(
     async (objectId: number, fallbackNode?: GraphNode) => {
@@ -77,6 +130,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       }
       setNavLoading(true);
       setNavError(null);
+      setNavActionMsg(null);
       try {
         const nav = await abrialApi.navigateObject(kbId, objectId, includeNucleo);
         setNavDetail(nav);
@@ -95,26 +149,201 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
     setIsLoading(true);
     setError(null);
     try {
-      const payload = await abrialApi.getGraph(kbId, {
-        mode,
-        includeNucleo,
-        limit: 300,
-      });
+      const [payload, wsDetail] = await Promise.all([
+        abrialApi.getGraph(kbId, {
+          mode,
+          includeNucleo,
+          limit: 300,
+          search: appliedSearch || undefined,
+          relation: relationFilter || undefined,
+          focus: focusObjectId,
+          hops,
+        }),
+        abrialApi.getWorkspace(kbId, includeNucleo).catch(() => null),
+      ]);
       setGraphData(payload);
+      if (wsDetail) {
+        setWorkspaceLinks(wsDetail.links);
+      }
     } catch (err) {
       setGraphData(null);
       setError(err instanceof Error ? err.message : 'Failed to load graph');
     } finally {
       setIsLoading(false);
     }
-  }, [kbId, mode, includeNucleo]);
+  }, [kbId, mode, includeNucleo, appliedSearch, relationFilter, focusObjectId, hops]);
 
   useEffect(() => {
+    setFocusObjectId(null);
+    setFocusLabel('');
+    setSearchInput('');
+    setAppliedSearch('');
+    setRelationFilter('');
     setSelectedNode(null);
     setNavDetail(null);
     setNavError(null);
+    setNavActionMsg(null);
+  }, [kbId]);
+
+  useEffect(() => {
     void fetchGraph();
   }, [fetchGraph, refreshKey]);
+
+  const handleApplySearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    setAppliedSearch(searchInput.trim());
+  };
+
+  const handleHighlightVr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const expr = highlightExpr.trim();
+    if (!expr || !kbId) return;
+    setIsHighlighting(true);
+    setHighlightError(null);
+    try {
+      const res = await abrialApi.query(kbId, expr, { trace: true, openScan: false });
+      const extracted = extractHighlightFromResult(expr, res);
+      if (extracted.factIds.length === 0 && extracted.objectIds.length === 0) {
+        setHighlight(null);
+        setHighlightError('Query returned no derivation facts/objects to highlight.');
+      } else {
+        setHighlight(extracted);
+      }
+    } catch (err) {
+      setHighlightError(err instanceof Error ? err.message : 'Highlight query failed');
+    } finally {
+      setIsHighlighting(false);
+    }
+  };
+
+  const handleMoveList = async (
+    linkName: string,
+    aspectName: string,
+    factId: number,
+    newPos: number,
+  ) => {
+    if (!kbId || !navDetail) return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    try {
+      await abrialApi.moveListFact(kbId, {
+        link_name: linkName,
+        aspect_name: aspectName,
+        object_id: navDetail.object_id,
+        fact_id: factId,
+        new_pos: newPos,
+      });
+      setNavActionMsg(`Moved ${linkName} fact #${factId} to position ${newPos + 1}.`);
+      onWorkspaceMutated?.();
+      await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
+    } catch (err) {
+      setNavError(err instanceof Error ? err.message : 'Failed to reorder LIST aspect');
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const handleRetractFact = async (factId: number) => {
+    if (!kbId || !navDetail) return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    try {
+      await abrialApi.deleteFact(kbId, factId);
+      setNavActionMsg(`Retracted fact #${factId}.`);
+      onWorkspaceMutated?.();
+      await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
+    } catch (err) {
+      setNavError(err instanceof Error ? err.message : 'Failed to retract fact');
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const handleQuickAssert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const expr = quickFactExpr.trim();
+    if (!expr || !kbId || !navDetail) return;
+    setNavActionBusy(true);
+    setNavError(null);
+    setNavActionMsg(null);
+    try {
+      const res = await abrialApi.assertFact(kbId, expr);
+      setQuickFactExpr('');
+      setNavActionMsg(`Committed ${expr} (${res.tx.steps} steps).`);
+      onWorkspaceMutated?.();
+      await Promise.all([inspectObject(navDetail.object_id), fetchGraph()]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setNavError(`${err.code}: ${err.message}`);
+      } else {
+        setNavError(err instanceof Error ? err.message : 'Assert failed');
+      }
+    } finally {
+      setNavActionBusy(false);
+    }
+  };
+
+  const serializeCurrentSvg = (): string | null => {
+    if (!svgRef.current) return null;
+    const clone = svgRef.current.cloneNode(true) as SVGSVGElement;
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('width', String(SVG_WIDTH));
+    clone.setAttribute('height', String(SVG_HEIGHT));
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bg.setAttribute('width', '100%');
+    bg.setAttribute('height', '100%');
+    bg.setAttribute('fill', '#f8fafc');
+    clone.insertBefore(bg, clone.firstChild);
+    return new XMLSerializer().serializeToString(clone);
+  };
+
+  const handleExportSvg = () => {
+    const svgText = serializeCurrentSvg();
+    if (!svgText) return;
+    const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${kbId}-graph.svg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportPng = () => {
+    const svgText = serializeCurrentSvg();
+    if (!svgText) return;
+    const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = SVG_WIDTH * 2;
+      canvas.height = SVG_HEIGHT * 2;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.scale(2, 2);
+        ctx.drawImage(img, 0, 0, SVG_WIDTH, SVG_HEIGHT);
+        canvas.toBlob((pngBlob) => {
+          if (pngBlob) {
+            const pngUrl = URL.createObjectURL(pngBlob);
+            const a = document.createElement('a');
+            a.href = pngUrl;
+            a.download = `${kbId}-graph.png`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(pngUrl);
+          }
+        }, 'image/png');
+      }
+      URL.revokeObjectURL(url);
+    };
+    img.src = url;
+  };
 
   useEffect(() => {
     if (!svgRef.current || !graphData) return;
@@ -131,6 +360,22 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
     const simLinks: SimLink[] = graphData.edges
       .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
       .map((e) => ({ ...e }));
+
+    const isEdgeHighlighted = (e: SimLink): boolean =>
+      e.fact_id !== null && highlightedFacts.has(e.fact_id);
+
+    const highlightedNodeIds = new Set<string>();
+    for (const n of simNodes) {
+      if (n.object_id !== null && highlightedObjects.has(n.object_id)) {
+        highlightedNodeIds.add(n.id);
+      }
+    }
+    for (const e of simLinks) {
+      if (isEdgeHighlighted(e)) {
+        if (typeof e.source === 'string') highlightedNodeIds.add(e.source);
+        if (typeof e.target === 'string') highlightedNodeIds.add(e.target);
+      }
+    }
 
     const container = svg.append('g').attr('class', 'graph-viewport');
 
@@ -156,6 +401,19 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       .attr('d', 'M0,-5L10,0L0,5')
       .attr('fill', '#64748b');
 
+    defs
+      .append('marker')
+      .attr('id', 'abrial-arrow-hl')
+      .attr('viewBox', '0 -5 10 10')
+      .attr('refX', 24)
+      .attr('refY', 0)
+      .attr('markerWidth', 7)
+      .attr('markerHeight', 7)
+      .attr('orient', 'auto')
+      .append('path')
+      .attr('d', 'M0,-5L10,0L0,5')
+      .attr('fill', '#059669');
+
     const simulation = d3
       .forceSimulation<SimNode>(simNodes)
       .force(
@@ -176,10 +434,14 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       .data(simLinks)
       .enter()
       .append('line')
-      .attr('stroke', '#94a3b8')
-      .attr('stroke-width', 1.8)
-      .attr('stroke-opacity', 0.85)
-      .attr('marker-end', 'url(#abrial-arrow)');
+      .attr('stroke', (d) => (isEdgeHighlighted(d) ? '#059669' : '#94a3b8'))
+      .attr('stroke-width', (d) => (isEdgeHighlighted(d) ? 3.4 : 1.8))
+      .attr('stroke-opacity', (d) =>
+        hasActiveHighlight ? (isEdgeHighlighted(d) ? 1 : 0.2) : 0.85,
+      )
+      .attr('marker-end', (d) =>
+        isEdgeHighlighted(d) ? 'url(#abrial-arrow-hl)' : 'url(#abrial-arrow)',
+      );
 
     const edgeLabels = container
       .append('g')
@@ -190,7 +452,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       .append('text')
       .text((d) => (d.aspect_name ? `${d.relation}.${d.aspect_name}` : d.relation))
       .attr('font-size', '10px')
-      .attr('fill', '#475569')
+      .attr('fill', (d) => (isEdgeHighlighted(d) ? '#047857' : '#475569'))
+      .attr('font-weight', (d) => (isEdgeHighlighted(d) ? '700' : '400'))
+      .attr('opacity', (d) => (hasActiveHighlight ? (isEdgeHighlighted(d) ? 1 : 0.25) : 1))
       .attr('text-anchor', 'middle');
 
     const dragBehavior = d3
@@ -217,7 +481,12 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       .data(simNodes)
       .enter()
       .append('g')
-      .attr('class', 'graph-node')
+      .attr('class', (d) =>
+        highlightedNodeIds.has(d.id) ? 'graph-node highlighted-node' : 'graph-node',
+      )
+      .attr('opacity', (d) =>
+        hasActiveHighlight ? (highlightedNodeIds.has(d.id) ? 1 : 0.28) : 1,
+      )
       .style('cursor', 'pointer')
       .call(dragBehavior)
       .on('click', (_event: MouseEvent, d: SimNode) => {
@@ -233,16 +502,25 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
     nodeGroup.each(function renderShape(d) {
       const g = d3.select<SVGGElement, SimNode>(this);
       const fill = nodeColor(d.kind);
-      const stroke = d.is_nucleo ? '#0f172a' : '#ffffff';
-      const dash = d.is_nucleo ? '3,2' : null;
+      const isHl = highlightedNodeIds.has(d.id);
+      const isFocus = focusObjectId !== null && d.object_id === focusObjectId;
+      const stroke = isHl
+        ? '#10b981'
+        : isFocus
+          ? '#f59e0b'
+          : d.is_nucleo
+            ? '#0f172a'
+            : '#ffffff';
+      const strokeWidth = isHl || isFocus ? 3.5 : 2;
+      const dash = d.is_nucleo && !isHl ? '3,2' : null;
 
       if (d.kind === 'hyperedge') {
         g.append('polygon')
           .attr('points', '0,-16 16,0 0,16 -16,0')
           .attr('fill', fill)
           .attr('stroke', stroke)
-          .attr('stroke-width', 2);
-      } else if (d.kind === 'class') {
+          .attr('stroke-width', strokeWidth);
+      } else if (d.kind === 'class' || d.kind === 'link') {
         g.append('rect')
           .attr('x', -20)
           .attr('y', -14)
@@ -251,7 +529,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
           .attr('rx', 6)
           .attr('fill', fill)
           .attr('stroke', stroke)
-          .attr('stroke-width', 2)
+          .attr('stroke-width', strokeWidth)
           .attr('stroke-dasharray', dash);
       } else if (d.kind === 'value') {
         g.append('rect')
@@ -262,13 +540,13 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
           .attr('rx', 11)
           .attr('fill', fill)
           .attr('stroke', stroke)
-          .attr('stroke-width', 2);
+          .attr('stroke-width', strokeWidth);
       } else {
         g.append('circle')
           .attr('r', 18)
           .attr('fill', fill)
           .attr('stroke', stroke)
-          .attr('stroke-width', 2)
+          .attr('stroke-width', strokeWidth)
           .attr('stroke-dasharray', dash);
       }
 
@@ -302,7 +580,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
       simulation.stop();
       svg.selectAll('*').remove();
     };
-  }, [graphData, inspectObject]);
+  }, [graphData, inspectObject, hasActiveHighlight, highlightedFacts, highlightedObjects, focusObjectId]);
 
   if (!kbId) {
     return <div className="empty-state">Select a workspace to visualize its semantic graph.</div>;
@@ -314,8 +592,8 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
         <div>
           <h2>n-ary Semantic Graph &amp; Aspect Navigator</h2>
           <p className="subtitle">
-            Binary links render as direct edges; n-ary links (arity ≥ 3) render as explicit amber
-            hyperedge hubs. Click any object node to navigate its non-empty aspects.
+            Search, filter by relation, inspect 1–3 hop ego-graphs, highlight VR proof paths, and
+            edit facts or LIST order directly from the Aspect Navigator.
           </p>
         </div>
         <div className="filter-bar">
@@ -339,11 +617,135 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
             />
             Include Nucleo
           </label>
+          <button type="button" className="btn-secondary" onClick={handleExportSvg}>
+            Export SVG
+          </button>
+          <button type="button" className="btn-secondary" onClick={handleExportPng}>
+            Export PNG
+          </button>
           <button type="button" className="btn-secondary" onClick={() => void fetchGraph()}>
             Reload
           </button>
         </div>
       </div>
+
+      <div className="graph-controls-strip">
+        <form onSubmit={handleApplySearch} className="inline-filter-form">
+          <input
+            type="text"
+            aria-label="Search graph nodes"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search node or class..."
+            className="compact-input"
+          />
+          <button type="submit" className="btn-ghost">
+            Search
+          </button>
+          {appliedSearch && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                setSearchInput('');
+                setAppliedSearch('');
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </form>
+
+        <label className="select-label">
+          Relation:
+          <select
+            aria-label="Filter graph by relation"
+            value={relationFilter}
+            onChange={(e) => setRelationFilter(e.target.value)}
+          >
+            <option value="">All relations</option>
+            <option value="ISA">ISA</option>
+            {workspaceLinks.map((l) => (
+              <option key={l.id} value={l.name}>
+                {l.name}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <form onSubmit={handleHighlightVr} className="inline-filter-form">
+          <input
+            type="text"
+            aria-label="Highlight VR query on graph"
+            value={highlightExpr}
+            onChange={(e) => setHighlightExpr(e.target.value)}
+            placeholder="Highlight VR path (e.g. Брат(Анна, B))"
+            className="compact-input vr-hl-input"
+          />
+          <button type="submit" className="btn-ghost" disabled={isHighlighting || !highlightExpr.trim()}>
+            {isHighlighting ? 'Proving...' : 'Highlight Path'}
+          </button>
+          {highlight && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                setHighlight(null);
+                setHighlightError(null);
+              }}
+            >
+              Clear Highlight
+            </button>
+          )}
+        </form>
+      </div>
+
+      {(focusObjectId !== null || highlight) && (
+        <div className="active-filters-bar">
+          {focusObjectId !== null && (
+            <div className="filter-chip ego-chip">
+              <strong>Ego-Graph:</strong> {focusLabel || `OID #${focusObjectId}`}
+              <div className="hop-buttons" role="group" aria-label="Ego-graph hop depth">
+                {[1, 2, 3].map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    className={hops === h ? 'hop-btn active' : 'hop-btn'}
+                    onClick={() => setHops(h)}
+                  >
+                    {h}h
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="chip-close"
+                onClick={() => {
+                  setFocusObjectId(null);
+                  setFocusLabel('');
+                }}
+              >
+                Clear focus
+              </button>
+            </div>
+          )}
+          {highlight && (
+            <div className="filter-chip hl-chip">
+              <strong>VR Proof Highlight:</strong> <code>{highlight.label}</code> (
+              {highlight.factIds.length} facts · {highlight.objectIds.length} objects)
+              <button
+                type="button"
+                className="chip-close"
+                onClick={() => setHighlight(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {highlightError && <div className="error inline-alert">{highlightError}</div>}
 
       <div className="legend-row">
         <span className="legend-item">
@@ -361,6 +763,10 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
         {graphData && (
           <span className="muted">
             {graphData.nodes.length} nodes · {graphData.edges.length} edges
+            {graphData.total_nodes !== undefined &&
+            graphData.total_nodes !== graphData.nodes.length
+              ? ` (filtered from ${graphData.total_nodes})`
+              : ''}
             {graphData.truncated ? ' (truncated to limit)' : ''}
           </span>
         )}
@@ -374,8 +780,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
             <div className="loading">Building n-ary graph projection...</div>
           ) : graphData && graphData.nodes.length === 0 ? (
             <div className="empty-state">
-              No nodes in <strong>{mode}</strong> mode. Try switching to <strong>Schema</strong> or{' '}
-              <strong>Both</strong>, or enable <strong>Include Nucleo</strong>.
+              No nodes match the current filter in <strong>{mode}</strong> mode. Try clearing
+              search/focus, switching to <strong>Schema</strong> or <strong>Both</strong>, or
+              enabling <strong>Include Nucleo</strong>.
             </div>
           ) : (
             <svg
@@ -392,8 +799,8 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
           <h3>Object-Aspect Navigator</h3>
           {!selectedNode ? (
             <p className="muted">
-              Click any entity, class, or value node in the graph to inspect its non-empty Abrial
-              aspects via <code>GET /nav/&#123;oid&#125;</code>.
+              Click any entity, class, or value node in the graph to inspect and edit its aspects,
+              reorder <code>LIST</code> elements, or focus a 1–3 hop ego-graph.
             </p>
           ) : selectedNode.object_id === null ? (
             <div>
@@ -408,7 +815,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
             </div>
           ) : navLoading ? (
             <div className="loading">Loading aspects...</div>
-          ) : navError ? (
+          ) : navError && !navDetail ? (
             <div className="error inline-alert">{navError}</div>
           ) : navDetail ? (
             <div className="nav-detail">
@@ -421,6 +828,38 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
                 </div>
                 {navDetail.is_nucleo && <span className="tag nucleo-tag">Nucleo</span>}
               </div>
+
+              <div className="nav-quick-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    setFocusObjectId(navDetail.object_id);
+                    setFocusLabel(navDetail.display);
+                    setHops(1);
+                  }}
+                >
+                  Focus Ego (1h)
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    setFocusObjectId(navDetail.object_id);
+                    setFocusLabel(navDetail.display);
+                    setHops(2);
+                  }}
+                >
+                  Focus Ego (2h)
+                </button>
+              </div>
+
+              {navError && <div className="error inline-alert">{navError}</div>}
+              {navActionMsg && (
+                <div className="success-box" role="status">
+                  {navActionMsg}
+                </div>
+              )}
 
               {navDetail.aspects.length === 0 ? (
                 <p className="muted">No non-empty aspects for this object under current filter.</p>
@@ -440,33 +879,84 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
                         </span>
                       </div>
                       <ul className="nav-fact-list">
-                        {grp.facts.map((fact) => (
-                          <li key={fact.id}>
-                            <span className="muted">#{fact.id}</span>{' '}
-                            <code>{fact.relation}</code>(
-                            {fact.args.map((arg, idx) => (
-                              <React.Fragment key={`${fact.id}-${idx}`}>
-                                {idx > 0 ? ', ' : ''}
+                        {grp.facts.map((fact, factIdx) => (
+                          <li key={fact.id} className="nav-fact-row">
+                            <span className="nav-fact-expr">
+                              <span className="muted">#{fact.id}</span>{' '}
+                              <code>{fact.relation}</code>(
+                              {fact.args.map((arg, idx) => (
+                                <React.Fragment key={`${fact.id}-${idx}`}>
+                                  {idx > 0 ? ', ' : ''}
+                                  <button
+                                    type="button"
+                                    className="link-chip"
+                                    onClick={() =>
+                                      void inspectObject(arg.object_id, {
+                                        id: `obj:${arg.object_id}`,
+                                        object_id: arg.object_id,
+                                        kind: 'object',
+                                        label: arg.display,
+                                        class_name: arg.class_name,
+                                        categ: null,
+                                        is_nucleo: false,
+                                      })
+                                    }
+                                  >
+                                    {arg.display}
+                                  </button>
+                                </React.Fragment>
+                              ))}
+                              )
+                            </span>
+                            <span className="nav-fact-controls">
+                              {grp.summary.aspect_type === 'LIST' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="mini-icon-btn"
+                                    aria-label={`Move fact #${fact.id} up`}
+                                    disabled={navActionBusy || factIdx === 0}
+                                    onClick={() =>
+                                      void handleMoveList(
+                                        grp.summary.link_name,
+                                        grp.summary.aspect_name,
+                                        fact.id,
+                                        factIdx - 1,
+                                      )
+                                    }
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="mini-icon-btn"
+                                    aria-label={`Move fact #${fact.id} down`}
+                                    disabled={navActionBusy || factIdx === grp.facts.length - 1}
+                                    onClick={() =>
+                                      void handleMoveList(
+                                        grp.summary.link_name,
+                                        grp.summary.aspect_name,
+                                        fact.id,
+                                        factIdx + 1,
+                                      )
+                                    }
+                                  >
+                                    ↓
+                                  </button>
+                                </>
+                              )}
+                              {!fact.is_nucleo && (
                                 <button
                                   type="button"
-                                  className="link-chip"
-                                  onClick={() =>
-                                    void inspectObject(arg.object_id, {
-                                      id: `obj:${arg.object_id}`,
-                                      object_id: arg.object_id,
-                                      kind: 'entity',
-                                      label: arg.display,
-                                      class_name: arg.class_name,
-                                      categ: null,
-                                      is_nucleo: false,
-                                    })
-                                  }
+                                  className="mini-icon-btn danger"
+                                  aria-label={`Retract fact #${fact.id}`}
+                                  disabled={navActionBusy}
+                                  onClick={() => void handleRetractFact(fact.id)}
                                 >
-                                  {arg.display}
+                                  ×
                                 </button>
-                              </React.Fragment>
-                            ))}
-                            )
+                              )}
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -474,6 +964,27 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({ kbId, refreshKey = 0 })
                   ))}
                 </div>
               )}
+
+              <form onSubmit={handleQuickAssert} className="nav-assert-form">
+                <label className="nav-assert-label">
+                  Quick Assert Fact
+                  <input
+                    type="text"
+                    aria-label="Quick assert fact for selected object"
+                    value={quickFactExpr}
+                    onChange={(e) => setQuickFactExpr(e.target.value)}
+                    placeholder={`e.g. Rel(${navDetail.display}, ...)`}
+                    className="compact-input"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="btn-ghost"
+                  disabled={navActionBusy || !quickFactExpr.trim()}
+                >
+                  + Assert
+                </button>
+              </form>
             </div>
           ) : null}
         </aside>
