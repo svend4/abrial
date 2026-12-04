@@ -12,6 +12,7 @@ import {
   HealthResponse,
   WorkspaceSummary,
 } from './api/client';
+import Dialog4Workbench from './components/Dialog4Workbench';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
 import InnovationLab from './components/InnovationLab';
@@ -40,6 +41,8 @@ export const AppShell: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [historyBusy, setHistoryBusy] = useState(false);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [offlineOutboxCount, setOfflineOutboxCount] = useState(0);
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newName, setNewName] = useState('');
@@ -252,6 +255,16 @@ export const AppShell: React.FC = () => {
             </button>
           )}
 
+          <button
+            type="button"
+            className="btn-header"
+            title="Toggle Local WASM Offline-First mode (IndexedDB + CRDT)"
+            onClick={() => setOfflineMode((prev) => !prev)}
+          >
+            {offlineMode ? '⚡ Offline WASM' : 'Online'}
+            {offlineOutboxCount > 0 ? ` · ${offlineOutboxCount} CRDT` : ''}
+          </button>
+
           <div
             className="status"
             title={
@@ -301,6 +314,9 @@ export const AppShell: React.FC = () => {
         </NavLink>
         <NavLink to="/trust" className={({ isActive }) => (isActive ? 'active' : '')}>
           Trust &amp; Provenance
+        </NavLink>
+        <NavLink to="/dialog4" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Dialog 2D &amp; Offline
         </NavLink>
       </nav>
 
@@ -482,6 +498,21 @@ export const AppShell: React.FC = () => {
               <TrustGovernanceWorkbench
                 kbId={selectedKbId}
                 revision={activeWorkspace?.revision}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/dialog4"
+            element={
+              <Dialog4Workbench
+                kbId={selectedKbId}
+                workspaceName={activeWorkspace?.name}
+                preset={activeWorkspace?.preset}
+                revision={activeWorkspace?.revision}
+                offlineMode={offlineMode}
+                onToggleOfflineMode={setOfflineMode}
+                onOutboxCountChange={setOfflineOutboxCount}
                 onWorkspaceMutated={handleWorkspaceMutated}
               />
             }

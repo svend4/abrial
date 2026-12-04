@@ -3,6 +3,7 @@ pub mod analysis;
 pub mod crdt;
 pub mod custom_prim;
 pub mod ddl;
+pub mod dialog4;
 pub mod ed25519;
 pub mod error;
 pub mod explain;
@@ -38,6 +39,10 @@ pub use custom_prim::{
 pub use ddl::{
     export_ddl, export_ddl_scoped, load_ddl, load_statements, parse_ddl, parse_query_atom,
     ExportScope, LoadReport,
+};
+pub use dialog4::{
+    ActionLogEntry, Dialog4AcceptContext, Dialog4CommandResult, Dialog4State, DistillReport,
+    DraftCell, DraftCellStatus, StreamMessage,
 };
 pub use ed25519::{
     bytes_to_hex, hex_to_bytes_32, hex_to_bytes_64, sha512_bytes, sha512_hex,

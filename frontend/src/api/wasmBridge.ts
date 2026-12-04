@@ -108,4 +108,128 @@ export class AbrialWasmEngine {
       };
     }>({ op: "verify_auditor_bundle", bundle });
   }
+
+  /** Stage 12: Create a stateful local-first WASM session with embedded Lamport CRDT. */
+  sessionCreate(peerId = "browser-wasm", strictV16 = false) {
+    return this.exec<{ ok: boolean; session_id?: number; error?: { code: string; message: string } }>({
+      op: "session_create",
+      peer_id: peerId,
+      strict_v16: strictV16,
+    });
+  }
+
+  sessionLoadDdl(sessionId: number, ddl: string, runRules = true, recordCrdt = false) {
+    return this.exec<{
+      ok: boolean;
+      stats?: Record<string, number>;
+      crdt_op?: Record<string, unknown> | null;
+      error?: { code: string; message: string };
+    }>({
+      op: "session_load_ddl",
+      session_id: sessionId,
+      ddl,
+      run_rules: runRules,
+      record_crdt: recordCrdt,
+    });
+  }
+
+  sessionQuery(sessionId: number, expr: string, openScan = true, trace = true) {
+    return this.exec<{
+      ok: boolean;
+      result?: { relation: string; columns: string[]; rows: Array<{ bindings: Record<string, string> }> };
+      error?: { code: string; message: string };
+    }>({
+      op: "session_query",
+      session_id: sessionId,
+      expr,
+      open_scan: openScan,
+      trace,
+    });
+  }
+
+  sessionAssertFact(sessionId: number, expr: string) {
+    return this.exec<{
+      ok: boolean;
+      tx?: { committed: boolean; steps: number; trace: string[] };
+      crdt_op?: { op_id: string; peer_id: string; lamport_clock: number; kind: 'assert_fact'; expr: string };
+      stats?: Record<string, number>;
+      ddl?: string;
+      error?: { code: string; message: string };
+    }>({
+      op: "session_assert_fact",
+      session_id: sessionId,
+      expr,
+    });
+  }
+
+  sessionCrdtSync(sessionId: number, ops: unknown[], sinceClock = 0, runRules = true) {
+    return this.exec<{
+      ok: boolean;
+      report?: {
+        local_peer: string;
+        server_clock: number;
+        applied_count: number;
+        skipped_duplicates: number;
+        conflicts: Array<{ op_id: string; peer_id: string; lamport_clock: number; reason: string }>;
+        delta_for_peer: unknown[];
+      };
+      ddl?: string;
+      error?: { code: string; message: string };
+    }>({
+      op: "session_crdt_sync",
+      session_id: sessionId,
+      ops,
+      since_clock: sinceClock,
+      run_rules: runRules,
+    });
+  }
+
+  sessionDialog4Command(
+    sessionId: number,
+    command: string,
+    actorId = "local_user",
+    actorKind: "human" | "machine" = "human",
+  ) {
+    return this.exec<{
+      ok: boolean;
+      result?: Record<string, unknown>;
+      dialog4?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "session_dialog4_command",
+      session_id: sessionId,
+      command,
+      actor_id: actorId,
+      actor_kind: actorKind,
+      timestamp: Math.floor(Date.now() / 1000),
+    });
+  }
+
+  sessionDialog4Distill(sessionId: number, actorId = "ai_extractor") {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      dialog4?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "session_dialog4_distill",
+      session_id: sessionId,
+      actor_id: actorId,
+      timestamp: Math.floor(Date.now() / 1000),
+    });
+  }
+
+  sessionExportDdl(sessionId: number) {
+    return this.exec<{ ok: boolean; ddl?: string }>({
+      op: "session_export_ddl",
+      session_id: sessionId,
+    });
+  }
+
+  sessionDrop(sessionId: number) {
+    return this.exec<{ ok: boolean; dropped?: boolean }>({
+      op: "session_drop",
+      session_id: sessionId,
+    });
+  }
 }

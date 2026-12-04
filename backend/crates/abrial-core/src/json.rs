@@ -3,6 +3,10 @@ use crate::analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict
 use crate::crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtSyncReport};
 use crate::custom_prim::CustomPrimitiveDef;
 use crate::ddl::LoadReport;
+use crate::dialog4::{
+    ActionLogEntry, Dialog4CommandResult, Dialog4State, DistillReport, DraftCell, DraftCellStatus,
+    StreamMessage,
+};
 use crate::explain::{ExplainClausePlan, ExplainStep, QueryPlan};
 use crate::explain_levels::{
     AnalystProjection, AuditorBundleCheck, AuditorProjection, EvidenceFactItem, EvidenceProjection,
@@ -2403,5 +2407,312 @@ pub fn auditor_bundle_check_to_json(c: &AuditorBundleCheck) -> String {
         c.checked_events,
         c.valid_event_signatures,
         errs.join(",")
+    )
+}
+
+// =============================================================================
+// Stage 12: 4-Beat AI2DTab Dialog (`L1 -> L2 -> L3 -> L4`) JSON
+// =============================================================================
+
+pub fn stream_message_to_json(m: &StreamMessage) -> String {
+    let tags: Vec<String> = m.tags.iter().map(|t| json_str(t)).collect();
+    format!(
+        "{{\"id\":{},\"speaker\":{},\"actor_id\":{},\"text\":{},\"timestamp\":{},\"source_query\":{},\"tags\":[{}]}}",
+        json_str(&m.id),
+        json_str(m.speaker.as_str()),
+        json_str(&m.actor_id),
+        json_str(&m.text),
+        m.timestamp,
+        json_opt_str(m.source_query.as_deref()),
+        tags.join(",")
+    )
+}
+
+pub fn parse_stream_message_json(v: &JsonValue) -> Result<StreamMessage, String> {
+    let tags = v
+        .get("tags")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(StreamMessage {
+        id: v
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing message id")?
+            .to_string(),
+        speaker: v
+            .get("speaker")
+            .and_then(JsonValue::as_str)
+            .and_then(ActorKind::parse)
+            .unwrap_or(ActorKind::Human),
+        actor_id: v
+            .get("actor_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("anonymous")
+            .to_string(),
+        text: v
+            .get("text")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        timestamp: v.get("timestamp").and_then(JsonValue::as_u64).unwrap_or(0),
+        source_query: v
+            .get("source_query")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        tags,
+    })
+}
+
+pub fn draft_cell_to_json(c: &DraftCell) -> String {
+    let l1s: Vec<String> = c.source_l1_ids.iter().map(|s| json_str(s)).collect();
+    let fids: Vec<String> = c
+        .applied_fact_ids
+        .iter()
+        .map(|f| f.get().to_string())
+        .collect();
+    format!(
+        "{{\"cell_id\":{},\"row_label\":{},\"col_label\":{},\"title\":{},\"candidate_ddl\":{},\"note\":{},\"source_l1_ids\":[{}],\"author_id\":{},\"author_kind\":{},\"status\":{},\"score_10\":{:.1},\"dry_run_ok\":{},\"dry_run_error\":{},\"linked_proposal_id\":{},\"applied_fact_ids\":[{}],\"created_at\":{}}}",
+        json_str(&c.cell_id),
+        json_str(&c.row_label),
+        json_str(&c.col_label),
+        json_str(&c.title),
+        json_str(&c.candidate_ddl),
+        json_str(&c.note),
+        l1s.join(","),
+        json_str(&c.author_id),
+        json_str(c.author_kind.as_str()),
+        json_str(c.status.as_str()),
+        c.score_10,
+        c.dry_run_ok,
+        json_opt_str(c.dry_run_error.as_deref()),
+        json_opt_str(c.linked_proposal_id.as_deref()),
+        fids.join(","),
+        c.created_at
+    )
+}
+
+pub fn parse_draft_cell_json(v: &JsonValue) -> Result<DraftCell, String> {
+    let source_l1_ids = v
+        .get("source_l1_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let applied_fact_ids = v
+        .get("applied_fact_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_u64)
+                .filter_map(FactId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(DraftCell {
+        cell_id: v
+            .get("cell_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing cell_id")?
+            .to_string(),
+        row_label: v
+            .get("row_label")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        col_label: v
+            .get("col_label")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        title: v
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        candidate_ddl: v
+            .get("candidate_ddl")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        note: v
+            .get("note")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        source_l1_ids,
+        author_id: v
+            .get("author_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("ai_extractor")
+            .to_string(),
+        author_kind: v
+            .get("author_kind")
+            .and_then(JsonValue::as_str)
+            .and_then(ActorKind::parse)
+            .unwrap_or(ActorKind::Machine),
+        status: v
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .and_then(DraftCellStatus::parse)
+            .unwrap_or(DraftCellStatus::Planted),
+        score_10: v.get("score_10").and_then(JsonValue::as_f64).unwrap_or(0.0),
+        dry_run_ok: v
+            .get("dry_run_ok")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        dry_run_error: v
+            .get("dry_run_error")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        linked_proposal_id: v
+            .get("linked_proposal_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from),
+        applied_fact_ids,
+        created_at: v.get("created_at").and_then(JsonValue::as_u64).unwrap_or(0),
+    })
+}
+
+pub fn action_log_entry_to_json(a: &ActionLogEntry) -> String {
+    format!(
+        "{{\"action_id\":{},\"kind\":{},\"expr\":{},\"ok\":{},\"summary\":{},\"output_preview\":{},\"timestamp\":{}}}",
+        json_str(&a.action_id),
+        json_str(&a.kind),
+        json_str(&a.expr),
+        a.ok,
+        json_str(&a.summary),
+        json_str(&a.output_preview),
+        a.timestamp
+    )
+}
+
+pub fn parse_action_log_entry_json(v: &JsonValue) -> Result<ActionLogEntry, String> {
+    Ok(ActionLogEntry {
+        action_id: v
+            .get("action_id")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing action_id")?
+            .to_string(),
+        kind: v
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("query")
+            .to_string(),
+        expr: v
+            .get("expr")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        ok: v.get("ok").and_then(JsonValue::as_bool).unwrap_or(true),
+        summary: v
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        output_preview: v
+            .get("output_preview")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string(),
+        timestamp: v.get("timestamp").and_then(JsonValue::as_u64).unwrap_or(0),
+    })
+}
+
+pub fn dialog4_state_to_json(s: &Dialog4State) -> String {
+    let stream: Vec<String> = s.stream.iter().map(stream_message_to_json).collect();
+    let cells: Vec<String> = s.cells.values().map(draft_cell_to_json).collect();
+    let actions: Vec<String> = s.actions.iter().map(action_log_entry_to_json).collect();
+    let rows: Vec<String> = s.rows().iter().map(|r| json_str(r)).collect();
+    let cols: Vec<String> = s.cols().iter().map(|c| json_str(c)).collect();
+    format!(
+        "{{\"version\":1,\"rows\":[{}],\"cols\":[{}],\"avg_score_10\":{:.1},\"next_msg_seq\":{},\"next_cell_seq\":{},\"next_action_seq\":{},\"stream\":[{}],\"cells\":[{}],\"actions\":[{}]}}",
+        rows.join(","),
+        cols.join(","),
+        s.avg_score_10(),
+        s.next_msg_seq,
+        s.next_cell_seq,
+        s.next_action_seq,
+        stream.join(","),
+        cells.join(","),
+        actions.join(",")
+    )
+}
+
+pub fn parse_dialog4_state_json(v: &JsonValue) -> Result<Dialog4State, String> {
+    let mut state = Dialog4State {
+        next_msg_seq: v
+            .get("next_msg_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        next_cell_seq: v
+            .get("next_cell_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        next_action_seq: v
+            .get("next_action_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        ..Dialog4State::default()
+    };
+    if let Some(arr) = v.get("stream").and_then(JsonValue::as_array) {
+        for item in arr {
+            state.stream.push(parse_stream_message_json(item)?);
+        }
+    }
+    if let Some(arr) = v.get("cells").and_then(JsonValue::as_array) {
+        for item in arr {
+            let cell = parse_draft_cell_json(item)?;
+            state.cells.insert(cell.cell_id.clone(), cell);
+        }
+    }
+    if let Some(arr) = v.get("actions").and_then(JsonValue::as_array) {
+        for item in arr {
+            state.actions.push(parse_action_log_entry_json(item)?);
+        }
+    }
+    state.rebuild_counters();
+    Ok(state)
+}
+
+pub fn dialog4_command_result_to_json(r: &Dialog4CommandResult) -> String {
+    let lines: Vec<String> = r.output_lines.iter().map(|l| json_str(l)).collect();
+    let cnt = r
+        .count_value
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"command\":{},\"verb\":{},\"ok\":{},\"summary\":{},\"output_lines\":[{}],\"created_message_id\":{},\"affected_cell_id\":{},\"linked_proposal_id\":{},\"action_id\":{},\"count_value\":{}}}",
+        json_str(&r.command),
+        json_str(&r.verb),
+        r.ok,
+        json_str(&r.summary),
+        lines.join(","),
+        json_opt_str(r.created_message_id.as_deref()),
+        json_opt_str(r.affected_cell_id.as_deref()),
+        json_opt_str(r.linked_proposal_id.as_deref()),
+        json_opt_str(r.action_id.as_deref()),
+        cnt
+    )
+}
+
+pub fn distill_report_to_json(r: &DistillReport) -> String {
+    let cells: Vec<String> = r.planted_cells.iter().map(draft_cell_to_json).collect();
+    let notes: Vec<String> = r.notes.iter().map(|n| json_str(n)).collect();
+    format!(
+        "{{\"scanned_messages\":{},\"planted_count\":{},\"planted_cells\":[{}],\"notes\":[{}]}}",
+        r.scanned_messages,
+        r.planted_cells.len(),
+        cells.join(","),
+        notes.join(",")
     )
 }

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
+import Dialog4Workbench from './components/Dialog4Workbench';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
 import InnovationLab from './components/InnovationLab';
@@ -12,6 +13,7 @@ import RuleDebugger from './components/RuleDebugger';
 import SemanticSearch from './components/SemanticSearch';
 import TrustGovernanceWorkbench from './components/TrustGovernanceWorkbench';
 import WorkspaceOverview from './components/WorkspaceOverview';
+import { offlineStore } from './storage/offlineStore';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(status === 204 ? null : JSON.stringify(body), {
@@ -2614,5 +2616,192 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: /5\. Auditor/ }));
     expect(await screen.findByText(/ВСЕ ПОДПИСИ Ed25519 ВАЛИДНЫ/)).toBeInTheDocument();
+  });
+
+  it('Stage 12 Dialog4Workbench runs 4-beat L1->L2->L3->L4 flow, enforces Machine block, and persists OfflineStore CRDT outbox', async () => {
+    offlineStore.resetMemoryFallback();
+    await offlineStore.saveWorkspaceSnapshot({
+      kbId: 'spec-matrix',
+      name: 'Spec Matrix',
+      preset: 'spec-matrix',
+      ddl: 'Component:CLASS()',
+      revision: 3,
+      peerId: 'browser-spec-matrix',
+      lamportClock: 1,
+      lastSyncedAt: Date.now(),
+    });
+    await offlineStore.enqueueCrdtOp('spec-matrix', {
+      op_id: 'browser-spec-matrix#1',
+      peer_id: 'browser-spec-matrix',
+      lamport_clock: 1,
+      kind: 'assert_fact',
+      expr: 'TestCheck(UI_SaveBtn, A_Proxy, "retry", "v2", "measured_pass")',
+    });
+    expect((await offlineStore.getOutboxOps('spec-matrix')).length).toBe(1);
+
+    let seeded = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const demoState = {
+        version: 1,
+        rows: ['UI_SaveBtn'],
+        cols: ['A_Proxy'],
+        avg_score_10: 9.0,
+        next_msg_seq: 2,
+        next_cell_seq: 1,
+        next_action_seq: 1,
+        stream: [
+          {
+            id: 'm-0001',
+            speaker: 'human',
+            actor_id: 'analyst_alice',
+            text: 'Check CSRF retry step',
+            timestamp: 1000,
+            source_query: null,
+            tags: ['brief'],
+          },
+          {
+            id: 'm-0002',
+            speaker: 'machine',
+            actor_id: 'abrial_engine',
+            text: '[FETCH ReachesVia] matched 1 row',
+            timestamp: 1001,
+            source_query: 'ReachesVia(UI_SaveBtn, D_DbRecord)',
+            tags: ['fetch'],
+          },
+        ],
+        cells: [
+          {
+            cell_id: 'c-0001',
+            row_label: 'UI_SaveBtn',
+            col_label: 'A_Proxy',
+            title: 'AI Draft: UI_SaveBtn -> A_Proxy',
+            candidate_ddl: 'TestCheck(UI_SaveBtn, A_Proxy, "assert_csrf", "v2", "measured_pass")',
+            note: 'Extracted from L1',
+            source_l1_ids: ['m-0001'],
+            author_id: 'ai_extractor',
+            author_kind: 'machine',
+            status: 'planted',
+            score_10: 9.0,
+            dry_run_ok: true,
+            dry_run_error: null,
+            linked_proposal_id: null,
+            applied_fact_ids: [],
+            created_at: 1000,
+          },
+        ],
+        actions: [
+          {
+            action_id: 'a-0001',
+            kind: 'fetch',
+            expr: 'ReachesVia(UI_SaveBtn, D_DbRecord)',
+            ok: true,
+            summary: 'L3 query matched 1 row',
+            output_preview: 'TRUE',
+            timestamp: 1001,
+          },
+        ],
+      };
+
+      if (url.includes('/dialog4/demo-seed') && method === 'POST') {
+        seeded = true;
+        return jsonResponse({
+          revision: 4,
+          dialog4: demoState,
+          demo_seeds: { ai_extractor: 'a'.repeat(64), guardian_bob: 'b'.repeat(64) },
+        });
+      }
+      if (url.includes('/dialog4/cells/c-0001/accept') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.reviewer_id === 'ai_extractor') {
+          return jsonResponse(
+            {
+              error: {
+                code: 'MACHINE_CANNOT_APPROVE_CANON',
+                message: 'Machine actor cannot promote L2 cell to L3 Canon',
+              },
+            },
+            403,
+          );
+        }
+        return jsonResponse({
+          revision: 5,
+          cell: { ...demoState.cells[0], status: 'accepted_canon', applied_fact_ids: [42] },
+          dialog4: {
+            ...demoState,
+            cells: [{ ...demoState.cells[0], status: 'accepted_canon', applied_fact_ids: [42] }],
+          },
+        });
+      }
+      if (url.includes('/crdt/sync') && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          revision: 6,
+          report: {
+            local_peer: 'server',
+            server_clock: 2,
+            applied_count: 1,
+            skipped_duplicates: 0,
+            conflicts: [],
+            delta_for_peer: [],
+          },
+          stats: sampleStats,
+        });
+      }
+      if (url.includes('/dialog4')) {
+        return jsonResponse({
+          workspace_id: 'spec-matrix',
+          revision: 4,
+          dialog4: seeded
+            ? demoState
+            : {
+                version: 1,
+                rows: [],
+                cols: [],
+                avg_score_10: 0,
+                next_msg_seq: 0,
+                next_cell_seq: 0,
+                next_action_seq: 0,
+                stream: [],
+                cells: [],
+                actions: [],
+              },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const onToggle = vi.fn();
+    render(
+      <Dialog4Workbench
+        kbId="spec-matrix"
+        workspaceName="Spec Matrix"
+        preset="spec-matrix"
+        revision={3}
+        offlineMode={false}
+        onToggleOfflineMode={onToggle}
+      />,
+    );
+
+    // 1. Outbox count loaded from offlineStore (1 op queued)
+    expect(await screen.findByRole('button', { name: /Синхронизировать CRDT \(1\)/ })).toBeInTheDocument();
+
+    // 2. Sync CRDT clears outbox to 0
+    fireEvent.click(screen.getByRole('button', { name: /Синхронизировать CRDT \(1\)/ }));
+    expect(await screen.findByText(/отправлено 1 оп\./)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Синхронизировать CRDT \(0\)/ })).toBeInTheDocument();
+
+    // 3. Seed demo L1-L4 & verify AI -> Canon blocked while Guardian -> Canon succeeds
+    fireEvent.click(screen.getByRole('button', { name: 'Заполнить демо L1–L4' }));
+    expect(await screen.findByText(/AI Draft: UI_SaveBtn -> A_Proxy/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Тест: ИИ → Canon' }));
+    expect(
+      await screen.findByText(/Machine actor cannot promote L2 cell to L3 Canon/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'ACCEPT → L3 Canon (Guardian)' }));
+    expect(await screen.findByText(/утверждена в L3 CANON/)).toBeInTheDocument();
   });
 });

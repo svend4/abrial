@@ -499,6 +499,24 @@ fn handle_api_v1(
             crate::stage11::handle_provenance_levels(req, id, state)
         }
 
+        // Stage 12: 4-Beat AI2DTab Dialog Pipeline (L1 -> PLANT -> L2 -> ACCEPT -> L3 -> RUN -> L4, FETCH)
+        ("GET", ["kb", id, "dialog4"]) => crate::stage12::handle_get_dialog4(id, state),
+        ("POST", ["kb", id, "dialog4", "command"]) => {
+            crate::stage12::handle_dialog4_command(req, id, state)
+        }
+        ("POST", ["kb", id, "dialog4", "distill"]) => {
+            crate::stage12::handle_dialog4_distill(req, id, state)
+        }
+        ("POST", ["kb", id, "dialog4", "cells", cell_id, "accept"]) => {
+            crate::stage12::handle_dialog4_accept_cell(req, id, cell_id, state)
+        }
+        ("POST", ["kb", id, "dialog4", "run"]) => {
+            crate::stage12::handle_dialog4_run(req, id, state)
+        }
+        ("POST", ["kb", id, "dialog4", "demo-seed"]) => {
+            crate::stage12::handle_dialog4_demo_seed(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

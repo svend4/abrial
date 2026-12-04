@@ -1,6 +1,7 @@
 use crate::custom_prim::{validate_custom_primitive, CustomPrimitiveDef};
 use crate::ddl::ast::{AssociationClause, CondAtomAst, Quantifier, RuleAst, TermAst, TestCaseAst};
 use crate::ddl::{normalize_cond_atom, reorder_named_args};
+use crate::dialog4::Dialog4State;
 use crate::error::{AbrialError, AbrialResult};
 use crate::ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};
 use crate::neuro::EmbeddingRecord;
@@ -158,6 +159,8 @@ pub struct Network {
     pub(crate) embeddings: HashMap<ObjectId, EmbeddingRecord>,
     /// Cryptographic actor registry, Human-vs-Machine proposals & signed Ed25519 ledger (Stage 11).
     pub(crate) trust: TrustStore,
+    /// 4-beat AI2DTab dialog workspace state (`L1 -> L2 -> L3 -> L4`, Stage 12).
+    pub(crate) dialog4: Dialog4State,
 
     pub(crate) undo_log: UndoLog,
     pub(crate) tx_active: bool,
@@ -210,6 +213,7 @@ impl Network {
             fact_confidence: HashMap::new(),
             embeddings: HashMap::new(),
             trust: TrustStore::default(),
+            dialog4: Dialog4State::default(),
             undo_log: UndoLog::new(),
             tx_active: false,
             active_events: Vec::new(),

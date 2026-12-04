@@ -8,30 +8,38 @@
 //! - Host reads `out_len` UTF-8 JSON bytes at `out_ptr`, then frees both buffers with
 //!   `abrial_dealloc(ptr, len)`.
 
+use abrial_core::ddl::ast::FactAst;
+use abrial_core::ddl::{parse_query_atom, resolve_fact_args};
 use abrial_core::json::{
     analysis_report_to_json, anchor_impact_report_to_json, auditor_bundle_check_to_json,
-    crdt_sync_report_to_json, hypertable_page_to_json, impact_report_to_json,
+    crdt_op_to_json, crdt_sync_report_to_json, dialog4_command_result_to_json,
+    dialog4_state_to_json, distill_report_to_json, hypertable_page_to_json, impact_report_to_json,
     intervention_report_to_json, json_str, load_report_to_json, ltl_report_to_json,
     matrix2d_to_json, matrix_graph_projection_to_json, matrix_verify_report_to_json,
     nl_compile_report_to_json, parse_crdt_op_json, parse_trust_store_json,
     provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, rca_report_to_json,
     semantic_hit_to_json, stats_to_json, test_suite_report_to_json,
-    trust_verification_report_to_json, ukif_import_report_to_json,
+    trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
     export_ddl, export_ukif, import_ukif, load_ddl, parse_json, verify_auditor_bundle_json,
-    verify_signature_hex, verify_trust_store, AudienceLevel, CrdtReplica, Ed25519Keypair, FactId,
-    HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network, NucleoConfig,
-    ProvenanceLevelsRequest, QueryOptions,
+    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica,
+    Ed25519Keypair, FactId, HypertableQuery, JsonValue, LtlFormula, MatrixGraphFilter, Network,
+    NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
+struct SessionEntry {
+    network: Network,
+    crdt: CrdtReplica,
+}
+
 struct SessionStore {
     next_id: u64,
-    sessions: BTreeMap<u64, Network>,
+    sessions: BTreeMap<u64, SessionEntry>,
 }
 
 fn store() -> &'static Mutex<SessionStore> {
@@ -341,6 +349,11 @@ pub fn exec_json_str(input: &str) -> String {
                 .get("strict_v16")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
+            let peer_id = req
+                .get("peer_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("browser-wasm");
             let net = match Network::with_config(NucleoConfig { strict_v16 }) {
                 Ok(n) => n,
                 Err(e) => return err_json("INIT_ERROR", &e.to_string()),
@@ -350,7 +363,8 @@ pub fn exec_json_str(input: &str) -> String {
             };
             let sid = st.next_id;
             st.next_id += 1;
-            st.sessions.insert(sid, net);
+            let crdt = CrdtReplica::new(format!("{peer_id}-{sid}"));
+            st.sessions.insert(sid, SessionEntry { network: net, crdt });
             format!("{{\"ok\":true,\"session_id\":{sid}}}")
         }
         "session_load_ddl" => {
@@ -362,19 +376,237 @@ pub fn exec_json_str(input: &str) -> String {
                 .get("run_rules")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true);
+            let record_crdt = req
+                .get("record_crdt")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
             let Ok(mut st) = store().lock() else {
                 return err_json("LOCK_ERROR", "session store poisoned");
             };
-            let Some(net) = st.sessions.get_mut(&sid) else {
+            let Some(entry) = st.sessions.get_mut(&sid) else {
                 return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
             };
-            match load_ddl(net, ddl, run_rules) {
-                Ok(rep) => format!(
-                    "{{\"ok\":true,\"report\":{},\"stats\":{}}}",
-                    load_report_to_json(&rep),
-                    stats_to_json(&net.stats())
-                ),
+            match load_ddl(&mut entry.network, ddl, run_rules) {
+                Ok(rep) => {
+                    let op_json = if record_crdt && !ddl.trim().is_empty() {
+                        let op = entry.crdt.record_local(CrdtOpKind::LoadDdl {
+                            ddl: ddl.to_string(),
+                        });
+                        crdt_op_to_json(&op)
+                    } else {
+                        "null".to_string()
+                    };
+                    format!(
+                        "{{\"ok\":true,\"report\":{},\"stats\":{},\"crdt_op\":{}}}",
+                        load_report_to_json(&rep),
+                        stats_to_json(&entry.network.stats()),
+                        op_json
+                    )
+                }
                 Err(e) => err_json("DDL_ERROR", &e.to_string()),
+            }
+        }
+        "session_stats" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let Ok(st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            format!(
+                "{{\"ok\":true,\"stats\":{},\"crdt_clock\":{},\"peer_id\":{}}}",
+                stats_to_json(&entry.network.stats()),
+                entry.crdt.clock,
+                json_str(&entry.crdt.peer_id)
+            )
+        }
+        "session_assert_fact" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let Some(expr) = req.get("expr").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_EXPR", "Field 'expr' is required");
+            };
+            let Ok(mut st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get_mut(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            let atom = match parse_query_atom(expr) {
+                Ok(a) => a,
+                Err(e) => return err_json("PARSE_ERROR", &e.to_string()),
+            };
+            let fast = FactAst {
+                rel_name: atom.rel_name,
+                args: atom.args,
+                arg_roles: atom.arg_roles,
+                meta: None,
+                span: atom.span,
+            };
+            let mut smap = HashMap::new();
+            let (lid, args) = match resolve_fact_args(&mut entry.network, &fast, &mut smap) {
+                Ok(v) => v,
+                Err(e) => return err_json("RESOLVE_ERROR", &e.to_string()),
+            };
+            match entry.network.assert_fact_tx(lid, args) {
+                Ok(tx) => {
+                    let op = entry.crdt.record_local(CrdtOpKind::AssertFact {
+                        expr: expr.trim().to_string(),
+                    });
+                    format!(
+                        "{{\"ok\":true,\"tx\":{},\"crdt_op\":{},\"stats\":{},\"ddl\":{}}}",
+                        tx_report_to_json(&tx),
+                        crdt_op_to_json(&op),
+                        stats_to_json(&entry.network.stats()),
+                        json_str(&export_ddl(&entry.network))
+                    )
+                }
+                Err(e) => err_json("RULE_ERROR", &e.to_string()),
+            }
+        }
+        "session_crdt_state" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let Ok(st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            let ops: Vec<String> = entry.crdt.all_ops().iter().map(crdt_op_to_json).collect();
+            format!(
+                "{{\"ok\":true,\"peer_id\":{},\"clock\":{},\"ops\":[{}]}}",
+                json_str(&entry.crdt.peer_id),
+                entry.crdt.clock,
+                ops.join(",")
+            )
+        }
+        "session_crdt_sync" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let since_clock = req
+                .get("since_clock")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let run_rules = req
+                .get("run_rules")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let mut remote_ops = Vec::new();
+            if let Some(arr) = req.get("ops").and_then(JsonValue::as_array) {
+                for item in arr {
+                    match parse_crdt_op_json(item) {
+                        Ok(op) => remote_ops.push(op),
+                        Err(e) => return err_json("INVALID_CRDT_OP", &e),
+                    }
+                }
+            }
+            let Ok(mut st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get_mut(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            match entry
+                .crdt
+                .sync_remote(&mut entry.network, &remote_ops, since_clock, run_rules)
+            {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{},\"stats\":{},\"ddl\":{}}}",
+                    crdt_sync_report_to_json(&rep),
+                    stats_to_json(&entry.network.stats()),
+                    json_str(&export_ddl(&entry.network))
+                ),
+                Err(e) => err_json("CRDT_ERROR", &e.to_string()),
+            }
+        }
+        "session_dialog4_state" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let Ok(st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            format!(
+                "{{\"ok\":true,\"dialog4\":{}}}",
+                dialog4_state_to_json(entry.network.dialog4())
+            )
+        }
+        "session_dialog4_command" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let Some(command) = req.get("command").and_then(JsonValue::as_str) else {
+                return err_json("MISSING_COMMAND", "Field 'command' is required");
+            };
+            let actor_id = req
+                .get("actor_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("local_user");
+            let actor_kind = req
+                .get("actor_kind")
+                .and_then(JsonValue::as_str)
+                .and_then(ActorKind::parse)
+                .unwrap_or(ActorKind::Human);
+            let timestamp = req
+                .get("timestamp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let Ok(mut st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get_mut(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            match entry
+                .network
+                .dialog4_exec_command(command, actor_id, actor_kind, timestamp, None)
+            {
+                Ok(res) => format!(
+                    "{{\"ok\":true,\"result\":{},\"dialog4\":{}}}",
+                    dialog4_command_result_to_json(&res),
+                    dialog4_state_to_json(entry.network.dialog4())
+                ),
+                Err(e) => err_json("DIALOG4_ERROR", &e.to_string()),
+            }
+        }
+        "session_dialog4_distill" => {
+            let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
+                return err_json("MISSING_SESSION", "Field 'session_id' is required");
+            };
+            let actor_id = req
+                .get("actor_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ai_extractor");
+            let timestamp = req
+                .get("timestamp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let Ok(mut st) = store().lock() else {
+                return err_json("LOCK_ERROR", "session store poisoned");
+            };
+            let Some(entry) = st.sessions.get_mut(&sid) else {
+                return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+            };
+            match entry
+                .network
+                .dialog4_distill_stream(actor_id, None, timestamp)
+            {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{},\"dialog4\":{}}}",
+                    distill_report_to_json(&rep),
+                    dialog4_state_to_json(entry.network.dialog4())
+                ),
+                Err(e) => err_json("DIALOG4_ERROR", &e.to_string()),
             }
         }
         "session_import_ukif" => {
@@ -391,10 +623,10 @@ pub fn exec_json_str(input: &str) -> String {
             let Ok(mut st) = store().lock() else {
                 return err_json("LOCK_ERROR", "session store poisoned");
             };
-            let Some(net) = st.sessions.get_mut(&sid) else {
+            let Some(entry) = st.sessions.get_mut(&sid) else {
                 return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
             };
-            match import_ukif(net, ukif, run_rules) {
+            match import_ukif(&mut entry.network, ukif, run_rules) {
                 Ok(rep) => format!(
                     "{{\"ok\":true,\"report\":{}}}",
                     ukif_import_report_to_json(&rep)
@@ -409,13 +641,29 @@ pub fn exec_json_str(input: &str) -> String {
             let Some(expr) = req.get("expr").and_then(JsonValue::as_str) else {
                 return err_json("MISSING_EXPR", "Field 'expr' is required");
             };
+            let allow_open_scan = req
+                .get("open_scan")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let record_trace = req
+                .get("trace")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
             let Ok(st) = store().lock() else {
                 return err_json("LOCK_ERROR", "session store poisoned");
             };
-            let Some(net) = st.sessions.get(&sid) else {
+            let Some(entry) = st.sessions.get(&sid) else {
                 return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
             };
-            match net.query_str(expr, QueryOptions::default()) {
+            match entry.network.query_str(
+                expr,
+                QueryOptions {
+                    allow_open_scan,
+                    record_trace,
+                    max_depth: 64,
+                    max_steps: 50_000,
+                },
+            ) {
                 Ok(res) => format!("{{\"ok\":true,\"result\":{}}}", query_result_to_json(&res)),
                 Err(e) => err_json("QUERY_ERROR", &e.to_string()),
             }
@@ -427,10 +675,13 @@ pub fn exec_json_str(input: &str) -> String {
             let Ok(st) = store().lock() else {
                 return err_json("LOCK_ERROR", "session store poisoned");
             };
-            let Some(net) = st.sessions.get(&sid) else {
+            let Some(entry) = st.sessions.get(&sid) else {
                 return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
             };
-            format!("{{\"ok\":true,\"ddl\":{}}}", json_str(&export_ddl(net)))
+            format!(
+                "{{\"ok\":true,\"ddl\":{}}}",
+                json_str(&export_ddl(&entry.network))
+            )
         }
         "session_export_ukif" => {
             let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
@@ -443,10 +694,13 @@ pub fn exec_json_str(input: &str) -> String {
             let Ok(st) = store().lock() else {
                 return err_json("LOCK_ERROR", "session store poisoned");
             };
-            let Some(net) = st.sessions.get(&sid) else {
+            let Some(entry) = st.sessions.get(&sid) else {
                 return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
             };
-            format!("{{\"ok\":true,\"ukif\":{}}}", export_ukif(net, ts))
+            format!(
+                "{{\"ok\":true,\"ukif\":{}}}",
+                export_ukif(&entry.network, ts)
+            )
         }
         "session_drop" => {
             let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) else {
@@ -1042,5 +1296,29 @@ mod tests {
             pl.contains("\"REJECTED_ROLLBACK\""),
             "provenance_levels out: {pl}"
         );
+
+        // 7. Stage 12 WASM local-first session: assert_fact -> CRDT op -> dialog4 PLANT & FETCH
+        let s12 = parse_json(&exec_json_str(
+            r#"{"op":"session_create","peer_id":"browser-1"}"#,
+        ))
+        .unwrap();
+        let sid12 = s12.get("session_id").and_then(JsonValue::as_u64).unwrap();
+        let l12 = exec_json_str(&format!(
+            r#"{{"op":"session_load_ddl","session_id":{sid12},"ddl":"Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account\nBob:Account"}}"#
+        ));
+        assert!(l12.contains("\"ok\":true"), "l12: {l12}");
+        let af12 = exec_json_str(&format!(
+            r#"{{"op":"session_assert_fact","session_id":{sid12},"expr":"Balance(Alice, 150)"}}"#
+        ));
+        assert!(af12.contains("\"assert_fact\""), "af12: {af12}");
+        let d4_cmd = exec_json_str(&format!(
+            r#"{{"op":"session_dialog4_command","session_id":{sid12},"command":"PLANT Bob | Opening | Balance(Bob, 90) | Local browser draft","actor_id":"local_user"}}"#
+        ));
+        assert!(d4_cmd.contains("\"c-0001\""), "d4_cmd: {d4_cmd}");
+        let d4_fetch = exec_json_str(&format!(
+            r#"{{"op":"session_dialog4_command","session_id":{sid12},"command":"FETCH Balance(Alice, V)","actor_id":"local_user"}}"#
+        ));
+        assert!(d4_fetch.contains("150"), "d4_fetch: {d4_fetch}");
+        let _ = exec_json_str(&format!(r#"{{"op":"session_drop","session_id":{sid12}}}"#));
     }
 }

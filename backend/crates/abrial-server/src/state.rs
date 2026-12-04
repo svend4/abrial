@@ -374,6 +374,9 @@ impl WorkspaceManager {
                     if let Ok(Some(trust_store)) = disk.load_trust(&meta.id) {
                         net.set_trust_store(trust_store);
                     }
+                    if let Ok(Some(d4)) = disk.load_dialog4(&meta.id) {
+                        net.set_dialog4_state(d4);
+                    }
 
                     let mut journal = disk.read_journal(&meta.id).unwrap_or_default();
                     if journal.len() > JOURNAL_COMPACT_THRESHOLD {
@@ -692,6 +695,7 @@ impl WorkspaceManager {
         if let Some(ref disk) = self.store {
             disk.save_branch_snapshot(id, &active_branch, &snap)?;
             disk.save_trust(id, staged_network.trust())?;
+            disk.save_dialog4(id, staged_network.dialog4())?;
         }
 
         let ws = self.workspaces.get_mut(id).unwrap();

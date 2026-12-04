@@ -1785,6 +1785,95 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 12: 4-Beat AI2DTab Dialog Pipeline (L1 -> PLANT -> L2 -> ACCEPT -> L3 -> RUN -> L4, FETCH)
+  getDialog4(kbId: string): Promise<Dialog4ApiResponse> {
+    return requestJson<Dialog4ApiResponse>(`/kb/${encodeId(kbId)}/dialog4`);
+  },
+
+  execDialog4Command(
+    kbId: string,
+    payload: {
+      command: string;
+      actor_id?: string;
+      actor_kind?: ActorKind;
+      author_seed_hex?: string;
+      author_passphrase?: string;
+      reviewer_id?: string;
+      reviewer_seed_hex?: string;
+      reviewer_passphrase?: string;
+      review_note?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; result: Dialog4CommandResult; dialog4: Dialog4State }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dialog4/command`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  distillDialog4(
+    kbId: string,
+    payload: { actor_id?: string; message_ids?: string[] } = {},
+    expectedRevision?: number,
+  ): Promise<{ revision: number; report: DistillReport; dialog4: Dialog4State }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dialog4/distill`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  acceptDialog4Cell(
+    kbId: string,
+    cellId: string,
+    payload: {
+      author_seed_hex?: string;
+      author_passphrase?: string;
+      author_signature_hex?: string;
+      reviewer_id?: string;
+      reviewer_seed_hex?: string;
+      reviewer_passphrase?: string;
+      reviewer_signature_hex?: string;
+      review_note?: string;
+    },
+    expectedRevision?: number,
+  ): Promise<{ revision: number; cell: DraftCell; dialog4: Dialog4State }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dialog4/cells/${encodeId(cellId)}/accept`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  runDialog4Action(
+    kbId: string,
+    payload: { kind?: 'query' | 'event' | 'fetch'; expr: string; actor_id?: string; fetch_to_l1?: boolean },
+    expectedRevision?: number,
+  ): Promise<{
+    revision: number;
+    action: ActionLogEntry;
+    fetched_message: StreamMessage | null;
+    dialog4: Dialog4State;
+  }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dialog4/run`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  seedDialog4Demo(
+    kbId: string,
+    expectedRevision?: number,
+  ): Promise<{ revision: number; dialog4: Dialog4State; demo_seeds: Record<string, string> }> {
+    return requestJson(`/kb/${encodeId(kbId)}/dialog4/demo-seed`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -2531,4 +2620,88 @@ export interface ProvenanceLevelsReport {
   analyst: AnalystProjection | null;
   evidence: EvidenceProjection | null;
   auditor: AuditorProjection | null;
+}
+
+// =============================================================================
+// Stage 12: 4-Beat AI2DTab Dialog (`L1 -> L2 -> L3 -> L4`) Types
+// =============================================================================
+
+export interface StreamMessage {
+  id: string;
+  speaker: ActorKind;
+  actor_id: string;
+  text: string;
+  timestamp: number;
+  source_query: string | null;
+  tags: string[];
+}
+
+export type DraftCellStatus = 'planted' | 'submitted_review' | 'accepted_canon' | 'rejected';
+
+export interface DraftCell {
+  cell_id: string;
+  row_label: string;
+  col_label: string;
+  title: string;
+  candidate_ddl: string;
+  note: string;
+  source_l1_ids: string[];
+  author_id: string;
+  author_kind: ActorKind;
+  status: DraftCellStatus;
+  score_10: number;
+  dry_run_ok: boolean;
+  dry_run_error: string | null;
+  linked_proposal_id: string | null;
+  applied_fact_ids: number[];
+  created_at: number;
+}
+
+export interface ActionLogEntry {
+  action_id: string;
+  kind: string;
+  expr: string;
+  ok: boolean;
+  summary: string;
+  output_preview: string;
+  timestamp: number;
+}
+
+export interface Dialog4State {
+  version: number;
+  rows: string[];
+  cols: string[];
+  avg_score_10: number;
+  next_msg_seq: number;
+  next_cell_seq: number;
+  next_action_seq: number;
+  stream: StreamMessage[];
+  cells: DraftCell[];
+  actions: ActionLogEntry[];
+}
+
+export interface Dialog4ApiResponse {
+  workspace_id: string;
+  revision: number;
+  dialog4: Dialog4State;
+}
+
+export interface Dialog4CommandResult {
+  command: string;
+  verb: string;
+  ok: boolean;
+  summary: string;
+  output_lines: string[];
+  created_message_id: string | null;
+  affected_cell_id: string | null;
+  linked_proposal_id: string | null;
+  action_id: string | null;
+  count_value: number | null;
+}
+
+export interface DistillReport {
+  scanned_messages: number;
+  planted_count: number;
+  planted_cells: DraftCell[];
+  notes: string[];
 }

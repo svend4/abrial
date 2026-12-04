@@ -1,5 +1,10 @@
-use abrial_core::json::{json_opt_str, json_str, parse_trust_store_json, trust_store_to_json};
-use abrial_core::{parse_json, sha256_hex, AbrialError, AbrialResult, JsonValue, TrustStore};
+use abrial_core::json::{
+    dialog4_state_to_json, json_opt_str, json_str, parse_dialog4_state_json,
+    parse_trust_store_json, trust_store_to_json,
+};
+use abrial_core::{
+    parse_json, sha256_hex, AbrialError, AbrialResult, Dialog4State, JsonValue, TrustStore,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -686,6 +691,26 @@ impl DiskStore {
         let store = parse_trust_store_json(&parsed)
             .map_err(|e| AbrialError::Schema(format!("invalid trust.json schema: {e}")))?;
         Ok(Some(store))
+    }
+
+    pub fn save_dialog4(&self, kb_id: &str, state: &Dialog4State) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        let json = dialog4_state_to_json(state);
+        atomic_write(&dir.join("dialog4.json"), json.as_bytes())
+    }
+
+    pub fn load_dialog4(&self, kb_id: &str) -> AbrialResult<Option<Dialog4State>> {
+        let path = self.safe_workspace_dir(kb_id)?.join("dialog4.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        let parsed = parse_json(&raw)
+            .map_err(|e| AbrialError::Schema(format!("corrupted dialog4.json: {e}")))?;
+        let st = parse_dialog4_state_json(&parsed)
+            .map_err(|e| AbrialError::Schema(format!("invalid dialog4.json schema: {e}")))?;
+        Ok(Some(st))
     }
 
     pub fn delete_workspace(&self, kb_id: &str) -> AbrialResult<()> {
