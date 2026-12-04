@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 abrial-core = { path = "../abrial-core" }
+abrial-macro = { path = "../abrial-macro" }

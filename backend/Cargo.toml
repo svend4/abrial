@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/abrial-core",
+    "crates/abrial-macro",
     "crates/abrial-cli",
     "crates/abrial-server",
 ]

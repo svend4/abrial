@@ -1,0 +1,10 @@
+[package]
+name = "abrial-macro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency Abris 1 macro, template, scanner, and OOP method dispatch engine layered on abrial-core"
+
+[dependencies]
+abrial-core = { path = "../abrial-core" }

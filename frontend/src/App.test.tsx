@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
 import FactList from './components/FactList';
 import KnowledgeGraph from './components/KnowledgeGraph';
+import MacroStudio from './components/MacroStudio';
 import RuleDebugger from './components/RuleDebugger';
 import SemanticSearch from './components/SemanticSearch';
 import WorkspaceOverview from './components/WorkspaceOverview';
@@ -1412,6 +1413,140 @@ describe('Abrial Frontend UI', () => {
     fireEvent.click(screen.getByRole('tab', { name: /VR & Rules/ }));
     fireEvent.click(await screen.findByLabelText('Delete association Брат'));
     expect(await screen.findByText(/Deleted association 'Брат'/)).toBeInTheDocument();
+    expect(mutated).toHaveBeenCalledTimes(2);
+  });
+
+  it('evaluates Abris 1 macros, toggles sandboxed HTML preview, and manages MACRO\\MACRO library with If-Match', async () => {
+    const mutated = vi.fn();
+    let storedMacros = [
+      { name: 'Bio', object_id: 601, body: '<b><#NAME></b>', length: 14 },
+    ];
+    const calls: Array<{ method: string; url: string; ifMatch?: string; body?: string }> = [];
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      const bodyStr = typeof init?.body === 'string' ? init.body : undefined;
+      calls.push({ method, url, ifMatch: headers.get('If-Match') ?? undefined, body: bodyStr });
+
+      if (url.includes('/objects')) {
+        return jsonResponse({
+          objects: [
+            {
+              object_id: 483,
+              display: 'Иван',
+              name: 'Иван',
+              class_name: 'Личность',
+              categ: 'ITEM',
+              value: null,
+              is_nucleo: false,
+            },
+          ],
+          count: 1,
+          total: 1,
+          offset: 0,
+          limit: 200,
+        });
+      }
+      if (url.endsWith('/macros') && method === 'GET') {
+        return jsonResponse({ macros: storedMacros, count: storedMacros.length });
+      }
+      if (url.includes('/macros/') && method === 'PUT') {
+        storedMacros = [
+          ...storedMacros,
+          { name: 'Card', object_id: 602, body: 'Card:<#NAME>', length: 12 },
+        ];
+        return jsonResponse({
+          ok: true,
+          revision: 5,
+          macro: { name: 'Card', object_id: 602, body: 'Card:<#NAME>', length: 12 },
+          stats: sampleStats,
+        });
+      }
+      if (url.includes('/macros/Bio') && method === 'DELETE') {
+        storedMacros = storedMacros.filter((m) => m.name !== 'Bio');
+        return jsonResponse({
+          ok: true,
+          deleted: 'Bio',
+          revision: 6,
+          stats: sampleStats,
+        });
+      }
+      if (url.endsWith('/macro/eval') && method === 'POST') {
+        const parsed = bodyStr ? (JSON.parse(bodyStr) as { macro_name?: string }) : {};
+        if (parsed.macro_name === 'Bio') {
+          return jsonResponse({
+            ok: true,
+            output: '<b>Иван</b>',
+            mutated: false,
+            revision: 4,
+            steps: 12,
+            resolved_method: 'Личность_Иван_Bio',
+            globals: {},
+            result: '',
+            errors: [],
+            warnings: [],
+            stats: sampleStats,
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          output: '<h3>Rendered</h3>',
+          mutated: false,
+          revision: 4,
+          steps: 24,
+          resolved_method: null,
+          globals: {},
+          result: '',
+          errors: [],
+          warnings: [],
+          stats: sampleStats,
+        });
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: url } }, 404);
+    });
+
+    render(
+      <MacroStudio
+        kbId="family"
+        preset="family"
+        currentRevision={4}
+        onWorkspaceMutated={mutated}
+      />,
+    );
+
+    expect(await screen.findByText('Bio')).toBeInTheDocument();
+
+    // Select object context and run OOP library method `Bio`
+    fireEvent.change(screen.getByLabelText('Current object context'), {
+      target: { value: '483' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run OOP' }));
+    expect(await screen.findByText(/method: Личность_Иван_Bio/)).toBeInTheDocument();
+
+    // Switch to Raw Text view to inspect exact output
+    fireEvent.click(screen.getByRole('button', { name: 'Raw Text' }));
+    expect(screen.getByTestId('macro-raw-output')).toHaveTextContent('<b>Иван</b>');
+
+    // Switch back to Sandboxed HTML Preview iframe and verify empty sandbox attribute
+    fireEvent.click(screen.getByRole('button', { name: /HTML Preview/ }));
+    const frame = screen.getByTitle('Sandboxed Abris HTML Preview');
+    expect(frame.getAttribute('sandbox')).toBe('');
+
+    // Save a new macro to MACRO\MACRO with If-Match: "4"
+    fireEvent.change(screen.getByLabelText('Macro name for DB library'), {
+      target: { value: 'Card' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Save to MACRO\\MACRO/ }));
+    expect(await screen.findByText(/Saved MACRO\\Card/)).toBeInTheDocument();
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url.includes('/macros/Card'));
+    expect(putCall?.ifMatch).toBe('"4"');
+
+    // Delete `Bio` macro
+    const deleteBtns = screen.getAllByRole('button', { name: 'Delete' });
+    fireEvent.click(deleteBtns[0]);
+    expect(await screen.findByText(/Deleted MACRO\\Bio/)).toBeInTheDocument();
     expect(mutated).toHaveBeenCalledTimes(2);
   });
 });

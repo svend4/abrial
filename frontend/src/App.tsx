@@ -14,6 +14,7 @@ import {
 } from './api/client';
 import FactList from './components/FactList';
 import KnowledgeGraph from './components/KnowledgeGraph';
+import MacroStudio from './components/MacroStudio';
 import SemanticSearch from './components/SemanticSearch';
 import WorkspaceOverview from './components/WorkspaceOverview';
 
@@ -274,6 +275,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/facts" className={({ isActive }) => (isActive ? 'active' : '')}>
           Facts &amp; Transactions
         </NavLink>
+        <NavLink to="/macro" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Abris Macro
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -395,6 +399,18 @@ export const AppShell: React.FC = () => {
             path="/facts"
             element={
               <FactList
+                kbId={selectedKbId}
+                preset={activeWorkspace?.preset ?? 'empty'}
+                currentRevision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/macro"
+            element={
+              <MacroStudio
                 kbId={selectedKbId}
                 preset={activeWorkspace?.preset ?? 'empty'}
                 currentRevision={activeWorkspace?.revision}

@@ -30,6 +30,8 @@ COMMANDS:
       Load a .AB file executing all facts through the transactional rule engine.
   export <file>
       Canonicalize and export a .AB file (excluding immutable Nucleo).
+  macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
+      Evaluate an Abris 1 macro template or OOP DB method against a .AB file.
   repl [file]
       Start an interactive Abrial REPL session.
 
@@ -140,6 +142,29 @@ fn main() -> ExitCode {
                 Err("usage: abrial export <file>".to_string())
             } else {
                 cmd_export(config, PathBuf::from(&rest[0]))
+            }
+        }
+        "macro" => {
+            let obj_flag = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--object="))
+                .map(str::to_string);
+            let method_flag = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--method="))
+                .map(str::to_string);
+            if rest.is_empty() || (rest.len() == 1 && method_flag.is_none()) || rest.len() > 2 {
+                Err("usage: abrial macro <file> [template] [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]".to_string())
+            } else {
+                cmd_macro(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    rest.get(1).cloned(),
+                    obj_flag,
+                    method_flag,
+                    has_flag("--allow-mutations"),
+                    has_flag("--json"),
+                )
             }
         }
         "repl" => {
@@ -615,4 +640,67 @@ fn print_derivation(node: &DerivationNode, indent: usize) {
     for child in &node.children {
         print_derivation(child, indent + 3);
     }
+}
+
+fn cmd_macro(
+    config: NucleoConfig,
+    file: PathBuf,
+    template: Option<String>,
+    object_spec: Option<String>,
+    method_name: Option<String>,
+    allow_mutations: bool,
+    json: bool,
+) -> Result<(), String> {
+    let (mut net, _) = load_file_into_network(config, &file, false)?;
+    let initial_object = if let Some(spec) = object_spec {
+        let (name, cls) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("invalid --object='{spec}' (expected Name:Class)"))?;
+        let n = name.trim();
+        let c = cls.trim();
+        let oid = if c == "CLASS" {
+            net.class_id(n)
+        } else if c == "LINK" {
+            net.link_id(n)
+        } else {
+            net.class_id(c).and_then(|cid| net.find_item(cid, n))
+        };
+        Some(oid.ok_or_else(|| format!("object '{n}:{c}' not found in '{}'", file.display()))?)
+    } else {
+        None
+    };
+
+    let opts = abrial_macro::MacroOptions {
+        allow_mutations,
+        initial_object,
+        ..Default::default()
+    };
+
+    let rep = if let Some(ref m) = method_name {
+        abrial_macro::eval_method(&mut net, m, opts).map_err(|e| e.to_string())?
+    } else if let Some(ref tpl) = template {
+        abrial_macro::eval_template(&mut net, tpl, opts).map_err(|e| e.to_string())?
+    } else {
+        return Err("provide a macro template or --method=<Name>".to_string());
+    };
+
+    if json {
+        let resolved = match rep.resolved_method {
+            Some(ref r) => json_str(r),
+            None => "null".to_string(),
+        };
+        println!(
+            "{{\"ok\":true,\"output\":{},\"mutated\":{},\"steps\":{},\"resolved_method\":{}}}",
+            json_str(&rep.output),
+            rep.mutated,
+            rep.steps,
+            resolved
+        );
+    } else {
+        print!("{}", rep.output);
+        if !rep.output.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
 }

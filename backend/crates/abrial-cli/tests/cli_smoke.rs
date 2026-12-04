@@ -69,4 +69,23 @@ fn cli_check_and_inspect_class1_and_testdb() {
     assert!(ins.status.success());
     let ins_str = String::from_utf8(ins.stdout).unwrap();
     assert!(ins_str.contains("\"user_links\":16"), "stdout: {ins_str}");
+
+    // 6. `abrial macro class1.AB "<#FORCLASSES><#NAME><#BREAK>,<#/>" --json`
+    let mac = Command::new(abrial_bin())
+        .args([
+            "macro",
+            class1.to_str().unwrap(),
+            "<#FORCLASSES><#NAME><#BREAK>,<#/>",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mac.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mac.stderr)
+    );
+    let mac_str = String::from_utf8(mac.stdout).unwrap();
+    assert!(mac_str.contains("\"ok\":true"), "stdout: {mac_str}");
+    assert!(mac_str.contains("List"), "stdout: {mac_str}");
 }

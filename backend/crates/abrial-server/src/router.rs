@@ -1,5 +1,5 @@
 use crate::diff::diff_lines;
-use crate::http::{HttpRequest, HttpResponse};
+use crate::http::{percent_decode, HttpRequest, HttpResponse};
 use crate::state::{Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
@@ -14,7 +14,11 @@ use abrial_core::{
     FactId, GraphMode, GraphQuery, JsonValue, LinkType, Network, NucleoConfig, ObjectId,
     QueryOptions, TxReport, Value,
 };
-use std::collections::HashMap;
+use abrial_macro::{
+    delete_db_macro, eval_method, eval_template, list_db_macros, upsert_db_macro, MacroError,
+    MacroOptions, DEFAULT_MAX_STEPS, HARD_MAX_STEPS,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -258,6 +262,18 @@ fn handle_api_v1(
         ("DELETE", ["kb", id, "nav", oid_str, "aspects", link_name, aspect_name]) => {
             handle_clear_aspect_links(req, id, oid_str, link_name, aspect_name, state)
         }
+
+        // POST /api/v1/kb/{id}/macro/eval
+        ("POST", ["kb", id, "macro", "eval"]) => handle_macro_eval(req, id, state),
+
+        // GET /api/v1/kb/{id}/macros
+        ("GET", ["kb", id, "macros"]) => handle_list_macros(id, state),
+
+        // PUT /api/v1/kb/{id}/macros/{name}
+        ("PUT", ["kb", id, "macros", raw_name]) => handle_put_macro(req, id, raw_name, state),
+
+        // DELETE /api/v1/kb/{id}/macros/{name}
+        ("DELETE", ["kb", id, "macros", raw_name]) => handle_delete_macro(req, id, raw_name, state),
 
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
@@ -1989,4 +2005,414 @@ fn serve_static(dir: &Path, req_path: &str) -> HttpResponse {
         etag: None,
         body: bytes,
     }
+}
+
+// -----------------------------------------------------------------------------
+// Stage 8C: Abris 1 Macro Engine & DB `MACRO\MACRO` Library Endpoints
+// -----------------------------------------------------------------------------
+
+fn macro_error_response(err: MacroError) -> HttpResponse {
+    match err {
+        MacroError::Parse(_) => {
+            HttpResponse::error_json(400, "Bad Request", "MACRO_PARSE_ERROR", &err.to_string())
+        }
+        MacroError::MethodNotFound(_) => {
+            HttpResponse::error_json(404, "Not Found", "MACRO_NOT_FOUND", &err.to_string())
+        }
+        MacroError::MutationNotAllowed(_) => {
+            HttpResponse::error_json(403, "Forbidden", "MUTATION_NOT_ALLOWED", &err.to_string())
+        }
+        MacroError::StepLimitExceeded(_)
+        | MacroError::DepthLimitExceeded(_)
+        | MacroError::OutputLimitExceeded(_) => HttpResponse::error_json(
+            422,
+            "Unprocessable Entity",
+            "MACRO_LIMIT_EXCEEDED",
+            &err.to_string(),
+        ),
+        MacroError::Database(_) => {
+            HttpResponse::error_json(409, "Conflict", "MACRO_DB_ERROR", &err.to_string())
+        }
+    }
+}
+
+fn resolve_macro_initial_object(
+    net: &Network,
+    body: &JsonValue,
+) -> Result<Option<ObjectId>, HttpResponse> {
+    if let Some(raw_id) = body.get("object_id").and_then(|v| v.as_u64()) {
+        let Some(oid) = ObjectId::new(raw_id) else {
+            return Err(HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_OBJECT_ID",
+                "object_id must be a positive integer",
+            ));
+        };
+        if net.object(oid).is_none() {
+            return Err(HttpResponse::error_json(
+                404,
+                "Not Found",
+                "OBJECT_NOT_FOUND",
+                &format!("Object #{raw_id} not found"),
+            ));
+        }
+        return Ok(Some(oid));
+    }
+    if let (Some(name), Some(cls)) = (
+        body.get("object_name").and_then(|v| v.as_str()),
+        body.get("class_name").and_then(|v| v.as_str()),
+    ) {
+        let n = name.trim();
+        let c = cls.trim();
+        if !n.is_empty() && !c.is_empty() {
+            let oid = if c == "CLASS" {
+                net.class_id(n)
+            } else if c == "LINK" {
+                net.link_id(n)
+            } else {
+                net.class_id(c).and_then(|cid| net.find_item(cid, n))
+            };
+            let Some(oid) = oid else {
+                return Err(HttpResponse::error_json(
+                    404,
+                    "Not Found",
+                    "OBJECT_NOT_FOUND",
+                    &format!("Object '{n}:{c}' not found"),
+                ));
+            };
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_macro_initial_aspect(net: &Network, body: &JsonValue) -> Option<ObjectId> {
+    let raw = body.get("aspect").and_then(|v| v.as_str())?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((link_name, asp_name)) = raw.split_once('\\').or_else(|| raw.split_once('/')) {
+        let lid = net.link_id(link_name.trim())?;
+        let ldef = net.link_def(lid)?;
+        let idx = ldef.aspect_index(asp_name.trim())?;
+        return Some(ldef.aspects[idx].id);
+    }
+    if let Ok(num) = raw.parse::<u64>() {
+        return ObjectId::new(num);
+    }
+    for ldef in net.links() {
+        if let Some(idx) = ldef.aspect_index(raw) {
+            return Some(ldef.aspects[idx].id);
+        }
+    }
+    None
+}
+
+fn handle_macro_eval(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+
+    let template = body
+        .get("template")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let macro_name = body
+        .get("macro_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if template.is_none() && macro_name.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_TEMPLATE",
+            "Request must specify 'template' or 'macro_name'",
+        );
+    }
+
+    let allow_mutations = body
+        .get("allow_mutations")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_steps = body
+        .get("max_steps")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, HARD_MAX_STEPS))
+        .unwrap_or(DEFAULT_MAX_STEPS);
+
+    let json_to_abris_str = |v: &JsonValue| -> String {
+        match v {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => {
+                if (n - n.trunc()).abs() < 1e-12 {
+                    format!("{}", *n as i64)
+                } else {
+                    n.to_string()
+                }
+            }
+            JsonValue::Bool(b) => if *b { " " } else { "" }.to_string(),
+            _ => String::new(),
+        }
+    };
+
+    let mut env = BTreeMap::new();
+    if let Some(JsonValue::Object(obj)) = body.get("env") {
+        for (k, v) in obj {
+            env.insert(k.clone(), json_to_abris_str(v));
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(arr) = body.get("args").and_then(|v| v.as_array()) {
+        for v in arr {
+            args.push(json_to_abris_str(v));
+        }
+    }
+
+    // Clone workspace network so evaluation is 100% atomic (zero partial mutations on failure).
+    let (mut working_net, before_rev) = {
+        let mgr = state.read().unwrap();
+        let Some(ws) = mgr.workspaces.get(id) else {
+            return kb_not_found(id);
+        };
+        if allow_mutations {
+            if let Some(conflict) = check_if_match(req, ws.revision) {
+                return conflict;
+            }
+        }
+        (ws.network.clone(), ws.revision)
+    };
+
+    let initial_object = match resolve_macro_initial_object(&working_net, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let initial_aspect = resolve_macro_initial_aspect(&working_net, &body);
+
+    let opts = MacroOptions {
+        allow_mutations,
+        max_steps,
+        initial_object,
+        initial_aspect,
+        env,
+        args,
+        ..Default::default()
+    };
+
+    let report = match (&macro_name, &template) {
+        (Some(mname), _) => eval_method(&mut working_net, mname, opts),
+        (None, Some(tpl)) => eval_template(&mut working_net, tpl, opts),
+        (None, None) => unreachable!(),
+    };
+    let report = match report {
+        Ok(r) => r,
+        Err(err) => return macro_error_response(err),
+    };
+
+    let (final_rev, final_stats) = if allow_mutations && report.mutated {
+        let mut mgr = state.write().unwrap();
+        let Some(ws) = mgr.workspaces.get(id) else {
+            return kb_not_found(id);
+        };
+        if let Some(conflict) = check_if_match(req, ws.revision) {
+            return conflict;
+        }
+        let before_net = {
+            let ws_mut = mgr.workspaces.get_mut(id).unwrap();
+            std::mem::replace(&mut ws_mut.network, working_net)
+        };
+        let label = match &macro_name {
+            Some(m) => format!("Macro method '{m}'"),
+            None => "Macro eval (mutating)".to_string(),
+        };
+        let rev = match mgr.record_mutation(id, before_net, "macro_eval", label, report.steps, 0) {
+            Ok(r) => r,
+            Err(e) => return map_abrial_error(e),
+        };
+        let stats = mgr.workspaces.get(id).unwrap().network.stats();
+        (rev, stats)
+    } else {
+        (before_rev, working_net.stats())
+    };
+
+    let globals_json: Vec<String> = report
+        .globals
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
+        .collect();
+    let errors_json: Vec<String> = report.errors.iter().map(|s| json_str(s)).collect();
+    let warnings_json: Vec<String> = report.warnings.iter().map(|s| json_str(s)).collect();
+
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"output\":{},\"mutated\":{},\"revision\":{},\"steps\":{},\"resolved_method\":{},\"globals\":{{{}}},\"result\":{},\"errors\":[{}],\"warnings\":[{}],\"stats\":{}}}",
+        json_str(&report.output),
+        report.mutated,
+        final_rev,
+        report.steps,
+        json_opt_str(report.resolved_method.as_deref()),
+        globals_json.join(","),
+        json_str(&report.result),
+        errors_json.join(","),
+        warnings_json.join(","),
+        stats_to_json(&final_stats)
+    ))
+    .with_revision_etag(final_rev)
+}
+
+fn handle_list_macros(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
+    let mgr = state.read().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    let macros = list_db_macros(&ws.network);
+    let items: Vec<String> = macros
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"name\":{},\"object_id\":{},\"body\":{},\"length\":{}}}",
+                json_str(&m.name),
+                m.object_id.get(),
+                json_str(&m.body),
+                m.body.len()
+            )
+        })
+        .collect();
+    HttpResponse::ok_json(format!(
+        "{{\"macros\":[{}],\"count\":{}}}",
+        items.join(","),
+        items.len()
+    ))
+    .with_revision_etag(ws.revision)
+}
+
+fn handle_put_macro(
+    req: &HttpRequest,
+    id: &str,
+    raw_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let name = percent_decode(raw_name).trim().to_string();
+    if name.is_empty() {
+        return HttpResponse::error_json(400, "Bad Request", "INVALID_NAME", "Macro name is empty");
+    }
+    let body_json = match parse_json_body(req) {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    let macro_body = match body_json
+        .get("body")
+        .or_else(|| body_json.get("template"))
+        .and_then(|v| v.as_str())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "MISSING_BODY",
+                "Request must provide 'body' string",
+            )
+        }
+    };
+
+    let mut mgr = state.write().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, ws.revision) {
+        return conflict;
+    }
+    let mut next_net = ws.network.clone();
+    let rec = match upsert_db_macro(&mut next_net, &name, &macro_body) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    let before_net = {
+        let ws_mut = mgr.workspaces.get_mut(id).unwrap();
+        std::mem::replace(&mut ws_mut.network, next_net)
+    };
+    let rev = match mgr.record_mutation(
+        id,
+        before_net,
+        "macro_save",
+        format!("Save macro MACRO\\{name}"),
+        1,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    let stats = mgr.workspaces.get(id).unwrap().network.stats();
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"revision\":{},\"macro\":{{\"name\":{},\"object_id\":{},\"body\":{},\"length\":{}}},\"stats\":{}}}",
+        rev,
+        json_str(&rec.name),
+        rec.object_id.get(),
+        json_str(&rec.body),
+        rec.body.len(),
+        stats_to_json(&stats)
+    ))
+    .with_revision_etag(rev)
+}
+
+fn handle_delete_macro(
+    req: &HttpRequest,
+    id: &str,
+    raw_name: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let name = percent_decode(raw_name).trim().to_string();
+    if name.is_empty() {
+        return HttpResponse::error_json(400, "Bad Request", "INVALID_NAME", "Macro name is empty");
+    }
+    let mut mgr = state.write().unwrap();
+    let Some(ws) = mgr.workspaces.get(id) else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, ws.revision) {
+        return conflict;
+    }
+    let mut next_net = ws.network.clone();
+    let deleted = match delete_db_macro(&mut next_net, &name) {
+        Ok(d) => d,
+        Err(e) => return map_abrial_error(e),
+    };
+    if !deleted {
+        return HttpResponse::error_json(
+            404,
+            "Not Found",
+            "MACRO_NOT_FOUND",
+            &format!("Macro '{name}' not found in MACRO\\MACRO library"),
+        );
+    }
+    let before_net = {
+        let ws_mut = mgr.workspaces.get_mut(id).unwrap();
+        std::mem::replace(&mut ws_mut.network, next_net)
+    };
+    let rev = match mgr.record_mutation(
+        id,
+        before_net,
+        "macro_delete",
+        format!("Delete macro MACRO\\{name}"),
+        1,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    let stats = mgr.workspaces.get(id).unwrap().network.stats();
+    HttpResponse::ok_json(format!(
+        "{{\"ok\":true,\"deleted\":{},\"revision\":{},\"stats\":{}}}",
+        json_str(&name),
+        rev,
+        stats_to_json(&stats)
+    ))
+    .with_revision_etag(rev)
 }

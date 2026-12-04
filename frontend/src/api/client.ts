@@ -207,6 +207,59 @@ export interface DeleteSchemaResponse {
   stats: NetworkStats;
 }
 
+export interface MacroRecord {
+  name: string;
+  object_id: number;
+  body: string;
+  length: number;
+}
+
+export interface MacroListResponse {
+  macros: MacroRecord[];
+  count: number;
+}
+
+export interface MacroEvalRequest {
+  template?: string;
+  macro_name?: string;
+  object_id?: number;
+  object_name?: string;
+  class_name?: string;
+  aspect?: string;
+  env?: Record<string, string>;
+  args?: string[];
+  allow_mutations?: boolean;
+  max_steps?: number;
+}
+
+export interface MacroEvalResponse {
+  ok: boolean;
+  output: string;
+  mutated: boolean;
+  revision: number;
+  steps: number;
+  resolved_method: string | null;
+  globals: Record<string, string>;
+  result: string;
+  errors: string[];
+  warnings: string[];
+  stats: NetworkStats;
+}
+
+export interface SaveMacroResponse {
+  ok: boolean;
+  revision: number;
+  macro: MacroRecord;
+  stats: NetworkStats;
+}
+
+export interface DeleteMacroResponse {
+  ok: boolean;
+  deleted: string;
+  revision: number;
+  stats: NetworkStats;
+}
+
 export type GraphMode = 'data' | 'schema' | 'both';
 
 export interface GraphNode {
@@ -806,6 +859,52 @@ export const abrialApi = {
     const emptyParam = includeEmpty ? '&include_empty=true' : '';
     return requestJson<NavObjectResponse>(
       `/kb/${encodeId(kbId)}/nav/${objectId}?include_nucleo=${includeNucleo ? 'true' : 'false'}${emptyParam}`,
+    );
+  },
+
+  evalMacro(
+    kbId: string,
+    payload: MacroEvalRequest,
+    expectedRevision?: number,
+  ): Promise<MacroEvalResponse> {
+    return requestJson<MacroEvalResponse>(`/kb/${encodeId(kbId)}/macro/eval`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listMacros(kbId: string): Promise<MacroListResponse> {
+    return requestJson<MacroListResponse>(`/kb/${encodeId(kbId)}/macros`);
+  },
+
+  saveMacro(
+    kbId: string,
+    name: string,
+    body: string,
+    expectedRevision?: number,
+  ): Promise<SaveMacroResponse> {
+    return requestJson<SaveMacroResponse>(
+      `/kb/${encodeId(kbId)}/macros/${encodeId(name)}`,
+      {
+        method: 'PUT',
+        headers: revisionHeaders(expectedRevision),
+        body: JSON.stringify({ body }),
+      },
+    );
+  },
+
+  deleteMacro(
+    kbId: string,
+    name: string,
+    expectedRevision?: number,
+  ): Promise<DeleteMacroResponse> {
+    return requestJson<DeleteMacroResponse>(
+      `/kb/${encodeId(kbId)}/macros/${encodeId(name)}`,
+      {
+        method: 'DELETE',
+        headers: revisionHeaders(expectedRevision),
+      },
     );
   },
 };

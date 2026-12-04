@@ -1456,6 +1456,10 @@ code {
     grid-template-columns: 1fr;
   }
 
+  .macro-studio {
+    grid-template-columns: 1fr;
+  }
+
   .app-main {
     padding: 16px;
   }
@@ -1463,4 +1467,131 @@ code {
   .search-form {
     flex-direction: column;
   }
+}
+
+/* Stage 8C: Abris 1 Macro Studio */
+.macro-studio {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 16px;
+  align-items: start;
+}
+
+.macro-studio-main,
+.macro-studio-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.macro-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.macro-context-bar label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-light);
+}
+
+.macro-context-bar label.checkbox-label {
+  flex-direction: row;
+  align-items: center;
+  padding-bottom: 6px;
+}
+
+.macro-editor {
+  min-height: 210px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.macro-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.macro-save-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.macro-output-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.macro-output-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.macro-telemetry {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.macro-output-pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 12px 14px;
+  border-radius: 7px;
+  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow: auto;
+  margin: 0;
+}
+
+.macro-html-frame {
+  width: 100%;
+  min-height: 260px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #ffffff;
+}
+
+.macro-lib-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.macro-lib-item {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.macro-lib-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
 }
