@@ -241,10 +241,10 @@ impl Network {
                 };
 
             for obj in self.objects.values() {
-                if obj.is_nucleo
+                if (!query.include_nucleo && obj.is_nucleo)
                     || obj.value.is_some()
                     || obj.name.is_none()
-                    || nuc.is_meta_class(obj.class_id)
+                    || (!query.include_nucleo && nuc.is_meta_class(obj.class_id))
                 {
                     continue;
                 }
@@ -509,6 +509,11 @@ fn bfs_ego(
             let is_hub = nodes_map
                 .get(nb)
                 .is_some_and(|n| n.kind == "hyperedge" || n.kind == "link");
+            // Do not step into a hub at the exact boundary `d == max_hops` because its far-side
+            // endpoints would be at `max_hops + 1`, leaving a dangling 1-arm hub on the perimeter.
+            if is_hub && d >= max_hops {
+                continue;
+            }
             let step_cost = if is_hub { 0 } else { 1 };
             let next_d = d + step_cost;
             if next_d > max_hops {

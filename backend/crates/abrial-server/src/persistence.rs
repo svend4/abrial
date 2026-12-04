@@ -3,10 +3,17 @@ use abrial_core::{parse_json, AbrialError, AbrialResult, JsonValue};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of immutable revision `.ab` snapshots retained per workspace.
 pub const MAX_SAVED_REVISIONS: usize = 100;
+/// Number of recent journal entries retained after compaction.
+pub const MAX_JOURNAL_ENTRIES: usize = 500;
+/// Threshold above which `journal.jsonl` is atomically compacted down to `MAX_JOURNAL_ENTRIES`.
+pub const JOURNAL_COMPACT_THRESHOLD: usize = 1000;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Current UTC Unix timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
@@ -268,6 +275,19 @@ impl DiskStore {
         Ok(())
     }
 
+    /// Atomically rewrites `journal.jsonl` to retain only the most recent `MAX_JOURNAL_ENTRIES`.
+    pub fn compact_journal(&self, kb_id: &str, entries: &[JournalEntry]) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        let start = entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
+        let mut buf = String::new();
+        for e in &entries[start..] {
+            buf.push_str(&e.to_json());
+            buf.push('\n');
+        }
+        atomic_write(&dir.join("journal.jsonl"), buf.as_bytes())
+    }
+
     pub fn read_journal(&self, kb_id: &str) -> AbrialResult<Vec<JournalEntry>> {
         let dir = self.safe_workspace_dir(kb_id)?;
         let path = dir.join("journal.jsonl");
@@ -303,19 +323,29 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> AbrialResult<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp",
+        "{}.tmp.{pid}.{seq}",
         target
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("abrial")
     );
     let tmp_path = target.with_file_name(tmp_name);
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
     }
-    fs::rename(&tmp_path, target)?;
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }

@@ -173,25 +173,70 @@ impl Network {
         Ok(self.facts_for_slot_arg(link_id, asp_idx, obj_id))
     }
 
-    /// Evaluates virtual tuples incident to `obj_id` along a `LinkType::Virt` aspect (`vr.htm:641-666`).
-    pub fn nav_aspect_virtual_rows(
+    /// Single-pass object aspect inspection returning summaries together with their materialized
+    /// `FactId`s or computed `NavVirtualTuple`s (evaluating each `VIRT` association at most once).
+    pub fn nav_aspects_with_rows(
         &self,
         obj_id: ObjectId,
-        link_name: &str,
-        aspect_name: &str,
-    ) -> AbrialResult<Vec<NavVirtualTuple>> {
-        let link_id = self
-            .link_id(link_name)
-            .ok_or_else(|| AbrialError::Query(format!("unknown relation '{link_name}'")))?;
-        let ldef = &self.links[&link_id];
-        let asp_idx = ldef.aspect_index(aspect_name).ok_or_else(|| {
-            AbrialError::Query(format!(
-                "unknown aspect '{aspect_name}' on relation '{link_name}'"
-            ))
-        })?;
-        let Some(qr) = self.nav_eval_virt_link(link_id, asp_idx, obj_id) else {
-            return Ok(Vec::new());
-        };
+        include_nucleo: bool,
+        include_empty: bool,
+    ) -> AbrialResult<Vec<(AspectSummary, Vec<FactId>, Vec<NavVirtualTuple>)>> {
+        let obj = self
+            .object(obj_id)
+            .ok_or_else(|| AbrialError::Query(format!("unknown object {obj_id}")))?;
+        let mut out = Vec::new();
+        for ldef in self.links.values() {
+            if !include_nucleo && ldef.is_nucleo {
+                continue;
+            }
+            if ldef.ltype == LinkType::Event {
+                continue;
+            }
+            let is_virtual = ldef.ltype == LinkType::Virt;
+            for asp in &ldef.aspects {
+                if !self.is_subclass_of(obj.class_id, asp.form.domain_class) {
+                    continue;
+                }
+                let (facts, virt_rows, count) = if is_virtual {
+                    let rows = match self.nav_eval_virt_link(ldef.id, asp.index, obj_id) {
+                        Some(qr) => self.build_virtual_tuples(ldef, asp.index, obj_id, qr),
+                        None => Vec::new(),
+                    };
+                    let c = rows.len();
+                    (Vec::new(), rows, c)
+                } else {
+                    let fids = self.facts_for_slot_arg(ldef.id, asp.index, obj_id);
+                    let c = fids.len();
+                    (fids, Vec::new(), c)
+                };
+                if !include_empty && count == 0 {
+                    continue;
+                }
+                out.push((
+                    AspectSummary {
+                        link_id: ldef.id,
+                        link_name: ldef.name.clone(),
+                        aspect_idx: asp.index,
+                        aspect_name: asp.name.clone(),
+                        aspect_type: asp.form.aspect_type,
+                        count,
+                        is_virtual,
+                    },
+                    facts,
+                    virt_rows,
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_virtual_tuples(
+        &self,
+        ldef: &crate::schema::LinkDef,
+        asp_idx: usize,
+        obj_id: ObjectId,
+        qr: QueryResult,
+    ) -> Vec<NavVirtualTuple> {
         let self_class = self
             .object(obj_id)
             .and_then(|o| self.class_def(o.class_id))
@@ -232,12 +277,34 @@ impl Network {
                 }
             }
             out.push(NavVirtualTuple {
-                link_id,
+                link_id: ldef.id,
                 relation: ldef.name.clone(),
                 args,
             });
         }
-        Ok(out)
+        out
+    }
+
+    /// Evaluates virtual tuples incident to `obj_id` along a `LinkType::Virt` aspect (`vr.htm:641-666`).
+    pub fn nav_aspect_virtual_rows(
+        &self,
+        obj_id: ObjectId,
+        link_name: &str,
+        aspect_name: &str,
+    ) -> AbrialResult<Vec<NavVirtualTuple>> {
+        let link_id = self
+            .link_id(link_name)
+            .ok_or_else(|| AbrialError::Query(format!("unknown relation '{link_name}'")))?;
+        let ldef = &self.links[&link_id];
+        let asp_idx = ldef.aspect_index(aspect_name).ok_or_else(|| {
+            AbrialError::Query(format!(
+                "unknown aspect '{aspect_name}' on relation '{link_name}'"
+            ))
+        })?;
+        let Some(qr) = self.nav_eval_virt_link(link_id, asp_idx, obj_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(self.build_virtual_tuples(ldef, asp_idx, obj_id, qr))
     }
 
     /// Navigates from `obj_id` along `link_name.from_aspect` to correspondent objects in `to_aspect`
@@ -279,6 +346,9 @@ impl Network {
             let Some(qr) = self.nav_eval_virt_link(link_id, from_idx, obj_id) else {
                 return Ok(Vec::new());
             };
+            if to_idx == from_idx {
+                return Ok(vec![obj_id; qr.rows.len()]);
+            }
             let key = format!("_nav_{to_idx}");
             return Ok(qr
                 .rows

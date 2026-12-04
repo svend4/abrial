@@ -208,7 +208,12 @@ impl Value {
                 }
             }
             Value::Str(s) => {
-                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                let escaped = s
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
                 format!("\"{escaped}\"")
             }
         }

@@ -10,9 +10,15 @@ use crate::state::WorkspaceManager;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
+
+/// Number of HTTP worker threads serving concurrent client connections.
+pub const SERVER_WORKER_THREADS: usize = 16;
+/// Maximum number of queued connections waiting for a worker before returning `503 Service Unavailable`.
+pub const SERVER_MAX_QUEUED_CONNECTIONS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -127,6 +133,91 @@ pub fn run_blocking(config: ServerConfig) -> Result<(), String> {
     Ok(())
 }
 
+struct ConnectionJob {
+    stream: TcpStream,
+    state: Arc<RwLock<WorkspaceManager>>,
+    cors: String,
+    static_dir: Option<PathBuf>,
+}
+
+struct ThreadPool {
+    sender: Option<SyncSender<ConnectionJob>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl ThreadPool {
+    fn new(worker_count: usize, queue_capacity: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<ConnectionJob>(queue_capacity);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
+            let rx_clone = Arc::clone(&shared_rx);
+            let handle = thread::Builder::new()
+                .name(format!("abrial-http-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let Ok(guard) = rx_clone.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(job) => handle_connection(job),
+                        Err(_) => break,
+                    }
+                })
+                .expect("spawn HTTP worker thread");
+            workers.push(handle);
+        }
+        Self {
+            sender: Some(tx),
+            workers,
+        }
+    }
+
+    fn try_submit(&self, job: ConnectionJob) {
+        let Some(ref tx) = self.sender else {
+            return;
+        };
+        if let Err(err) = tx.try_send(job) {
+            let mut rejected = match err {
+                TrySendError::Full(j) | TrySendError::Disconnected(j) => j,
+            };
+            let _ = rejected
+                .stream
+                .set_write_timeout(Some(Duration::from_secs(2)));
+            let resp = HttpResponse::error_json(
+                503,
+                "Service Unavailable",
+                "SERVER_BUSY",
+                "Server worker queue is full; please retry shortly",
+            );
+            let _ = resp.write_to(&mut rejected.stream, &rejected.cors);
+        }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        // Closing the channel signals all workers to finish their current request and exit.
+        self.sender.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn handle_connection(mut job: ConnectionJob) {
+    let _ = job.stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = job.stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let resp = match read_http_request(&job.stream) {
+        Ok(Some(req)) => handle_request(&req, &job.state, job.static_dir.as_deref()),
+        Ok(None) => return,
+        Err((status, reason, msg)) => HttpResponse::error_json(status, reason, "HTTP_ERROR", &msg),
+    };
+    let _ = resp.write_to(&mut job.stream, &job.cors);
+}
+
 fn serve_loop(
     listener: TcpListener,
     state: Arc<RwLock<WorkspaceManager>>,
@@ -134,27 +225,21 @@ fn serve_loop(
     static_dir: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let pool = ThreadPool::new(SERVER_WORKER_THREADS, SERVER_MAX_QUEUED_CONNECTIONS);
     for stream in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(mut conn) = stream else {
+        let Ok(conn) = stream else {
             continue;
         };
-        let state_ref = Arc::clone(&state);
-        let cors = cors_origin.clone();
-        let sdir = static_dir.clone();
-        thread::spawn(move || {
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
-            let resp = match read_http_request(&conn) {
-                Ok(Some(req)) => handle_request(&req, &state_ref, sdir.as_deref()),
-                Ok(None) => return,
-                Err((status, reason, msg)) => {
-                    HttpResponse::error_json(status, reason, "HTTP_ERROR", &msg)
-                }
-            };
-            let _ = resp.write_to(&mut conn, &cors);
+        pool.try_submit(ConnectionJob {
+            stream: conn,
+            state: Arc::clone(&state),
+            cors: cors_origin.clone(),
+            static_dir: static_dir.clone(),
         });
     }
+    // Dropping `pool` here gracefully joins all in-flight worker threads before exiting.
+    drop(pool);
 }

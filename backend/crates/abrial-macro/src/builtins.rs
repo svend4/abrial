@@ -10,7 +10,8 @@ use crate::ast::{Arg, Expr, Template};
 use crate::db_builtins;
 use crate::parser::parse_template;
 use crate::runtime::{
-    eval_comparison_switch, CallableDef, LoopStepItem, MacroResult, MemFile, Runtime,
+    eval_comparison_switch, CallableDef, LoopMeta, LoopStepItem, MacroError, MacroResult, MemFile,
+    Runtime,
 };
 use std::collections::BTreeMap;
 
@@ -281,11 +282,17 @@ fn eval_use(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     if lib_name.is_empty() {
         return Ok(String::new());
     }
+    if rt.frames.len() + rt.use_depth >= rt.max_depth {
+        return Err(MacroError::DepthLimitExceeded(rt.max_depth));
+    }
     let Some((_, src)) = rt.resolve_library_method(lib_name) else {
         return Ok(String::new());
     };
     let tpl = parse_template(&src)?;
-    let out = rt.eval_template(&tpl)?;
+    rt.use_depth += 1;
+    let res = rt.eval_template(&tpl);
+    rt.use_depth -= 1;
+    let out = res?;
     if out.is_empty() {
         Ok(lib_name.to_string())
     } else {
@@ -413,11 +420,15 @@ fn eval_mem_file(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     if let Arg::Positional(fid_expr) = &args[0] {
         let fid = rt.eval_expr(fid_expr)?;
         let steps = rt.eval_index_steps(&args[1..])?;
+        let max_bytes = rt.max_output_bytes;
         if let Some(mf) = rt.mem_files.get_mut(&fid) {
             let buf = match mf {
                 MemFile::List(s) | MemFile::Rec(s) => s,
             };
             let (res, _) = apply_index_chain(buf, &steps);
+            if buf.len() > max_bytes || res.len() > max_bytes {
+                return Err(MacroError::OutputLimitExceeded(max_bytes));
+            }
             return Ok(res);
         }
     }
@@ -527,15 +538,32 @@ fn eval_for(
         if !ok {
             break;
         }
-        if let Some(b) = inline_body {
-            let s = rt.eval_expr(b)?;
-            rt.check_output_len(out.len() + s.len())?;
-            out.push_str(&s);
-        }
-        if let Some(tpl) = compound_body {
-            let s = rt.eval_template(tpl)?;
-            rt.check_output_len(out.len() + s.len())?;
-            out.push_str(&s);
+        rt.loop_stack.push(LoopMeta {
+            is_last: true,
+            break_hit: false,
+        });
+        let step_res = (|| -> MacroResult<String> {
+            let mut part = String::new();
+            if let Some(b) = inline_body {
+                let s = rt.eval_expr(b)?;
+                rt.check_output_len(part.len() + s.len())?;
+                part.push_str(&s);
+            }
+            if let Some(tpl) = compound_body {
+                if !rt.is_break_active() {
+                    let s = rt.eval_template(tpl)?;
+                    rt.check_output_len(part.len() + s.len())?;
+                    part.push_str(&s);
+                }
+            }
+            Ok(part)
+        })();
+        let broke = rt.loop_stack.pop().is_some_and(|m| m.break_hit);
+        let part = step_res?;
+        rt.check_output_len(out.len() + part.len())?;
+        out.push_str(&part);
+        if broke {
+            break;
         }
         if let Some(it) = iter {
             let _ = rt.eval_expr(it)?;
@@ -563,15 +591,32 @@ fn eval_while(
         if !ok {
             break;
         }
-        if let Some(b) = inline_body {
-            let s = rt.eval_expr(b)?;
-            rt.check_output_len(out.len() + s.len())?;
-            out.push_str(&s);
-        }
-        if let Some(tpl) = compound_body {
-            let s = rt.eval_template(tpl)?;
-            rt.check_output_len(out.len() + s.len())?;
-            out.push_str(&s);
+        rt.loop_stack.push(LoopMeta {
+            is_last: true,
+            break_hit: false,
+        });
+        let step_res = (|| -> MacroResult<String> {
+            let mut part = String::new();
+            if let Some(b) = inline_body {
+                let s = rt.eval_expr(b)?;
+                rt.check_output_len(part.len() + s.len())?;
+                part.push_str(&s);
+            }
+            if let Some(tpl) = compound_body {
+                if !rt.is_break_active() {
+                    let s = rt.eval_template(tpl)?;
+                    rt.check_output_len(part.len() + s.len())?;
+                    part.push_str(&s);
+                }
+            }
+            Ok(part)
+        })();
+        let broke = rt.loop_stack.pop().is_some_and(|m| m.break_hit);
+        let part = step_res?;
+        rt.check_output_len(out.len() + part.len())?;
+        out.push_str(&part);
+        if broke {
+            break;
         }
     }
     Ok(out)
@@ -763,10 +808,10 @@ fn eval_scan(
         idx += by_step;
     }
 
-    // If compound body uses `<#PORTION>`, hand off to the portion runner.
+    // If compound body uses `<#PORTION>`, apply FROM/IF/WHILE/UNTIL filters before chunking.
     if let Some(tpl) = compound_body {
         if tpl.has_portion() {
-            let items = selected
+            let items: Vec<LoopStepItem> = selected
                 .into_iter()
                 .map(|(k, v, d)| LoopStepItem::Scan {
                     key: k,
@@ -776,7 +821,9 @@ fn eval_scan(
                     div_name: div_name.clone(),
                 })
                 .collect();
-            let part = rt.run_portion_loop(items, ret_expr.cloned(), tpl)?;
+            let filtered =
+                filter_portion_items(rt, items, from_expr, if_expr, while_expr, until_expr)?;
+            let part = rt.run_portion_loop(filtered, ret_expr.cloned(), tpl)?;
             rt.check_output_len(out.len() + part.len())?;
             out.push_str(&part);
             return Ok(out);
@@ -1043,6 +1090,13 @@ fn eval_app_var(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
         other => rt.eval_expr(other)?,
     };
     let suffix = rt.eval_expr(pos[1])?;
+    let cur_len = rt
+        .frame()
+        .locals
+        .get(&var_name)
+        .map(String::len)
+        .unwrap_or(0);
+    rt.check_output_len(cur_len + suffix.len())?;
     let entry = rt.frame_mut().locals.entry(var_name).or_default();
     entry.push_str(&suffix);
     Ok(String::new())
@@ -1050,11 +1104,20 @@ fn eval_app_var(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
 
 fn eval_cat(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     let mut out = String::new();
-    for e in positional_exprs(args) {
-        let v = rt.eval_expr(e)?;
-        let flat = v.replace("\r\n", " ").replace('\n', " ");
-        rt.check_output_len(out.len() + flat.len())?;
-        out.push_str(&flat);
+    for arg in args {
+        match arg {
+            Arg::Named { name, .. } if name == "__CAT_NL__" => {
+                rt.check_output_len(out.len() + 1)?;
+                out.push('\n');
+            }
+            Arg::Positional(e) => {
+                let v = rt.eval_expr(e)?;
+                let flat = v.replace("\r\n", " ").replace('\n', " ");
+                rt.check_output_len(out.len() + flat.len())?;
+                out.push_str(&flat);
+            }
+            Arg::Named { .. } => {}
+        }
     }
     Ok(out)
 }
@@ -1256,65 +1319,166 @@ fn url_decode_line(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Applies `FROM`, `IF`, `WHILE`, and `UNTIL` modifiers to a stream of `LoopStepItem`s before
+/// `<#PORTION>` chunking so portion loops honor the exact same loop filters as non-portion loops.
+pub(crate) fn filter_portion_items(
+    rt: &mut Runtime<'_>,
+    items: Vec<LoopStepItem>,
+    from_expr: Option<&Expr>,
+    if_expr: Option<&Expr>,
+    while_expr: Option<&Expr>,
+    until_expr: Option<&Expr>,
+) -> MacroResult<Vec<LoopStepItem>> {
+    if from_expr.is_none() && if_expr.is_none() && while_expr.is_none() && until_expr.is_none() {
+        return Ok(items);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut from_active = from_expr.is_none();
+    for item in items {
+        rt.tick()?;
+        let mut keep = true;
+        let mut stop = false;
+        rt.run_with_loop_item(item.clone(), false, |rt| {
+            if !from_active {
+                if let Some(fe) = from_expr {
+                    if is_truthy(&rt.eval_expr(fe)?) {
+                        from_active = true;
+                    } else {
+                        keep = false;
+                        return Ok(String::new());
+                    }
+                }
+            }
+            if let Some(we) = while_expr {
+                if !is_truthy(&rt.eval_expr(we)?) {
+                    keep = false;
+                    stop = true;
+                    return Ok(String::new());
+                }
+            }
+            if let Some(ife) = if_expr {
+                if !is_truthy(&rt.eval_expr(ife)?) {
+                    keep = false;
+                    return Ok(String::new());
+                }
+            }
+            if let Some(ue) = until_expr {
+                if is_truthy(&rt.eval_expr(ue)?) {
+                    stop = true;
+                }
+            }
+            Ok(String::new())
+        })?;
+        if keep {
+            out.push(item);
+        }
+        if stop {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+enum GlobToken {
+    Star,
+    Any,
+    Char(char),
+    Class {
+        neg: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
 /// Case-insensitive Abris glob matcher supporting `*`, `?`, `[a-z]`, `[!a-z]` (`abrisref.htm:1105-1125`).
+/// Uses iterative O(N*M) dynamic programming so pathological patterns like `*a*a*a*b` cannot ReDoS.
 pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
-    glob_rec(&p, &t)
-}
 
-fn glob_rec(p: &[char], t: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
-    }
-    match p[0] {
-        '*' => {
-            for i in 0..=t.len() {
-                if glob_rec(&p[1..], &t[i..]) {
-                    return true;
+    let mut tokens: Vec<GlobToken> = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                    tokens.push(GlobToken::Star);
                 }
+                i += 1;
             }
-            false
-        }
-        '?' => !t.is_empty() && glob_rec(&p[1..], &t[1..]),
-        '[' => {
-            if t.is_empty() {
-                return false;
+            '?' => {
+                tokens.push(GlobToken::Any);
+                i += 1;
             }
-            let Some(close) = p[1..].iter().position(|&c| c == ']').map(|i| i + 1) else {
-                return p[0] == t[0] && glob_rec(&p[1..], &t[1..]);
-            };
-            let inner = &p[1..close];
-            let (neg, chars) = if inner.first() == Some(&'!') {
-                (true, &inner[1..])
-            } else {
-                (false, inner)
-            };
-            let ch = t[0];
-            let mut matched = false;
-            let mut i = 0;
-            while i < chars.len() {
-                if i + 2 < chars.len() && chars[i + 1] == '-' {
-                    if ch >= chars[i] && ch <= chars[i + 2] {
-                        matched = true;
-                        break;
+            '[' => {
+                if let Some(rel_close) = p[i + 1..].iter().position(|&c| c == ']') {
+                    let close = i + 1 + rel_close;
+                    let inner = &p[i + 1..close];
+                    let (neg, chars) = if inner.first() == Some(&'!') {
+                        (true, &inner[1..])
+                    } else {
+                        (false, inner)
+                    };
+                    let mut ranges = Vec::new();
+                    let mut j = 0;
+                    while j < chars.len() {
+                        if j + 2 < chars.len() && chars[j + 1] == '-' {
+                            ranges.push((chars[j], chars[j + 2]));
+                            j += 3;
+                        } else {
+                            ranges.push((chars[j], chars[j]));
+                            j += 1;
+                        }
                     }
-                    i += 3;
+                    tokens.push(GlobToken::Class { neg, ranges });
+                    i = close + 1;
                 } else {
-                    if ch == chars[i] {
-                        matched = true;
-                        break;
-                    }
+                    tokens.push(GlobToken::Char('['));
                     i += 1;
                 }
             }
-            if neg {
-                matched = !matched;
+            c => {
+                tokens.push(GlobToken::Char(c));
+                i += 1;
             }
-            matched && glob_rec(&p[close + 1..], &t[1..])
         }
-        c => !t.is_empty() && c == t[0] && glob_rec(&p[1..], &t[1..]),
     }
+
+    let n = t.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for tok in &tokens {
+        let mut next = vec![false; n + 1];
+        match tok {
+            GlobToken::Star => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            GlobToken::Any => {
+                for j in 0..n {
+                    next[j + 1] = dp[j];
+                }
+            }
+            GlobToken::Char(c) => {
+                for j in 0..n {
+                    next[j + 1] = dp[j] && t[j] == *c;
+                }
+            }
+            GlobToken::Class { neg, ranges } => {
+                for j in 0..n {
+                    let hit = ranges.iter().any(|&(lo, hi)| t[j] >= lo && t[j] <= hi);
+                    next[j + 1] = dp[j] && if *neg { !hit } else { hit };
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[n]
 }
 
 pub(crate) fn positional_exprs(args: &[Arg]) -> Vec<&Expr> {

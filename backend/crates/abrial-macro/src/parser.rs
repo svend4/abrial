@@ -104,7 +104,9 @@ fn parse_template_until(
             {
                 if is_compound_op(op) {
                     let force_compound = op == "MACRO" || op == "XXX";
-                    let should_be_compound = force_compound || has_matching_close_tag(input, *pos);
+                    let should_be_compound = force_compound
+                        || (!is_inline_functional_call(op, args)
+                            && has_matching_close_tag(input, *pos));
                     if should_be_compound {
                         // For `<#MACRO ...>\n`, strip one immediate newline after the header tag
                         // so multi-line macro definitions match `abrisman.htm:642-657` cleanly.
@@ -222,6 +224,73 @@ fn scan_tag_end(input: &str, start: usize) -> Result<usize, ParseError> {
     })
 }
 
+/// Returns `true` when a compound-capable operator is invoked in its single-tag functional form
+/// (e.g., `<#IF (cond) "a" "b">`, `<#FOR init cond iter body>`, `<#FOREACH AN=X RET=(NAME)>`),
+/// so it must NOT consume an enclosing loop's `<#/>` closing tag.
+fn is_inline_functional_call(op: &str, args: &[Arg]) -> bool {
+    if matches!(op, "MACRO" | "XXX" | "PORTION") {
+        return false;
+    }
+    let has_named = |key: &str| {
+        args.iter()
+            .any(|a| matches!(a, Arg::Named { name, .. } if name == key))
+    };
+    if has_named("RET") {
+        return true;
+    }
+    let pos_count = args
+        .iter()
+        .filter(|a| matches!(a, Arg::Positional(_)))
+        .count();
+    match op {
+        "IF" | "IFNOT" => pos_count >= 2,
+        "FOR" => pos_count >= 4,
+        "WHILE" => pos_count >= 2,
+        "SCAN" => {
+            if has_named("TEXT")
+                || has_named("KEYFILE")
+                || has_named("FILELIST")
+                || has_named("FILE")
+            {
+                pos_count >= 1
+            } else {
+                pos_count >= 2
+            }
+        }
+        "FOREACH" | "FORALLOBJ" | "FORASP" | "FORLINE" => {
+            if has_named("A") || has_named("AN") {
+                pos_count >= 1
+            } else {
+                pos_count >= 2
+            }
+        }
+        "FORCLASSES" => pos_count >= 1,
+        "FOROBJ" => {
+            if has_named("O") || (has_named("N") && has_named("C")) {
+                pos_count >= 1
+            } else {
+                pos_count >= 2
+            }
+        }
+        "FORALLASP" | "FORNEMPASP" => {
+            if has_named("O") || has_named("N") {
+                pos_count >= 1
+            } else {
+                pos_count == 1 || pos_count >= 3
+            }
+        }
+        "FORDB" => {
+            if has_named("D") {
+                pos_count >= 1
+            } else {
+                pos_count >= 2
+            }
+        }
+        "HREF" => pos_count >= 2,
+        _ => false,
+    }
+}
+
 /// Lookahead check determining whether a matching `<#/>` exists ahead in `input[start..]`.
 fn has_matching_close_tag(input: &str, start: usize) -> bool {
     let bytes = input.as_bytes();
@@ -250,7 +319,16 @@ fn has_matching_close_tag(input: &str, start: usize) -> bool {
             let inner = &input[inner_start..end.saturating_sub(1)];
             if let Some(op) = leading_op_name(inner) {
                 if is_compound_op(&op) {
-                    depth += 1;
+                    let is_inline = match parse_expr(inner) {
+                        Ok(Expr::Call {
+                            head: CallHead::Name(ref parsed_op),
+                            ref args,
+                        }) => is_inline_functional_call(parsed_op, args),
+                        _ => false,
+                    };
+                    if !is_inline {
+                        depth += 1;
+                    }
                 }
             }
             i = end;
@@ -456,11 +534,54 @@ fn tokenize_expr(input: &str) -> Result<Vec<Token>, ParseError> {
                 i += 1;
             }
             b'-' => {
-                out.push(Token {
-                    kind: TokKind::BinOp(BinOp::Sub),
-                    offset,
-                });
-                i += 1;
+                let is_neg_literal = i + 1 < len
+                    && bytes[i + 1].is_ascii_digit()
+                    && (i == 0
+                        || matches!(
+                            bytes[i - 1],
+                            b' ' | b'\t'
+                                | b'\r'
+                                | b'\n'
+                                | b'('
+                                | b'='
+                                | b'<'
+                                | b';'
+                                | b','
+                                | b'&'
+                                | b'|'
+                                | b'+'
+                                | b'-'
+                                | b'*'
+                                | b'/'
+                                | b'.'
+                        ));
+                if is_neg_literal {
+                    let start = i;
+                    i += 1;
+                    while i < len {
+                        if bytes[i].is_ascii_digit() {
+                            i += 1;
+                        } else if bytes[i] == b'.'
+                            && i + 1 < len
+                            && bytes[i + 1].is_ascii_digit()
+                            && !input[start..i].contains('.')
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(Token {
+                        kind: TokKind::Word(input[start..i].to_string()),
+                        offset,
+                    });
+                } else {
+                    out.push(Token {
+                        kind: TokKind::BinOp(BinOp::Sub),
+                        offset,
+                    });
+                    i += 1;
+                }
             }
             b'*' => {
                 out.push(Token {
@@ -548,6 +669,25 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '#'
 }
 
+fn is_numeric_literal(w: &str) -> bool {
+    let s = w.strip_prefix('-').unwrap_or(w);
+    if s.is_empty() {
+        return false;
+    }
+    let mut dot_seen = false;
+    let mut digit_seen = false;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            digit_seen = true;
+        } else if c == '.' && !dot_seen {
+            dot_seen = true;
+        } else {
+            return false;
+        }
+    }
+    digit_seen
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopKind {
     Eof,
@@ -618,9 +758,10 @@ impl<'a> ExprParser<'a> {
                 let is_named_first = matches!(self.peek_next().map(|t| &t.kind), Some(TokKind::Eq));
                 if is_named_first {
                     CallHead::Unnamed
-                } else if w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty() {
-                    if after_binop {
-                        // Bare integer right after binary op is a literal (`(X+2)`, `abrisman.htm:886-894`).
+                } else if is_numeric_literal(w) {
+                    if after_binop || w.starts_with('-') || w.contains('.') {
+                        // Bare integer/float after binary op (`(X+2)`, `(X+3.14)`) or signed/float
+                        // literal (`-5`, `-3.14`, `3.14`) is always a literal value.
                         CallHead::Unnamed
                     } else {
                         let n = w.parse::<usize>().unwrap_or(0);
@@ -644,10 +785,21 @@ impl<'a> ExprParser<'a> {
             _ => CallHead::Unnamed,
         };
 
+        let is_cat = matches!(&head, CallHead::Name(n) if n == "CAT");
         let mut args = Vec::new();
-        while !self.at_stop(stop)
-            && !matches!(self.peek().map(|t| &t.kind), Some(TokKind::BinOp(_)))
-        {
+        while !self.at_stop(stop) {
+            if let Some(TokKind::BinOp(op)) = self.peek().map(|t| &t.kind) {
+                if is_cat && *op == BinOp::Concat {
+                    // Inside `CAT`, `,` inserts an explicit line break (`abrisref.htm` 2.13).
+                    self.pos += 1;
+                    args.push(Arg::Named {
+                        name: "__CAT_NL__".to_string(),
+                        value: Expr::Empty,
+                    });
+                    continue;
+                }
+                break;
+            }
             args.push(self.parse_arg(stop)?);
         }
 

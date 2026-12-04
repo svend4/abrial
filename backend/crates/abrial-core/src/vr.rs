@@ -115,6 +115,37 @@ impl EvalFrame {
         }
     }
 
+    fn unify_obj(&mut self, net: &Network, var: &str, oid: ObjectId) -> bool {
+        match self.env.get(var) {
+            Some(Binding::Obj(prev_oid)) => net.objects_equal(*prev_oid, oid),
+            Some(Binding::Temp(tidx)) => {
+                let pv = &self.temps[*tidx];
+                net.object(oid)
+                    .and_then(|o| o.value.as_ref())
+                    .is_some_and(|v| values_equal(v, pv))
+            }
+            None => {
+                self.env.insert(var.to_string(), Binding::Obj(oid));
+                true
+            }
+        }
+    }
+
+    fn unify_val(&mut self, net: &Network, var: &str, val: Value) -> bool {
+        match self.env.get(var) {
+            Some(Binding::Obj(prev_oid)) => net
+                .object(*prev_oid)
+                .and_then(|o| o.value.as_ref())
+                .is_some_and(|v| values_equal(v, &val)),
+            Some(Binding::Temp(tidx)) => values_equal(&self.temps[*tidx], &val),
+            None => {
+                let tidx = self.alloc_temp(val);
+                self.env.insert(var.to_string(), Binding::Temp(tidx));
+                true
+            }
+        }
+    }
+
     fn display_binding(&self, net: &Network, b: &Binding) -> String {
         match b {
             Binding::Obj(id) => net.display_object(*id),
@@ -174,8 +205,13 @@ impl<'a> VrEvaluator<'a> {
             return Err(AbrialError::StepLimitExceeded(self.options.max_depth));
         }
 
-        // Check built-in primitive first (respecting arity so 3-ary Nucleo `NAME` is not shadowed).
-        if let Some(op) = PrimitiveOp::resolve_for_call(rel_name, args.len()) {
+        // Check built-in primitive first (respecting arity & strict_v16 so 3-ary Nucleo `NAME`
+        // or user-defined `MOD`/`STRLEN` in strict v1.6 mode are not shadowed).
+        if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
+            rel_name,
+            args.len(),
+            self.net.config().strict_v16,
+        ) {
             let mut frame = EvalFrame::new();
             let atom_terms: Vec<TermAst> = args.iter().map(query_arg_to_term).collect();
             let atom = CondAtomAst {
@@ -225,7 +261,29 @@ impl<'a> VrEvaluator<'a> {
         for (idx, arg) in args.iter().enumerate() {
             let cands = match arg {
                 QueryArg::BoundObj(oid) => Some(self.net.facts_for_slot_arg(link_id, idx, *oid)),
-                QueryArg::BoundVal(val) => Some(self.net.facts_for_slot_value(link_id, idx, val)),
+                QueryArg::BoundVal(val) => {
+                    let mut list = self.net.facts_for_slot_value(link_id, idx, val);
+                    let alt_val = match val {
+                        Value::Int(i) => Some(Value::num(*i as f64)),
+                        Value::Num(n)
+                            if n.is_finite()
+                                && (n - n.trunc()).abs() < 1e-12
+                                && *n >= (i64::MIN as f64)
+                                && *n <= (i64::MAX as f64) =>
+                        {
+                            Some(Value::Int(n.trunc() as i64))
+                        }
+                        _ => None,
+                    };
+                    if let Some(av) = alt_val {
+                        for fid in self.net.facts_for_slot_value(link_id, idx, &av) {
+                            if !list.contains(&fid) {
+                                list.push(fid);
+                            }
+                        }
+                    }
+                    Some(list)
+                }
                 QueryArg::Var(_) | QueryArg::Wildcard => None,
             };
             if let Some(list) = cands {
@@ -469,26 +527,15 @@ impl<'a> VrEvaluator<'a> {
                     }
                     match call_arg {
                         QueryArg::BoundObj(oid) => {
-                            if let Some(prev) = local_frame.get_obj(hvar) {
-                                if !self.net.objects_equal(prev, *oid) {
-                                    unify_ok = false;
-                                    break;
-                                }
-                            } else {
-                                local_frame.env.insert(hvar.to_string(), Binding::Obj(*oid));
+                            if !local_frame.unify_obj(self.net, hvar, *oid) {
+                                unify_ok = false;
+                                break;
                             }
                         }
                         QueryArg::BoundVal(val) => {
-                            if let Some(prev) = local_frame.get_val(self.net, hvar) {
-                                if !values_equal(&prev, val) {
-                                    unify_ok = false;
-                                    break;
-                                }
-                            } else {
-                                let tidx = local_frame.alloc_temp(val.clone());
-                                local_frame
-                                    .env
-                                    .insert(hvar.to_string(), Binding::Temp(tidx));
+                            if !local_frame.unify_val(self.net, hvar, val.clone()) {
+                                unify_ok = false;
+                                break;
                             }
                         }
                         QueryArg::Var(_) | QueryArg::Wildcard => {}
@@ -512,6 +559,13 @@ impl<'a> VrEvaluator<'a> {
                         (Some(QueryArg::BoundVal(ev)), QueryArg::BoundObj(coid)) => {
                             let av = self.net.object(*coid).and_then(|o| o.value.as_ref());
                             if !av.is_some_and(|v| values_equal(v, &ev)) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundObj(eoid)), QueryArg::BoundVal(cv)) => {
+                            let ev = self.net.object(eoid).and_then(|o| o.value.as_ref());
+                            if !ev.is_some_and(|v| values_equal(v, cv)) {
                                 unify_ok = false;
                                 break;
                             }
@@ -594,24 +648,15 @@ impl<'a> VrEvaluator<'a> {
                         },
                         QueryArg::Var(cvar) => match resolved_head {
                             Some(QueryArg::BoundObj(oid)) => {
-                                if let Some(prev) = caller_frame.get_obj(cvar) {
-                                    if !self.net.objects_equal(prev, oid) {
-                                        proj_ok = false;
-                                        break;
-                                    }
-                                } else {
-                                    caller_frame.env.insert(cvar.clone(), Binding::Obj(oid));
+                                if !caller_frame.unify_obj(self.net, cvar, oid) {
+                                    proj_ok = false;
+                                    break;
                                 }
                             }
                             Some(QueryArg::BoundVal(val)) => {
-                                if let Some(prev) = caller_frame.get_val(self.net, cvar) {
-                                    if !values_equal(&prev, &val) {
-                                        proj_ok = false;
-                                        break;
-                                    }
-                                } else {
-                                    let tidx = caller_frame.alloc_temp(val);
-                                    caller_frame.env.insert(cvar.clone(), Binding::Temp(tidx));
+                                if !caller_frame.unify_val(self.net, cvar, val) {
+                                    proj_ok = false;
+                                    break;
                                 }
                             }
                             _ => {
@@ -713,24 +758,15 @@ impl<'a> VrEvaluator<'a> {
                     },
                     QueryArg::Var(cvar) => match slot {
                         Some(TupleSlot::Obj(oid)) => {
-                            if let Some(prev) = caller_frame.get_obj(cvar) {
-                                if !self.net.objects_equal(prev, *oid) {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                caller_frame.env.insert(cvar.clone(), Binding::Obj(*oid));
+                            if !caller_frame.unify_obj(self.net, cvar, *oid) {
+                                ok = false;
+                                break;
                             }
                         }
                         Some(TupleSlot::Val(val)) => {
-                            if let Some(prev) = caller_frame.get_val(self.net, cvar) {
-                                if !values_equal(&prev, val) {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                let tidx = caller_frame.alloc_temp(val.clone());
-                                caller_frame.env.insert(cvar.clone(), Binding::Temp(tidx));
+                            if !caller_frame.unify_val(self.net, cvar, val.clone()) {
+                                ok = false;
+                                break;
                             }
                         }
                         None => {
@@ -797,7 +833,11 @@ impl<'a> VrEvaluator<'a> {
     /// Scores readiness of a body atom under the current `frame` for dynamic goal scheduling
     /// (`ddl.htm:523-530, 559-563`). Ties preserve original syntactic order.
     fn atom_priority(&self, atom: &CondAtomAst, frame: &EvalFrame) -> u32 {
-        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
+        if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
+            &atom.rel_name,
+            atom.args.len(),
+            self.net.config().strict_v16,
+        ) {
             if atom.args.len() != 2 {
                 return 1;
             }
@@ -892,7 +932,11 @@ impl<'a> VrEvaluator<'a> {
     }
 
     fn atom_mutated_vars<'b>(&self, atom: &'b CondAtomAst) -> Vec<&'b str> {
-        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
+        if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
+            &atom.rel_name,
+            atom.args.len(),
+            self.net.config().strict_v16,
+        ) {
             if op.is_mutating_arith_or_cat()
                 || op.is_constructor_or_converter()
                 || matches!(op, PrimitiveOp::Let | PrimitiveOp::Set | PrimitiveOp::Name)
@@ -939,10 +983,14 @@ impl<'a> VrEvaluator<'a> {
         frame: &EvalFrame,
     ) -> bool {
         let atom = &pending[idx];
-        let init_var = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len())
-            .filter(|op| matches!(op, PrimitiveOp::Int | PrimitiveOp::Num | PrimitiveOp::Str))
-            .and_then(|_| atom.args.first().and_then(|t| t.simple_ident()))
-            .filter(|&v| v != "_" && !frame.env.contains_key(v));
+        let init_var = PrimitiveOp::resolve_for_call_with_config(
+            &atom.rel_name,
+            atom.args.len(),
+            self.net.config().strict_v16,
+        )
+        .filter(|op| matches!(op, PrimitiveOp::Int | PrimitiveOp::Num | PrimitiveOp::Str))
+        .and_then(|_| atom.args.first().and_then(|t| t.simple_ident()))
+        .filter(|&v| v != "_" && !frame.env.contains_key(v));
 
         for earlier in &pending[..idx] {
             for mutated in self.atom_mutated_vars(earlier) {
@@ -1069,8 +1117,12 @@ impl<'a> VrEvaluator<'a> {
                 while accum_end < rest_pending.len() {
                     let next_atom = &rest_pending[accum_end];
                     if next_atom.quantifier == Quantifier::None
-                        && PrimitiveOp::resolve_for_call(&next_atom.rel_name, next_atom.args.len())
-                            .is_some_and(|op| op.is_mutating_arith_or_cat())
+                        && PrimitiveOp::resolve_for_call_with_config(
+                            &next_atom.rel_name,
+                            next_atom.args.len(),
+                            self.net.config().strict_v16,
+                        )
+                        .is_some_and(|op| op.is_mutating_arith_or_cat())
                         && next_atom
                             .args
                             .first()
@@ -1101,9 +1153,11 @@ impl<'a> VrEvaluator<'a> {
                         loop_children.push(st);
                     }
                     for step_atom in &rest_pending[..accum_end] {
-                        if let Some(op) =
-                            PrimitiveOp::resolve_for_call(&step_atom.rel_name, step_atom.args.len())
-                        {
+                        if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
+                            &step_atom.rel_name,
+                            step_atom.args.len(),
+                            self.net.config().strict_v16,
+                        ) {
                             let _ = self.eval_primitive(op, step_atom, &mut iter_frame)?;
                         }
                     }
@@ -1245,21 +1299,53 @@ impl<'a> VrEvaluator<'a> {
                     }
                     match call_arg {
                         QueryArg::BoundObj(oid) => {
-                            local_frame.env.insert(hvar.to_string(), Binding::Obj(*oid));
+                            if !local_frame.unify_obj(self.net, hvar, *oid) {
+                                unify_ok = false;
+                                break;
+                            }
                         }
                         QueryArg::BoundVal(val) => {
-                            let tidx = local_frame.alloc_temp(val.clone());
-                            local_frame
-                                .env
-                                .insert(hvar.to_string(), Binding::Temp(tidx));
+                            if !local_frame.unify_val(self.net, hvar, val.clone()) {
+                                unify_ok = false;
+                                break;
+                            }
                         }
                         QueryArg::Var(_) | QueryArg::Wildcard => {}
                     }
                 } else {
                     let expected = self.resolve_constant_term(head_term, dom_cls)?;
-                    if expected.is_none() {
-                        unify_ok = false;
-                        break;
+                    match (expected, call_arg) {
+                        (Some(QueryArg::BoundObj(eoid)), QueryArg::BoundObj(coid)) => {
+                            if !self.net.objects_equal(eoid, *coid) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundVal(ev)), QueryArg::BoundVal(cv)) => {
+                            if !values_equal(&ev, cv) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundVal(ev)), QueryArg::BoundObj(coid)) => {
+                            let av = self.net.object(*coid).and_then(|o| o.value.as_ref());
+                            if !av.is_some_and(|v| values_equal(v, &ev)) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (Some(QueryArg::BoundObj(eoid)), QueryArg::BoundVal(cv)) => {
+                            let ev = self.net.object(eoid).and_then(|o| o.value.as_ref());
+                            if !ev.is_some_and(|v| values_equal(v, cv)) {
+                                unify_ok = false;
+                                break;
+                            }
+                        }
+                        (None, _) => {
+                            unify_ok = false;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1352,14 +1438,18 @@ impl<'a> VrEvaluator<'a> {
             Quantifier::None => self.eval_single_atom(atom, &frame, head_vars, depth)?,
         };
 
-        let mutated_accum =
-            PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()).is_some_and(|op| {
-                op.is_mutating_arith_or_cat() || matches!(op, PrimitiveOp::Let | PrimitiveOp::Set)
-            }) && atom
-                .args
-                .first()
-                .and_then(|t| t.simple_ident())
-                .is_some_and(|v| accum_map.iter().any(|(lv, _)| lv == v));
+        let mutated_accum = PrimitiveOp::resolve_for_call_with_config(
+            &atom.rel_name,
+            atom.args.len(),
+            self.net.config().strict_v16,
+        )
+        .is_some_and(|op| {
+            op.is_mutating_arith_or_cat() || matches!(op, PrimitiveOp::Let | PrimitiveOp::Set)
+        }) && atom
+            .args
+            .first()
+            .and_then(|t| t.simple_ident())
+            .is_some_and(|v| accum_map.iter().any(|(lv, _)| lv == v));
 
         for (next_frame, sub_trace) in sub {
             if let Some(st) = sub_trace {
@@ -1394,7 +1484,11 @@ impl<'a> VrEvaluator<'a> {
         head_vars: &HashSet<String>,
         depth: usize,
     ) -> AbrialResult<Vec<(EvalFrame, Option<DerivationNode>)>> {
-        if let Some(op) = PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()) {
+        if let Some(op) = PrimitiveOp::resolve_for_call_with_config(
+            &atom.rel_name,
+            atom.args.len(),
+            self.net.config().strict_v16,
+        ) {
             let mut next = frame.clone();
             if self.eval_primitive(op, atom, &mut next)? {
                 let trace = self.make_trace(atom, "PRIM", &next, Vec::new());
@@ -1433,25 +1527,16 @@ impl<'a> VrEvaluator<'a> {
             for (var, binding) in sub_frame.env {
                 match binding {
                     Binding::Obj(oid) => {
-                        if let Some(prev) = next.get_obj(&var) {
-                            if !self.net.objects_equal(prev, oid) {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            next.env.insert(var, Binding::Obj(oid));
+                        if !next.unify_obj(self.net, &var, oid) {
+                            ok = false;
+                            break;
                         }
                     }
                     Binding::Temp(tidx) => {
                         let val = sub_frame.temps[tidx].clone();
-                        if let Some(prev) = next.get_val(self.net, &var) {
-                            if !values_equal(&prev, &val) {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            let nt = next.alloc_temp(val);
-                            next.env.insert(var, Binding::Temp(nt));
+                        if !next.unify_val(self.net, &var, val) {
+                            ok = false;
+                            break;
                         }
                     }
                 }
@@ -1533,27 +1618,19 @@ impl<'a> VrEvaluator<'a> {
                     }
                     return Ok(self.net.find_item(cls_id, &path[0]).map(QueryArg::BoundObj));
                 }
-                // Resolve local compound path `A\B\C` read-only.
-                let mut curr: Option<ObjectId> = None;
-                for (i, seg) in path.iter().enumerate() {
-                    if i == 0 {
-                        // Search any class in global_dict matching first segment.
-                        curr = self
-                            .net
-                            .global_dict
-                            .iter()
-                            .find(|((_, name), _)| name == seg)
-                            .map(|(_, &id)| id);
-                    } else if let Some(parent) = curr {
-                        curr = self
-                            .net
-                            .local_dict
-                            .iter()
-                            .find(|((p, _, name), _)| *p == parent && name == seg)
-                            .map(|(_, &id)| id);
-                    }
+                // Resolve local compound path `A\B\C` read-only using GENLK chain.
+                let found = self.net.resolve_local_path_in_class(path, cls_id);
+                if class_qualifier.is_some() {
+                    Ok(found
+                        .filter(|&oid| {
+                            self.net
+                                .object(oid)
+                                .is_some_and(|o| self.net.is_subclass_of(o.class_id, cls_id))
+                        })
+                        .map(QueryArg::BoundObj))
+                } else {
+                    Ok(found.map(QueryArg::BoundObj))
                 }
-                Ok(curr.map(QueryArg::BoundObj))
             }
         }
     }
@@ -1602,12 +1679,7 @@ impl<'a> VrEvaluator<'a> {
                 return Ok(lhs.simple_ident() == Some("_")
                     || lv.is_some_and(|v| values_equal(&v, &constructed)));
             };
-            if let Some(existing) = frame.get_val(self.net, var) {
-                return Ok(values_equal(&existing, &constructed));
-            }
-            let tidx = frame.alloc_temp(constructed);
-            frame.env.insert(var.to_string(), Binding::Temp(tidx));
-            return Ok(true);
+            return Ok(frame.unify_val(self.net, var, constructed));
         }
 
         if op.is_constructor_or_converter() {
@@ -1637,12 +1709,7 @@ impl<'a> VrEvaluator<'a> {
                 }
                 return Ok(true);
             }
-            if let Some(existing) = frame.get_val(self.net, var) {
-                return Ok(values_equal(&existing, &constructed));
-            }
-            let tidx = frame.alloc_temp(constructed);
-            frame.env.insert(var.to_string(), Binding::Temp(tidx));
-            return Ok(true);
+            return Ok(frame.unify_val(self.net, var, constructed));
         }
 
         if op.is_mutating_arith_or_cat() {
@@ -1714,7 +1781,11 @@ impl<'a> VrEvaluator<'a> {
             TermAst::Int(i) => (None, Some(Value::Int(*i))),
             TermAst::Num(n) => (None, Some(Value::num(*n))),
             TermAst::Str(s) => (None, Some(Value::Str(s.clone()))),
-            TermAst::StructId { id: raw, .. } => (ObjectId::new(*raw), None),
+            TermAst::StructId { id: raw, .. } => {
+                let oid = ObjectId::new(*raw);
+                let val = oid.and_then(|id| self.net.object(id).and_then(|o| o.value.clone()));
+                (oid, val)
+            }
             TermAst::Ident {
                 path,
                 class_qualifier,
@@ -1889,7 +1960,10 @@ impl Network {
                         } else if path.len() == 1 {
                             self.find_item(cid, &path[0])
                         } else {
-                            None
+                            self.resolve_local_path_in_class(path, cid).filter(|&oid| {
+                                self.object(oid)
+                                    .is_some_and(|o| self.is_subclass_of(o.class_id, cid))
+                            })
                         }
                         .ok_or_else(|| {
                             AbrialError::Query(format!(
@@ -1920,71 +1994,14 @@ impl Network {
                             args.push(QueryArg::Var(ident.clone()));
                         }
                     } else {
-                        // Local path constant lookup (walk GENLK parent class when available so
-                        // `Link\Slot` disambiguates class/link name collisions cleanly).
-                        let mut class_chain = vec![dom_cls];
-                        let mut curr_cls = dom_cls;
-                        let str_cls = self.nucleo().str_cls;
-                        for _ in 0..(path.len() - 1) {
-                            let parent_cls = self
-                                .class_def(curr_cls)
-                                .and_then(|c| c.genlk_id)
-                                .and_then(|lid| self.link_def(lid))
-                                .and_then(|ldef| {
-                                    ldef.aspects
-                                        .iter()
-                                        .find(|a| {
-                                            a.form.domain_class != curr_cls
-                                                && a.form.domain_class != str_cls
-                                        })
-                                        .or_else(|| {
-                                            ldef.aspects
-                                                .iter()
-                                                .find(|a| a.form.domain_class != str_cls)
-                                        })
-                                        .map(|a| a.form.domain_class)
-                                })
-                                .unwrap_or(self.nucleo().tobj);
-                            class_chain.push(parent_cls);
-                            curr_cls = parent_cls;
-                        }
-                        class_chain.reverse();
-
-                        let mut curr: Option<ObjectId> = None;
-                        for (i, seg) in path.iter().enumerate() {
-                            if i == 0 {
-                                let root_cls = class_chain[0];
-                                curr = if root_cls == self.nucleo().link {
-                                    self.link_id(seg)
-                                } else if root_cls == self.nucleo().class {
-                                    self.class_id(seg)
-                                } else {
-                                    self.find_item(root_cls, seg).or_else(|| {
-                                        self.global_dict
-                                            .iter()
-                                            .find(|((_, n), _)| n == seg)
-                                            .map(|(_, &id)| id)
-                                    })
-                                };
-                            } else if let Some(p) = curr {
-                                curr = self
-                                    .local_dict
-                                    .get(&(p, class_chain[i], seg.clone()))
-                                    .copied()
-                                    .or_else(|| {
-                                        self.local_dict
-                                            .iter()
-                                            .find(|((par, _, n), _)| *par == p && n == seg)
-                                            .map(|(_, &id)| id)
-                                    });
-                            }
-                        }
-                        let oid = curr.ok_or_else(|| {
-                            AbrialError::Query(format!(
-                                "local object '{}' not found",
-                                path.join("\\")
-                            ))
-                        })?;
+                        let oid =
+                            self.resolve_local_path_in_class(path, dom_cls)
+                                .ok_or_else(|| {
+                                    AbrialError::Query(format!(
+                                        "local object '{}' not found",
+                                        path.join("\\")
+                                    ))
+                                })?;
                         args.push(QueryArg::BoundObj(oid));
                     }
                 }
@@ -1992,5 +2009,103 @@ impl Network {
         }
 
         self.query(&atom.rel_name, &args, options)
+    }
+
+    /// Resolves a compound local path `A\B\C` read-only by walking the `GENLK` class chain
+    /// upwards from `target_cls` so `Link\Slot` disambiguates class/link name collisions cleanly.
+    pub(crate) fn resolve_local_path_in_class(
+        &self,
+        path: &[String],
+        target_cls: ObjectId,
+    ) -> Option<ObjectId> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut class_chain = vec![target_cls];
+        let mut curr_cls = target_cls;
+        let str_cls = self.nucleo().str_cls;
+        for _ in 0..(path.len() - 1) {
+            let parent_cls = self
+                .class_def(curr_cls)
+                .and_then(|c| c.genlk_id)
+                .and_then(|lid| self.link_def(lid))
+                .and_then(|ldef| {
+                    ldef.aspects
+                        .iter()
+                        .find(|a| a.form.domain_class != curr_cls && a.form.domain_class != str_cls)
+                        .or_else(|| ldef.aspects.iter().find(|a| a.form.domain_class != str_cls))
+                        .map(|a| a.form.domain_class)
+                })
+                .unwrap_or(self.nucleo().tobj);
+            class_chain.push(parent_cls);
+            curr_cls = parent_cls;
+        }
+        class_chain.reverse();
+
+        let mut curr: Option<ObjectId> = None;
+        for (i, seg) in path.iter().enumerate() {
+            if i == 0 {
+                let root_cls = class_chain[0];
+                curr = if root_cls == self.nucleo().link {
+                    self.link_id(seg)
+                } else if root_cls == self.nucleo().class {
+                    self.class_id(seg)
+                } else {
+                    self.find_item(root_cls, seg).or_else(|| {
+                        self.global_dict
+                            .iter()
+                            .find(|((_, n), _)| n == seg)
+                            .map(|(_, &id)| id)
+                    })
+                };
+            } else if let Some(p) = curr {
+                curr = self
+                    .local_dict
+                    .get(&(p, class_chain[i], seg.clone()))
+                    .copied()
+                    .or_else(|| {
+                        self.local_dict
+                            .iter()
+                            .find(|((par, _, n), _)| *par == p && n == seg)
+                            .map(|(_, &id)| id)
+                    });
+            }
+        }
+        curr
+    }
+
+    /// Evaluates `@Virt(..., S)` where `Virt` has `[*T]` in-out accumulator aspect(s), returning
+    /// updated scalar values for accumulator variables so production rule LHS can reuse VR `@` logic.
+    pub(crate) fn eval_virt_rep_atom(
+        &self,
+        atom: &CondAtomAst,
+        bound_objs: &BTreeMap<String, ObjectId>,
+        options: QueryOptions,
+    ) -> AbrialResult<Option<BTreeMap<String, Value>>> {
+        let mut frame = EvalFrame::new();
+        for (k, &oid) in bound_objs {
+            frame.env.insert(k.clone(), Binding::Obj(oid));
+        }
+        let head_vars: HashSet<String> = bound_objs.keys().cloned().collect();
+        let mut evaluator = VrEvaluator {
+            net: self,
+            options,
+            steps: 0,
+            active_goals: HashSet::new(),
+            hit_cycles: HashSet::new(),
+            memo: HashMap::new(),
+        };
+        let Some((acc_frame, _)) = evaluator.try_eval_virt_rep(atom, &frame, &head_vars, 0)? else {
+            return Ok(None);
+        };
+        let mut updates = BTreeMap::new();
+        for (k, b) in &acc_frame.env {
+            if let Binding::Temp(tidx) = b {
+                if let Some(val) = acc_frame.temps.get(*tidx) {
+                    updates.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        Ok(Some(updates))
     }
 }

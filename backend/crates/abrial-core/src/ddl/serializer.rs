@@ -180,29 +180,45 @@ pub fn export_ddl_scoped(net: &Network, scope: ExportScope) -> String {
         let mut emitted_facts: HashSet<FactId> = HashSet::new();
         let mut ordered_fact_ids: Vec<FactId> = Vec::new();
 
+        // Pre-index LIST aspect owners in a single O(|I|) scan instead of scanning per user link.
+        let mut list_buckets_by_link: std::collections::HashMap<(ObjectId, usize), Vec<ObjectId>> =
+            std::collections::HashMap::new();
+        for &(lid, aidx, oid) in net.aspect_obj_index.keys() {
+            if let Some(ldef) = net.link_def(lid) {
+                if !ldef.is_nucleo
+                    && ldef
+                        .aspects
+                        .get(aidx)
+                        .is_some_and(|a| a.form.aspect_type == AspectType::List)
+                {
+                    list_buckets_by_link
+                        .entry((lid, aidx))
+                        .or_default()
+                        .push(oid);
+                }
+            }
+        }
+
         for l in &user_links {
             if let Some(list_idx) = l
                 .aspects
                 .iter()
                 .position(|a| a.form.aspect_type == AspectType::List)
             {
-                let mut owner_ids: Vec<ObjectId> = net
-                    .aspect_obj_index
-                    .keys()
-                    .filter(|&&(lid, aidx, _)| lid == l.id && aidx == list_idx)
-                    .map(|&(_, _, oid)| oid)
-                    .collect();
-                owner_ids.sort();
-                for owner_id in owner_ids {
-                    if let Some(bucket) = net.aspect_obj_index.get(&(l.id, list_idx, owner_id)) {
-                        for &fid in bucket {
-                            if let Some(f) = net.fact(fid) {
-                                if !f.is_nucleo
-                                    && !f.is_event
-                                    && !nuc.is_auto_reflexive_link(f.link_id)
-                                    && emitted_facts.insert(fid)
-                                {
-                                    ordered_fact_ids.push(fid);
+                if let Some(mut owner_ids) = list_buckets_by_link.remove(&(l.id, list_idx)) {
+                    owner_ids.sort();
+                    for owner_id in owner_ids {
+                        if let Some(bucket) = net.aspect_obj_index.get(&(l.id, list_idx, owner_id))
+                        {
+                            for &fid in bucket {
+                                if let Some(f) = net.fact(fid) {
+                                    if !f.is_nucleo
+                                        && !f.is_event
+                                        && !nuc.is_auto_reflexive_link(f.link_id)
+                                        && emitted_facts.insert(fid)
+                                    {
+                                        ordered_fact_ids.push(fid);
+                                    }
                                 }
                             }
                         }
@@ -320,7 +336,12 @@ fn format_term(term: &TermAst) -> String {
             }
         }
         TermAst::Str(s) => {
-            let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc = s
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
             format!("\"{esc}\"")
         }
         TermAst::StructId {

@@ -214,19 +214,35 @@ pub(crate) enum MemFile {
 }
 
 /// Evaluates an Abris 1 template string against `net`.
+/// When `options.allow_mutations` is enabled, any runtime/parse error atomically rolls `net`
+/// back to its pre-evaluation state so direct library callers never observe partial mutations.
 pub fn eval_template(
     net: &mut Network,
     template_src: &str,
     options: MacroOptions,
 ) -> MacroResult<MacroEvalReport> {
     let tpl = parse_template(template_src)?;
-    let mut rt = Runtime::new(net, options);
-    let output = rt.eval_template(&tpl)?;
-    Ok(rt.into_report(output, None))
+    let backup = if options.allow_mutations {
+        Some(net.clone())
+    } else {
+        None
+    };
+    let result = (|| {
+        let mut rt = Runtime::new(net, options);
+        let output = rt.eval_template(&tpl)?;
+        Ok(rt.into_report(output, None))
+    })();
+    if result.is_err() {
+        if let Some(orig) = backup {
+            *net = orig;
+        }
+    }
+    result
 }
 
 /// Evaluates a named method (resolved via OOP ISA dispatch from DB `MACRO\MACRO` or `external_libs`)
 /// against `net`.
+/// When `options.allow_mutations` is enabled, any runtime/parse error atomically rolls `net` back.
 pub fn eval_method(
     net: &mut Network,
     method_name: &str,
@@ -237,18 +253,31 @@ pub fn eval_method(
     }
     let pos_args = options.args.clone();
     let named_args = options.env.clone();
-    let mut rt = Runtime::new(net, options);
+    let backup = if options.allow_mutations {
+        Some(net.clone())
+    } else {
+        None
+    };
+    let result = (|| {
+        let mut rt = Runtime::new(net, options);
 
-    let (resolved_name, src) = rt
-        .resolve_library_method(method_name)
-        .ok_or_else(|| MacroError::MethodNotFound(method_name.to_string()))?;
+        let (resolved_name, src) = rt
+            .resolve_library_method(method_name)
+            .ok_or_else(|| MacroError::MethodNotFound(method_name.to_string()))?;
 
-    let tpl = parse_template(&src)?;
-    rt.frames.push(Frame::new(pos_args, named_args));
-    let output = rt.eval_template(&tpl);
-    rt.frames.pop();
-    let output = output?;
-    Ok(rt.into_report(output, Some(resolved_name)))
+        let tpl = parse_template(&src)?;
+        rt.frames.push(Frame::new(pos_args, named_args));
+        let output = rt.eval_template(&tpl);
+        rt.frames.pop();
+        let output = output?;
+        Ok(rt.into_report(output, Some(resolved_name)))
+    })();
+    if result.is_err() {
+        if let Some(orig) = backup {
+            *net = orig;
+        }
+    }
+    result
 }
 
 /// Live Abris 1 execution state bound to `&mut Network`.
@@ -259,6 +288,7 @@ pub(crate) struct Runtime<'a> {
     pub max_depth: usize,
     pub max_output_bytes: usize,
     pub steps: usize,
+    pub use_depth: usize,
     pub mutated: bool,
     pub macname: String,
 
@@ -295,6 +325,7 @@ impl<'a> Runtime<'a> {
             max_depth: options.max_depth.clamp(1, 256),
             max_output_bytes: options.max_output_bytes.clamp(1024, 16 * 1024 * 1024),
             steps: 0,
+            use_depth: 0,
             mutated: false,
             macname: options.macname,
             frames: vec![Frame::new(options.args, root_locals)],
@@ -662,7 +693,7 @@ impl<'a> Runtime<'a> {
         pos: Vec<String>,
         named: BTreeMap<String, String>,
     ) -> MacroResult<String> {
-        if self.frames.len() >= self.max_depth {
+        if self.frames.len() + self.use_depth >= self.max_depth {
             return Err(MacroError::DepthLimitExceeded(self.max_depth));
         }
         self.frames.push(Frame::new(pos, named));
@@ -678,7 +709,7 @@ impl<'a> Runtime<'a> {
         pos: Vec<String>,
         named: BTreeMap<String, String>,
     ) -> MacroResult<String> {
-        if self.frames.len() >= self.max_depth {
+        if self.frames.len() + self.use_depth >= self.max_depth {
             return Err(MacroError::DepthLimitExceeded(self.max_depth));
         }
         self.frames.push(Frame::new(pos, named));

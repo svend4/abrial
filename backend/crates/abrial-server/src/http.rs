@@ -5,6 +5,10 @@ use std::net::TcpStream;
 
 /// Maximum accepted HTTP request body size (4 MiB) to protect against unbounded memory growth.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted length of a single HTTP request or header line (16 KiB).
+pub const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Maximum number of HTTP request headers accepted per request.
+pub const MAX_HEADERS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -149,22 +153,66 @@ impl HttpResponse {
     }
 }
 
+/// Reads a single CRLF/LF-terminated line without ever buffering more than `max_bytes`.
+fn read_bounded_line(
+    reader: &mut BufReader<&TcpStream>,
+    max_bytes: usize,
+    too_long_status: u16,
+    too_long_reason: &'static str,
+    too_long_msg: &str,
+) -> Result<Option<String>, (u16, &'static str, String)> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| (400, "Bad Request", format!("failed to read HTTP line: {e}")))?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..=pos];
+            if buf.len() + chunk.len() > max_bytes {
+                return Err((too_long_status, too_long_reason, too_long_msg.to_string()));
+            }
+            buf.extend_from_slice(chunk);
+            let n = chunk.len();
+            reader.consume(n);
+            break;
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err((too_long_status, too_long_reason, too_long_msg.to_string()));
+        }
+        let n = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        (
+            400,
+            "Bad Request",
+            format!("invalid UTF-8 in HTTP header: {e}"),
+        )
+    })
+}
+
 /// Reads a single HTTP/1.1 request from a TCP stream.
 pub fn read_http_request(
     stream: &TcpStream,
 ) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).map_err(|e| {
-        (
-            400,
-            "Bad Request",
-            format!("failed to read request line: {e}"),
-        )
-    })?;
-    if n == 0 {
+    let Some(request_line) = read_bounded_line(
+        &mut reader,
+        MAX_HEADER_LINE_BYTES,
+        414,
+        "URI Too Long",
+        &format!("request line exceeds limit of {MAX_HEADER_LINE_BYTES} bytes"),
+    )?
+    else {
         return Ok(None);
-    }
+    };
 
     let parts: Vec<&str> = request_line
         .trim_end_matches(&['\r', '\n'][..])
@@ -183,7 +231,8 @@ pub fn read_http_request(
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
-    let path = percent_decode(raw_path);
+    // Path segments MUST preserve literal `+` (e.g. `/macros/C++_Card`), while query strings decode `+` -> space.
+    let path = percent_decode_path(raw_path);
     let mut query = BTreeMap::new();
     if let Some(qs) = raw_query {
         for pair in qs.split('&') {
@@ -191,8 +240,8 @@ pub fn read_http_request(
                 continue;
             }
             let (k, v) = match pair.split_once('=') {
-                Some((k, v)) => (percent_decode(k), percent_decode(v)),
-                None => (percent_decode(pair), String::new()),
+                Some((k, v)) => (percent_decode_query(k), percent_decode_query(v)),
+                None => (percent_decode_query(pair), String::new()),
             };
             query.insert(k, v);
         }
@@ -200,17 +249,29 @@ pub fn read_http_request(
 
     let mut headers = BTreeMap::new();
     let mut content_length: usize = 0;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| (400, "Bad Request", format!("failed to read header: {e}")))?;
-        if read == 0 {
+        let Some(line) = read_bounded_line(
+            &mut reader,
+            MAX_HEADER_LINE_BYTES,
+            431,
+            "Request Header Fields Too Large",
+            &format!("header line exceeds limit of {MAX_HEADER_LINE_BYTES} bytes"),
+        )?
+        else {
             break;
-        }
+        };
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err((
+                431,
+                "Request Header Fields Too Large",
+                format!("too many HTTP headers (limit {MAX_HEADERS})"),
+            ));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -251,13 +312,28 @@ pub fn read_http_request(
     }))
 }
 
+/// Decodes `%XX` sequences in URL path segments while preserving literal `+` characters (RFC 3986).
+pub fn percent_decode_path(input: &str) -> String {
+    percent_decode_impl(input, false)
+}
+
+/// Decodes `application/x-www-form-urlencoded` query strings (`%XX` and `+` -> space).
+pub fn percent_decode_query(input: &str) -> String {
+    percent_decode_impl(input, true)
+}
+
+/// Backward-compatible alias for `percent_decode_query`.
 pub fn percent_decode(input: &str) -> String {
+    percent_decode_query(input)
+}
+
+fn percent_decode_impl(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }

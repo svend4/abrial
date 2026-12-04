@@ -135,15 +135,18 @@ pub fn load_statements(
 
     // -----------------------------------------------------------------
     // Pass 2B: Virtual Associations (`VR`) and Production Rules (`RULE`)
+    // Remap `#id` StructId references using `struct_id_map` so round-trips stay valid!
     // -----------------------------------------------------------------
     for stmt in stmts {
         match stmt {
             Statement::Association(clause) => {
-                net.add_association_clause(clause.clone())?;
+                let remapped = remap_association_struct_ids(clause, &struct_id_map);
+                net.add_association_clause(remapped)?;
                 report.associations_loaded += 1;
             }
             Statement::Rule(rule) => {
-                net.add_rule(rule.clone())?;
+                let remapped = remap_rule_struct_ids(rule, &struct_id_map);
+                net.add_rule(remapped)?;
                 report.rules_loaded += 1;
             }
             _ => {}
@@ -341,5 +344,71 @@ pub fn resolve_ground_term(
             }
             net.resolve_or_create_path(path, target_cls)
         }
+    }
+}
+
+fn remap_term_struct_id(term: &TermAst, map: &HashMap<u64, ObjectId>) -> TermAst {
+    match term {
+        TermAst::StructId {
+            id,
+            class_qualifier,
+        } => TermAst::StructId {
+            id: map.get(id).map(|o| o.get()).unwrap_or(*id),
+            class_qualifier: class_qualifier.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn remap_atom_struct_ids(
+    atom: &ast::CondAtomAst,
+    map: &HashMap<u64, ObjectId>,
+) -> ast::CondAtomAst {
+    ast::CondAtomAst {
+        quantifier: atom.quantifier,
+        rel_name: atom.rel_name.clone(),
+        args: atom
+            .args
+            .iter()
+            .map(|t| remap_term_struct_id(t, map))
+            .collect(),
+        span: atom.span,
+    }
+}
+
+fn remap_association_struct_ids(
+    clause: &ast::AssociationClause,
+    map: &HashMap<u64, ObjectId>,
+) -> ast::AssociationClause {
+    ast::AssociationClause {
+        rel_name: clause.rel_name.clone(),
+        head_args: clause
+            .head_args
+            .iter()
+            .map(|t| remap_term_struct_id(t, map))
+            .collect(),
+        body: clause
+            .body
+            .iter()
+            .map(|a| remap_atom_struct_ids(a, map))
+            .collect(),
+        span: clause.span,
+    }
+}
+
+fn remap_rule_struct_ids(rule: &ast::RuleAst, map: &HashMap<u64, ObjectId>) -> ast::RuleAst {
+    ast::RuleAst {
+        name: rule.name.clone(),
+        lhs: rule
+            .lhs
+            .iter()
+            .map(|a| remap_atom_struct_ids(a, map))
+            .collect(),
+        alternatives: rule
+            .alternatives
+            .iter()
+            .map(|alt| alt.iter().map(|a| remap_atom_struct_ids(a, map)).collect())
+            .collect(),
+        span: rule.span,
     }
 }

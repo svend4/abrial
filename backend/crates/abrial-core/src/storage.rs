@@ -834,6 +834,38 @@ impl Network {
             )));
         }
 
+        // Pre-validate all aspect domains and composite KEY references BEFORE inserting any
+        // `LINK`/`SLOT` records so failed `define_link` leaves zero corrupted orphan entries.
+        let mut validated_domains: Vec<(String, bool)> = Vec::with_capacity(aspects_in.len());
+        for a in &aspects_in {
+            let Some(dom_def) = self.classes.get(&a.domain_class) else {
+                return Err(AbrialError::Schema(format!(
+                    "unknown domain class {} for aspect '{}.{}'",
+                    a.domain_class, name, a.name
+                )));
+            };
+            let is_poly = dom_def.categ == Categ::Super || a.domain_class == self.nucleo().tobj;
+            validated_domains.push((dom_def.name.clone(), is_poly));
+        }
+        let mut keys = Vec::with_capacity(key_names.len());
+        for key_group in &key_names {
+            let mut key_indices = Vec::with_capacity(key_group.len());
+            for kname in key_group {
+                let idx = aspects_in
+                    .iter()
+                    .position(|a| a.name == *kname)
+                    .ok_or_else(|| {
+                        AbrialError::Schema(format!(
+                            "KEY references unknown aspect '{kname}' in relation '{name}'"
+                        ))
+                    })?;
+                key_indices.push(idx);
+            }
+            if !key_indices.is_empty() {
+                keys.push(key_indices);
+            }
+        }
+
         let link_meta = self.nucleo().link;
         let slot_meta = self.nucleo().slot;
         let id = self.alloc_obj_id();
@@ -849,15 +881,9 @@ impl Network {
         self.global_dict.insert((link_meta, name.to_string()), id);
 
         let mut aspects = Vec::with_capacity(aspects_in.len());
-        for (idx, a) in aspects_in.into_iter().enumerate() {
-            let Some(dom_def) = self.classes.get(&a.domain_class) else {
-                return Err(AbrialError::Schema(format!(
-                    "unknown domain class {} for aspect '{}.{}'",
-                    a.domain_class, name, a.name
-                )));
-            };
-            let domain_name = dom_def.name.clone();
-            let is_poly = dom_def.categ == Categ::Super || a.domain_class == self.nucleo().tobj;
+        for (idx, (a, (domain_name, is_poly))) in
+            aspects_in.into_iter().zip(validated_domains).enumerate()
+        {
             let slot_id = self.alloc_obj_id();
             let slot_rec = ObjectRecord {
                 id: slot_id,
@@ -886,26 +912,6 @@ impl Network {
                 },
                 param_names: a.param_names,
             });
-        }
-
-        // Resolve composite KEY(aspect1, aspect2, ...) specifications.
-        let mut keys = Vec::with_capacity(key_names.len());
-        for key_group in key_names {
-            let mut key_indices = Vec::with_capacity(key_group.len());
-            for kname in key_group {
-                let idx = aspects
-                    .iter()
-                    .position(|a| a.name == kname)
-                    .ok_or_else(|| {
-                        AbrialError::Schema(format!(
-                            "KEY references unknown aspect '{kname}' in relation '{name}'"
-                        ))
-                    })?;
-                key_indices.push(idx);
-            }
-            if !key_indices.is_empty() {
-                keys.push(key_indices);
-            }
         }
 
         let ldef = LinkDef {
@@ -1014,7 +1020,50 @@ impl Network {
         Ok(())
     }
 
-    /// Assigns a `GENLK(Class, Link)` local naming relation on a user class and syncs reflexive facts.
+    /// Removes a `GENLK(Class, Link)` local naming relation from a user class, retracting
+    /// the reflexive `GENLK` and `LOCAL` facts so the class and link can be cleanly modified or deleted.
+    pub fn clear_class_genlk(&mut self, class_id: ObjectId) -> AbrialResult<()> {
+        let Some(cdef) = self.classes.get(&class_id).cloned() else {
+            return Err(AbrialError::Schema(format!("unknown class {class_id}")));
+        };
+        if cdef.is_nucleo {
+            return Err(AbrialError::ImmutableNucleo(format!(
+                "cannot modify GENLK of Nucleo class '{}'",
+                cdef.name
+            )));
+        }
+        let rel_genlk = self.nucleo().rel_genlk;
+        let rel_local = self.nucleo().rel_local;
+        let genlk_fids = self.facts_for_slot_arg(rel_genlk, 0, class_id);
+        for fid in genlk_fids {
+            let _ = self.retract_fact_internal(fid, false);
+        }
+        if let Some(old_lid) = cdef.genlk_id {
+            let mut cleared_slots = Vec::new();
+            if let Some(ldef) = self.links.get_mut(&old_lid) {
+                for asp in &mut ldef.aspects {
+                    if asp.form.domain_class == class_id && asp.form.is_local {
+                        asp.form.is_local = false;
+                        cleared_slots.push(asp.id);
+                    }
+                }
+            }
+            for sid in cleared_slots {
+                let lfids = self.facts_for_slot_arg(rel_local, 0, sid);
+                for fid in lfids {
+                    let _ = self.retract_fact_internal(fid, false);
+                }
+            }
+        }
+        if let Some(cmut) = self.classes.get_mut(&class_id) {
+            cmut.genlk_name = None;
+            cmut.genlk_id = None;
+        }
+        Ok(())
+    }
+
+    /// Assigns (or reassigns) a `GENLK(Class, Link)` local naming relation on a user class
+    /// and synchronizes reflexive `GENLK`/`LOCAL` facts without `UniqViolation` or state corruption.
     pub fn set_class_genlk(&mut self, class_id: ObjectId, link_name: &str) -> AbrialResult<()> {
         let Some(cdef) = self.classes.get(&class_id) else {
             return Err(AbrialError::Schema(format!("unknown class {class_id}")));
@@ -1025,9 +1074,16 @@ impl Network {
                 cdef.name
             )));
         }
-        if let Some(cdef) = self.classes.get_mut(&class_id) {
-            cdef.genlk_name = Some(link_name.to_string());
-            cdef.genlk_id = None;
+        if self.link_id(link_name).is_none() {
+            return Err(AbrialError::Schema(format!(
+                "GENLK on class '{}' references unknown link '{link_name}'",
+                cdef.name
+            )));
+        }
+        self.clear_class_genlk(class_id)?;
+        if let Some(cmut) = self.classes.get_mut(&class_id) {
+            cmut.genlk_name = Some(link_name.to_string());
+            cmut.genlk_id = None;
         }
         self.resolve_genlk_links()
     }
@@ -1113,9 +1169,16 @@ impl Network {
         let mut real_pred_ids = Vec::new();
         let mut event_pred_ids = Vec::new();
         let mut neg_pred_ids = Vec::new();
+        let strict_v16 = self.config.strict_v16;
         for atom in &ast.lhs {
-            // Built-in primitives (including v3.0 `MOD`/`STRLEN` and 2-ary `NAME`) are never Event triggers.
-            if PrimitiveOp::resolve_for_call(&atom.rel_name, atom.args.len()).is_some() {
+            // Built-in primitives (respecting `strict_v16` for v3.0 `MOD`/`STRLEN`/2-ary `NAME`) are never Event triggers.
+            if PrimitiveOp::resolve_for_call_with_config(
+                &atom.rel_name,
+                atom.args.len(),
+                strict_v16,
+            )
+            .is_some()
+            {
                 continue;
             }
             let pid = if let Some(lid) = self.link_id(&atom.rel_name) {
@@ -1165,7 +1228,13 @@ impl Network {
         // Also ensure any transient Event relations referenced in RHS actions exist.
         for alt in &ast.alternatives {
             for act in alt {
-                if PrimitiveOp::resolve_for_call(&act.rel_name, act.args.len()).is_some() {
+                if PrimitiveOp::resolve_for_call_with_config(
+                    &act.rel_name,
+                    act.args.len(),
+                    strict_v16,
+                )
+                .is_some()
+                {
                     continue;
                 }
                 if self.link_id(&act.rel_name).is_none() {
@@ -1494,13 +1563,18 @@ impl Network {
     /// Looks up a named object in `class_id` (or any of its `ISA` subclasses, including
     /// subclasses of both `SUPER` and concrete `ITEM` classes).
     pub fn find_item(&self, class_id: ObjectId, name: &str) -> Option<ObjectId> {
-        if let Some(&id) = self.global_dict.get(&(class_id, name.to_string())) {
+        let key_name = name.to_string();
+        if let Some(&id) = self.global_dict.get(&(class_id, key_name.clone())) {
             return Some(id);
         }
+        // Check `global_dict` FIRST (O(log N) lookup with 0 BFS allocations on misses)
+        // and only test `is_subclass_of` for classes that actually contain an item with `name`.
         for (&cid, _) in &self.classes {
-            if cid != class_id && self.is_subclass_of(cid, class_id) {
-                if let Some(&id) = self.global_dict.get(&(cid, name.to_string())) {
-                    return Some(id);
+            if cid != class_id {
+                if let Some(&id) = self.global_dict.get(&(cid, key_name.clone())) {
+                    if self.is_subclass_of(cid, class_id) {
+                        return Some(id);
+                    }
                 }
             }
         }
@@ -1774,8 +1848,31 @@ impl Network {
         id
     }
 
+    /// Removes an unattached temporary `Value` object (0 incident facts) so transient rule
+    /// evaluations and in-place UNIQ updates never leak orphaned `Value` objects.
+    pub(crate) fn cleanup_orphan_value(&mut self, id: ObjectId) {
+        let is_orphan_val = self
+            .objects
+            .get(&id)
+            .is_some_and(|o| !o.is_nucleo && o.value.is_some())
+            && self.obj_facts.get(&id).is_none_or(Vec::is_empty);
+        if is_orphan_val {
+            self.objects.remove(&id);
+            self.obj_facts.remove(&id);
+        }
+    }
+
     /// Mutates a `Value` object in place, updating `aspect_val_index` and recording undo history.
     pub fn set_object_value(&mut self, id: ObjectId, new_val: Value) -> AbrialResult<Vec<FactId>> {
+        self.set_object_value_internal(id, new_val, false)
+    }
+
+    fn set_object_value_internal(
+        &mut self,
+        id: ObjectId,
+        new_val: Value,
+        allow_auto_reflexive: bool,
+    ) -> AbrialResult<Vec<FactId>> {
         let (old_val, old_class_id) = {
             let obj = self
                 .objects
@@ -1790,6 +1887,11 @@ impl Network {
                 return Err(AbrialError::Schema(format!(
                     "cannot set scalar value on non-VALUE object {} (use rename_object for named ITEMs)",
                     self.display_object(id)
+                )));
+            }
+            if !allow_auto_reflexive && self.is_meta_object(id) {
+                return Err(AbrialError::Schema(format!(
+                    "cannot directly mutate auto-materialized reflexive value {id} (use rename_object or schema API)"
                 )));
             }
             (obj.value.clone(), obj.class_id)
@@ -1914,20 +2016,17 @@ impl Network {
                 )));
             }
         }
-        let is_live_slot = self.objects.get(&id).is_some_and(|rec| {
-            rec.class_id == self.nucleo().slot
-                && self
-                    .links
-                    .values()
-                    .any(|l| l.aspects.iter().any(|a| a.id == id))
-        });
+        let is_meta_obj = self
+            .objects
+            .get(&id)
+            .is_some_and(|rec| self.nucleo().is_meta_class(rec.class_id));
         if self.classes.contains_key(&id)
             || self.links.contains_key(&id)
             || self.rules.contains_key(&id)
-            || is_live_slot
+            || is_meta_obj
         {
             return Err(AbrialError::Schema(format!(
-                "cannot delete live schema descriptor '{}' via delete_object (use delete_class/delete_link/delete_rule)",
+                "cannot delete live schema/AST descriptor '{}' via delete_object (use delete_class/delete_link/delete_association/delete_rule)",
                 self.display_object(id)
             )));
         }
@@ -2042,14 +2141,9 @@ impl Network {
                 self.display_object(id)
             )));
         }
-        let nuc = self.nucleo();
-        if rec.class_id == nuc.class
-            || rec.class_id == nuc.link
-            || rec.class_id == nuc.slot
-            || rec.class_id == nuc.rule
-        {
+        if self.nucleo().is_meta_class(rec.class_id) {
             return Err(AbrialError::Schema(format!(
-                "cannot rename schema descriptor '{}' via rename_object",
+                "cannot rename schema/AST descriptor '{}' via rename_object",
                 self.display_object(id)
             )));
         }
@@ -2081,12 +2175,9 @@ impl Network {
             )));
         }
 
-        self.apply_rename_raw(id, &old_name, trimmed);
-        if self.tx_active {
-            self.undo_log.push(UndoEntry::RenameObject { id, old_name });
-        }
-
-        // If this is a local `GENLK` object, also update the string value in its 3-ary naming fact.
+        // Collect reflexive naming value object(s) to sync alongside the rename so we can
+        // update them safely and revert `apply_rename_raw` cleanly if a KEY/domain constraint fails.
+        let mut naming_val_oids: Vec<ObjectId> = Vec::new();
         if rec.parent_scope.is_some() {
             if let Some(genlk_lid) = self.classes.get(&rec.class_id).and_then(|c| c.genlk_id) {
                 let str_cls = self.nucleo().str_cls;
@@ -2118,10 +2209,7 @@ impl Network {
                                     .and_then(|f| f.args.get(str_idx))
                                     .copied()
                                 {
-                                    let _ = self.set_object_value(
-                                        val_oid,
-                                        Value::Str(trimmed.to_string()),
-                                    )?;
+                                    naming_val_oids.push(val_oid);
                                 }
                             }
                         }
@@ -2129,14 +2217,35 @@ impl Network {
                 }
             }
         } else {
-            // Global ITEM: keep reflexive `NAME(Class, "name", id)` synchronized (with UndoLog rollback).
             let rel_name = self.nucleo().rel_name;
             let name_fids = self.facts_for_slot_arg(rel_name, 2, id);
             for fid in name_fids {
                 if let Some(val_oid) = self.facts.get(&fid).and_then(|f| f.args.get(1)).copied() {
-                    let _ = self.set_object_value(val_oid, Value::Str(trimmed.to_string()))?;
+                    naming_val_oids.push(val_oid);
                 }
             }
+        }
+
+        // Update naming value objects first (reverting already-updated ones on failure) before mutating dicts.
+        let mut updated_vals: Vec<(ObjectId, Value)> = Vec::new();
+        for val_oid in naming_val_oids {
+            let prev = self.objects.get(&val_oid).and_then(|o| o.value.clone());
+            if let Err(e) =
+                self.set_object_value_internal(val_oid, Value::Str(trimmed.to_string()), true)
+            {
+                for (uoid, uval) in updated_vals.into_iter().rev() {
+                    let _ = self.set_object_value_internal(uoid, uval, true);
+                }
+                return Err(e);
+            }
+            if let Some(pv) = prev {
+                updated_vals.push((val_oid, pv));
+            }
+        }
+
+        self.apply_rename_raw(id, &old_name, trimmed);
+        if self.tx_active {
+            self.undo_log.push(UndoEntry::RenameObject { id, old_name });
         }
 
         // Re-sort any `SET` aspect buckets that contain facts referencing `id`.
@@ -2243,7 +2352,8 @@ impl Network {
         if let Some(ast_objs) = self.rule_ast_objects.remove(&rid) {
             self.cleanup_tracked_objects(ast_objs)?;
         }
-        self.delete_object(rid)?;
+        let mut visited = HashSet::new();
+        self.delete_object_visited(rid, &mut visited)?;
         Ok(())
     }
 
@@ -2322,10 +2432,11 @@ impl Network {
         self.links.remove(&lid);
         self.link_by_name.remove(link_name);
         // Delete SLOT descriptors and their reflexive facts.
+        let mut visited = HashSet::new();
         for asp in &ldef.aspects {
-            self.delete_object(asp.id)?;
+            self.delete_object_visited(asp.id, &mut visited)?;
         }
-        self.delete_object(lid)?;
+        self.delete_object_visited(lid, &mut visited)?;
         Ok(())
     }
 
@@ -2395,7 +2506,8 @@ impl Network {
         }
         self.classes.remove(&cid);
         self.class_by_name.remove(class_name);
-        self.delete_object(cid)?;
+        let mut visited = HashSet::new();
+        self.delete_object_visited(cid, &mut visited)?;
         Ok(())
     }
 
@@ -2803,27 +2915,42 @@ impl Network {
         }
 
         for (idx, (&arg_id, asp)) in rec.args.iter().zip(ldef.aspects.iter()).enumerate() {
+            let mut empty_obj_bucket = false;
             let pos = self
                 .aspect_obj_index
                 .get_mut(&(rec.link_id, idx, arg_id))
                 .and_then(|bucket| {
                     let p = bucket.iter().position(|&x| x == fid)?;
                     bucket.remove(p);
+                    empty_obj_bucket = bucket.is_empty();
                     Some(p)
                 })
                 .unwrap_or(0);
+            if empty_obj_bucket {
+                self.aspect_obj_index.remove(&(rec.link_id, idx, arg_id));
+            }
             aspect_positions.push(pos);
 
-            if let Some(val) = self.objects.get(&arg_id).and_then(|o| o.value.as_ref()) {
+            if let Some(val) = self.objects.get(&arg_id).and_then(|o| o.value.clone()) {
+                let mut empty_val_bucket = false;
                 if let Some(vbucket) =
                     self.aspect_val_index
                         .get_mut(&(rec.link_id, idx, val.clone()))
                 {
                     vbucket.retain(|&x| x != fid);
+                    empty_val_bucket = vbucket.is_empty();
+                }
+                if empty_val_bucket {
+                    self.aspect_val_index.remove(&(rec.link_id, idx, val));
                 }
             }
+            let mut empty_of = false;
             if let Some(of) = self.obj_facts.get_mut(&arg_id) {
                 of.retain(|&(f, a)| !(f == fid && a == idx));
+                empty_of = of.is_empty();
+            }
+            if empty_of {
+                self.obj_facts.remove(&arg_id);
             }
 
             if cascade_hold
@@ -2969,11 +3096,17 @@ impl Network {
                     if let Some(ref cv) = current_val {
                         for &(fid, asp_idx) in &affected {
                             if let Some(f) = self.facts.get(&fid) {
+                                let mut empty = false;
                                 if let Some(v) =
                                     self.aspect_val_index
                                         .get_mut(&(f.link_id, asp_idx, cv.clone()))
                                 {
                                     v.retain(|&x| x != fid);
+                                    empty = v.is_empty();
+                                }
+                                if empty {
+                                    self.aspect_val_index
+                                        .remove(&(f.link_id, asp_idx, cv.clone()));
                                 }
                             }
                         }
@@ -3023,7 +3156,8 @@ impl Network {
         self.tx_active = was_active;
     }
 
-    /// Commits the root transaction, automatically retracting all transient events (`rules.htm:92-93`).
+    /// Commits the root transaction, automatically retracting all transient events (`rules.htm:92-93`)
+    /// and cleaning up any unattached temporary `Value` objects allocated during rule evaluation.
     pub fn commit_transaction(&mut self) -> AbrialResult<()> {
         self.tx_active = false;
         let events: Vec<FactId> = self.active_events.drain(..).collect();
@@ -3031,6 +3165,18 @@ impl Network {
             if self.facts.contains_key(&ev) {
                 self.retract_fact_internal(ev, false)?;
             }
+        }
+        let created_objs: Vec<ObjectId> = self
+            .undo_log
+            .slice_since(Savepoint(0))
+            .iter()
+            .filter_map(|e| match e {
+                UndoEntry::RemoveObject { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for oid in created_objs {
+            self.cleanup_orphan_value(oid);
         }
         self.undo_log.clear();
         Ok(())

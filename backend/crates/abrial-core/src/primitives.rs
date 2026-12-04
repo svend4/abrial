@@ -63,7 +63,20 @@ impl PrimitiveOp {
     /// `NAME` is the 2-ary display-name primitive only when called with 2 arguments,
     /// preserving the 3-ary Nucleo `REAL` relation `NAME(ITEMS, NAME_OF, CLASS)` (`nucleo.htm:885`).
     pub fn resolve_for_call(name: &str, arity: usize) -> Option<Self> {
+        Self::resolve_for_call_with_config(name, arity, false)
+    }
+
+    /// Resolves a built-in primitive respecting both arity disambiguation and `strict_v16` mode
+    /// (in strict v1.6 mode, v3.0 primitives `MOD`, `STRLEN`, and 2-ary `NAME` are disabled).
+    pub fn resolve_for_call_with_config(
+        name: &str,
+        arity: usize,
+        strict_v16: bool,
+    ) -> Option<Self> {
         let op = Self::from_name(name)?;
+        if strict_v16 && matches!(op, Self::Mod | Self::StrLen | Self::Name) {
+            return None;
+        }
         if op == Self::Name && arity != 2 {
             return None;
         }
@@ -98,44 +111,52 @@ impl PrimitiveOp {
     }
 }
 
+fn finite_num(v: f64) -> Option<Value> {
+    if v.is_finite() {
+        Some(Value::num(v))
+    } else {
+        None
+    }
+}
+
 /// Evaluates numeric/string binary operation `op(lhs, rhs)` returning the updated `Value`.
 pub fn apply_mutating_op(op: PrimitiveOp, lhs: &Value, rhs: &Value) -> AbrialResult<Option<Value>> {
     match op {
         PrimitiveOp::Add => match (lhs, rhs) {
             (Value::Int(a), Value::Int(b)) => Ok(a.checked_add(*b).map(Value::Int)),
-            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a + b))),
-            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a + *b as f64))),
-            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 + b))),
+            (Value::Num(a), Value::Num(b)) => Ok(finite_num(a + b)),
+            (Value::Num(a), Value::Int(b)) => Ok(finite_num(a + *b as f64)),
+            (Value::Int(a), Value::Num(b)) => Ok(finite_num(*a as f64 + b)),
             _ => Ok(None),
         },
         PrimitiveOp::Sub => match (lhs, rhs) {
             (Value::Int(a), Value::Int(b)) => Ok(a.checked_sub(*b).map(Value::Int)),
-            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a - b))),
-            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a - *b as f64))),
-            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 - b))),
+            (Value::Num(a), Value::Num(b)) => Ok(finite_num(a - b)),
+            (Value::Num(a), Value::Int(b)) => Ok(finite_num(a - *b as f64)),
+            (Value::Int(a), Value::Num(b)) => Ok(finite_num(*a as f64 - b)),
             _ => Ok(None),
         },
         PrimitiveOp::Mul => match (lhs, rhs) {
             (Value::Int(a), Value::Int(b)) => Ok(a.checked_mul(*b).map(Value::Int)),
-            (Value::Num(a), Value::Num(b)) => Ok(Some(Value::num(a * b))),
-            (Value::Num(a), Value::Int(b)) => Ok(Some(Value::num(a * *b as f64))),
-            (Value::Int(a), Value::Num(b)) => Ok(Some(Value::num(*a as f64 * b))),
+            (Value::Num(a), Value::Num(b)) => Ok(finite_num(a * b)),
+            (Value::Num(a), Value::Int(b)) => Ok(finite_num(a * *b as f64)),
+            (Value::Int(a), Value::Num(b)) => Ok(finite_num(*a as f64 * b)),
             _ => Ok(None),
         },
         PrimitiveOp::Div => match (lhs, rhs) {
             (Value::Int(_), Value::Int(0)) => Ok(None),
             (Value::Int(a), Value::Int(b)) => Ok(a.checked_div(*b).map(Value::Int)),
-            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(a / b))),
-            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(Some(Value::num(a / *b as f64))),
-            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(*a as f64 / b))),
+            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(finite_num(a / b)),
+            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(finite_num(a / *b as f64)),
+            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(finite_num(*a as f64 / b)),
             _ => Ok(None),
         },
         PrimitiveOp::Mod => match (lhs, rhs) {
             (Value::Int(_), Value::Int(0)) => Ok(None),
             (Value::Int(a), Value::Int(b)) => Ok(a.checked_rem(*b).map(Value::Int)),
-            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num(a % b))),
-            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(Some(Value::num(a % *b as f64))),
-            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(Some(Value::num((*a as f64) % b))),
+            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(finite_num(a % b)),
+            (Value::Num(a), Value::Int(b)) if *b != 0 => Ok(finite_num(a % *b as f64)),
+            (Value::Int(a), Value::Num(b)) if *b != 0.0 => Ok(finite_num((*a as f64) % b)),
             _ => Ok(None),
         },
         PrimitiveOp::Cat => match lhs {
@@ -152,7 +173,7 @@ pub fn apply_mutating_op(op: PrimitiveOp, lhs: &Value, rhs: &Value) -> AbrialRes
 pub fn apply_construct_or_convert(op: PrimitiveOp, src: &Value) -> Option<Value> {
     match op {
         PrimitiveOp::Int | PrimitiveOp::ToInt => src.as_i64().map(Value::Int),
-        PrimitiveOp::Num | PrimitiveOp::ToNum => src.as_f64().map(Value::num),
+        PrimitiveOp::Num | PrimitiveOp::ToNum => src.as_f64().and_then(finite_num),
         PrimitiveOp::Str | PrimitiveOp::ToStr => Some(Value::Str(src.to_abrial_string())),
         PrimitiveOp::StrLen => Some(Value::Int(src.to_abrial_string().chars().count() as i64)),
         _ => None,

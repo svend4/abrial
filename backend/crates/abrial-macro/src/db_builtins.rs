@@ -2,10 +2,10 @@
 
 use crate::aggregate::{bool_str, is_truthy, parse_num};
 use crate::ast::{Arg, Expr, Template};
-use crate::builtins::{find_named_arg, ok_true, positional_exprs, url_encode_line};
-use crate::runtime::{
-    format_obj_id_or_empty, parse_obj_id, FactCursor, LoopStepItem, MacroResult, Runtime,
+use crate::builtins::{
+    filter_portion_items, find_named_arg, ok_true, positional_exprs, url_encode_line,
 };
+use crate::runtime::{parse_obj_id, FactCursor, LoopStepItem, MacroResult, Runtime};
 use abrial_core::{
     export_ddl_scoped, load_ddl, AspectType, Categ, ExportScope, FactId, LinkDef, LinkType,
     Network, ObjectId, Value,
@@ -380,7 +380,21 @@ fn count_aspect_entries(net: &Network, oid: ObjectId, link_id: ObjectId, asp_idx
     }
 }
 
+enum AtResult {
+    Empty,
+    Obj(ObjectId),
+    Scalar(String),
+}
+
 fn eval_at(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
+    Ok(match eval_at_typed(rt, args)? {
+        AtResult::Empty => String::new(),
+        AtResult::Obj(oid) => oid.get().to_string(),
+        AtResult::Scalar(s) => s,
+    })
+}
+
+fn eval_at_typed(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<AtResult> {
     let to_str = match find_named_arg(args, "TO") {
         Some(e) => Some(rt.eval_expr(e)?),
         None => None,
@@ -412,20 +426,48 @@ fn eval_at(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
 
     let explicit_oid = explicit_o.as_deref().and_then(parse_obj_id);
     let hint_obj = explicit_oid.or(rt.current_obj);
-    let Some((lid, src_idx, _)) = resolve_aspect_spec(
+    let resolved_asp = resolve_aspect_spec(
         rt.net,
         hint_obj,
         explicit_a.as_deref(),
         explicit_an.as_deref(),
         rt.current_aspect,
-    ) else {
-        return Ok(String::new());
-    };
-    let Some(oid) = explicit_oid.or_else(|| effective_nav_object(rt, lid, src_idx)) else {
-        return Ok(String::new());
+    )
+    .or_else(|| {
+        if explicit_oid.is_none() {
+            rt.fact_cursor.as_ref().and_then(|fc| {
+                resolve_aspect_spec(
+                    rt.net,
+                    Some(fc.src_obj),
+                    explicit_a.as_deref(),
+                    explicit_an.as_deref(),
+                    rt.current_aspect,
+                )
+            })
+        } else {
+            None
+        }
+    });
+    let Some((lid, src_idx, _)) = resolved_asp else {
+        return Ok(AtResult::Empty);
     };
 
-    // If matching the active fact cursor, respect current cursor position!
+    // Inside `FOREACH`/`FORASP`, when no explicit `O=` was provided and the requested aspect matches
+    // the active cursor `(lid, src_idx)`, reuse the live cursor directly instead of substituting
+    // `rt.current_obj` (the target object) as `src_obj`!
+    if explicit_oid.is_none() {
+        if let Some(fc) = rt.fact_cursor.clone() {
+            if fc.link_id == lid && fc.src_aspect_idx == src_idx {
+                return eval_at_on_cursor(rt.net, &fc, to_str.as_deref(), near_str.as_deref());
+            }
+        }
+    }
+
+    let Some(oid) = explicit_oid.or_else(|| effective_nav_object(rt, lid, src_idx)) else {
+        return Ok(AtResult::Empty);
+    };
+
+    // If matching the active fact cursor on an explicit object too, respect current cursor position.
     if let Some(fc) = rt.fact_cursor.clone() {
         if fc.link_id == lid && fc.src_aspect_idx == src_idx && fc.src_obj == oid {
             return eval_at_on_cursor(rt.net, &fc, to_str.as_deref(), near_str.as_deref());
@@ -434,7 +476,7 @@ fn eval_at(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
 
     // Build ad-hoc cursor positioned at index 0.
     let Some(ldef) = rt.net.link_def(lid) else {
-        return Ok(String::new());
+        return Ok(AtResult::Empty);
     };
     let fc = if ldef.ltype == LinkType::Virt {
         let rows = rt
@@ -468,25 +510,29 @@ fn eval_at_on_cursor(
     fc: &FactCursor,
     to_str: Option<&str>,
     near_str: Option<&str>,
-) -> MacroResult<String> {
+) -> MacroResult<AtResult> {
     let total = fc.total();
     if let Some(near) = near_str {
         match near.trim().to_ascii_uppercase().as_str() {
-            "TOTAL" => return Ok(total.to_string()),
+            "TOTAL" => return Ok(AtResult::Scalar(total.to_string())),
             "POS" => {
-                return Ok(if total > 0 {
+                return Ok(AtResult::Scalar(if total > 0 {
                     (fc.pos_0based + 1).to_string()
                 } else {
                     "0".to_string()
-                })
+                }))
             }
-            "ISFIRST" => return Ok(bool_str(total > 0 && fc.pos_0based == 0)),
-            "ISLAST" => return Ok(bool_str(total > 0 && fc.pos_0based + 1 == total)),
+            "ISFIRST" => return Ok(AtResult::Scalar(bool_str(total > 0 && fc.pos_0based == 0))),
+            "ISLAST" => {
+                return Ok(AtResult::Scalar(bool_str(
+                    total > 0 && fc.pos_0based + 1 == total,
+                )))
+            }
             _ => {}
         }
     }
     if total == 0 {
-        return Ok(String::new());
+        return Ok(AtResult::Empty);
     }
     let idx = match near_str.map(|s| s.trim().to_ascii_uppercase()) {
         None => fc.pos_0based,
@@ -494,13 +540,13 @@ fn eval_at_on_cursor(
         Some(ref s) if s == "LAST" => total - 1,
         Some(ref s) if s == "PREV" => {
             if fc.pos_0based == 0 {
-                return Ok(String::new());
+                return Ok(AtResult::Empty);
             }
             fc.pos_0based - 1
         }
         Some(ref s) if s == "NEXT" => {
             if fc.pos_0based + 1 >= total {
-                return Ok(String::new());
+                return Ok(AtResult::Empty);
             }
             fc.pos_0based + 1
         }
@@ -508,33 +554,39 @@ fn eval_at_on_cursor(
             let offset = s.parse::<isize>().unwrap_or(0);
             let target = fc.pos_0based as isize + offset;
             if target < 0 || (target as usize) >= total {
-                return Ok(String::new());
+                return Ok(AtResult::Empty);
             }
             target as usize
         }
     };
 
     let Some(ldef) = net.link_def(fc.link_id) else {
-        return Ok(String::new());
+        return Ok(AtResult::Empty);
     };
     let Some(dst_idx) = resolve_target_aspect_idx(ldef, fc.src_aspect_idx, to_str) else {
-        return Ok(String::new());
+        return Ok(AtResult::Empty);
     };
 
     if !fc.virt_rows.is_empty() {
-        let oid = fc
-            .virt_rows
-            .get(idx)
-            .and_then(|r| r.args.get(dst_idx))
-            .and_then(|a| a.object_id);
-        return Ok(format_obj_id_or_empty(oid));
+        if let Some(arg) = fc.virt_rows.get(idx).and_then(|r| r.args.get(dst_idx)) {
+            if let Some(oid) = arg.object_id {
+                return Ok(AtResult::Obj(oid));
+            }
+            if !arg.display.is_empty() {
+                return Ok(AtResult::Scalar(arg.display.clone()));
+            }
+        }
+        return Ok(AtResult::Empty);
     }
     let oid = fc
         .facts
         .get(idx)
         .and_then(|&fid| net.fact(fid))
         .and_then(|f| f.args.get(dst_idx).copied());
-    Ok(format_obj_id_or_empty(oid))
+    Ok(match oid {
+        Some(id) => AtResult::Obj(id),
+        None => AtResult::Empty,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -992,7 +1044,9 @@ fn eval_aspect_link_loop(
 
     if let Some(tpl) = compound_body {
         if tpl.has_portion() {
-            let part = rt.run_portion_loop(items, ret_expr.cloned(), tpl)?;
+            let filtered =
+                filter_portion_items(rt, items, from_expr, if_expr, while_expr, until_expr)?;
+            let part = rt.run_portion_loop(filtered, ret_expr.cloned(), tpl)?;
             rt.check_output_len(out.len() + part.len())?;
             out.push_str(&part);
             return Ok(out);
@@ -1071,22 +1125,24 @@ fn eval_code(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
 }
 
 fn eval_asp(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
-    let target_str = eval_at(rt, args)?;
-    let Some(oid) = parse_obj_id(&target_str) else {
-        return Ok(String::new());
-    };
-    let Some(rec) = rt.net.object(oid) else {
-        return Ok(String::new());
-    };
-    if let Some(ref val) = rec.value {
-        return Ok(val.to_abrial_string());
+    match eval_at_typed(rt, args)? {
+        AtResult::Empty => Ok(String::new()),
+        AtResult::Scalar(s) => Ok(html_escape(&s)),
+        AtResult::Obj(oid) => {
+            let Some(rec) = rt.net.object(oid) else {
+                return Ok(String::new());
+            };
+            if let Some(ref val) = rec.value {
+                return Ok(val.to_abrial_string());
+            }
+            let label = format_object_display(rt.net, oid);
+            Ok(format!(
+                "<a href='ab://ab/O={}'>{}</a>",
+                oid.get(),
+                html_escape(&label)
+            ))
+        }
     }
-    let label = format_object_display(rt.net, oid);
-    Ok(format!(
-        "<a href='ab://ab/O={}'>{}</a>",
-        oid.get(),
-        html_escape(&label)
-    ))
 }
 
 fn eval_aspect_render(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
@@ -1105,35 +1161,50 @@ fn eval_aspect_render(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String>
             String::new()
         });
     };
-    let targets: Vec<ObjectId> = if ldef.ltype == LinkType::Virt {
+    let rendered: Vec<String> = if ldef.ltype == LinkType::Virt {
         rt.net
             .nav_aspect_virtual_rows(oid, &ldef.name, &ldef.aspects[src_idx].name)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|r| r.args.get(dst_idx)?.object_id)
+            .filter_map(|r| {
+                let arg = r.args.get(dst_idx)?;
+                if let Some(tid) = arg.object_id {
+                    let label = format_object_display(rt.net, tid);
+                    if rt.net.object(tid).is_some_and(|o| o.value.is_some()) {
+                        Some(html_escape(&label))
+                    } else {
+                        Some(format!(
+                            "<a href='ab://ab/O={}'>{}</a>",
+                            tid.get(),
+                            html_escape(&label)
+                        ))
+                    }
+                } else if !arg.display.is_empty() {
+                    Some(html_escape(&arg.display))
+                } else {
+                    None
+                }
+            })
             .collect()
     } else {
         rt.net
             .facts_for_slot_arg(lid, src_idx, oid)
             .into_iter()
-            .filter_map(|fid| rt.net.fact(fid)?.args.get(dst_idx).copied())
+            .filter_map(|fid| {
+                let tid = rt.net.fact(fid)?.args.get(dst_idx).copied()?;
+                let label = format_object_display(rt.net, tid);
+                if rt.net.object(tid).is_some_and(|o| o.value.is_some()) {
+                    Some(html_escape(&label))
+                } else {
+                    Some(format!(
+                        "<a href='ab://ab/O={}'>{}</a>",
+                        tid.get(),
+                        html_escape(&label)
+                    ))
+                }
+            })
             .collect()
     };
-    let rendered: Vec<String> = targets
-        .into_iter()
-        .map(|tid| {
-            let label = format_object_display(rt.net, tid);
-            if rt.net.object(tid).is_some_and(|o| o.value.is_some()) {
-                html_escape(&label)
-            } else {
-                format!(
-                    "<a href='ab://ab/O={}'>{}</a>",
-                    tid.get(),
-                    html_escape(&label)
-                )
-            }
-        })
-        .collect();
     Ok(rendered.join(" "))
 }
 
@@ -1342,27 +1413,45 @@ fn eval_mut_link(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
         return Ok(String::new());
     };
     let mut fact_args = Vec::with_capacity(ldef.arity());
+    let mut created_vals = Vec::new();
     for i in 0..ldef.arity() {
         let o_key = format!("O{}", i + 1);
         let v_key = format!("V{}", i + 1);
         if let Some(oe) = find_named_arg(args, &o_key) {
             let s = rt.eval_expr(oe)?;
             let Some(oid) = parse_obj_id(&s) else {
+                for vid in created_vals {
+                    let _ = rt.net.delete_object(vid);
+                }
                 return Ok(String::new());
             };
             fact_args.push(oid);
         } else if let Some(ve) = find_named_arg(args, &v_key) {
             let s = rt.eval_expr(ve)?;
             let val = parse_value_for_domain(rt.net, ldef.aspects[i].form.domain_class, &s);
-            fact_args.push(rt.net.create_value_object(val));
+            let vid = rt.net.create_value_object(val);
+            created_vals.push(vid);
+            fact_args.push(vid);
         } else {
+            for vid in created_vals {
+                let _ = rt.net.delete_object(vid);
+            }
             return Ok(String::new());
         }
     }
-    let report = if ldef.ltype == LinkType::Event {
-        rt.net.assert_event_tx(lid, fact_args)?
+    let res = if ldef.ltype == LinkType::Event {
+        rt.net.assert_event_tx(lid, fact_args)
     } else {
-        rt.net.assert_fact_tx(lid, fact_args)?
+        rt.net.assert_fact_tx(lid, fact_args)
+    };
+    let report = match res {
+        Ok(r) => r,
+        Err(e) => {
+            for vid in created_vals {
+                let _ = rt.net.delete_object(vid);
+            }
+            return Err(e.into());
+        }
     };
     rt.mutated = true;
     Ok(report
@@ -1383,6 +1472,7 @@ fn eval_mut_blnk(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
         return Ok(String::new());
     }
     let dst_idx = 1 - src_idx;
+    let mut created_target: Option<ObjectId> = None;
     let target_oid = if let Some(te) = find_named_arg(args, "TO") {
         let s = rt.eval_expr(te)?;
         let Some(tid) = parse_obj_id(&s) else {
@@ -1392,19 +1482,26 @@ fn eval_mut_blnk(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     } else {
         let dst_cls = ldef.aspects[dst_idx].form.domain_class;
         let categ = rt.net.class_def(dst_cls).map(|c| c.categ);
-        match categ {
+        let id = match categ {
             Some(Categ::Value) => rt
                 .net
                 .create_value_object(parse_value_for_domain(rt.net, dst_cls, "")),
             _ => rt.net.create_data_object(dst_cls)?,
-        }
+        };
+        created_target = Some(id);
+        id
     };
     let fact_args = if src_idx == 0 {
         vec![oid, target_oid]
     } else {
         vec![target_oid, oid]
     };
-    let _ = rt.net.assert_fact_tx(lid, fact_args)?;
+    if let Err(e) = rt.net.assert_fact_tx(lid, fact_args) {
+        if let Some(cid) = created_target {
+            let _ = rt.net.delete_object(cid);
+        }
+        return Err(e.into());
+    }
     rt.mutated = true;
     Ok(target_oid.get().to_string())
 }
@@ -1475,7 +1572,7 @@ fn eval_mut_dela(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     let Some((oid, lid, src_idx)) = resolve_aspect_and_obj(rt, args, false)? else {
         return Ok(String::new());
     };
-    let deleted = rt.net.delete_aspect_links(lid, oid, src_idx)?;
+    let deleted = rt.net.delete_aspect_links(oid, lid, src_idx)?;
     if deleted > 0 {
         rt.mutated = true;
     }
@@ -1524,7 +1621,10 @@ fn eval_mut_edit(rt: &mut Runtime<'_>, args: &[Arg]) -> MacroResult<String> {
     } else {
         vec![val_oid, oid]
     };
-    let _ = rt.net.assert_fact_tx(lid, fact_args)?;
+    if let Err(e) = rt.net.assert_fact_tx(lid, fact_args) {
+        let _ = rt.net.delete_object(val_oid);
+        return Err(e.into());
+    }
     rt.mutated = true;
     Ok(ok_true())
 }

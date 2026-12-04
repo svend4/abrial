@@ -1,5 +1,5 @@
 use crate::diff::diff_lines;
-use crate::http::{percent_decode, HttpRequest, HttpResponse};
+use crate::http::{HttpRequest, HttpResponse};
 use crate::state::{Workspace, WorkspaceManager};
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
@@ -58,26 +58,36 @@ fn handle_api_v1(
     match (req.method.as_str(), segs) {
         // GET /api/v1/health
         ("GET", ["health"]) => {
-            let (count, persistent) = state
-                .read()
-                .map(|m| (m.workspaces.len(), m.is_persistent()))
-                .unwrap_or((0, false));
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            HttpResponse::ok_json(format!(
-                "{{\"status\":\"healthy\",\"version\":{},\"engine\":\"abrial-core\",\"workspaces\":{},\"persistent\":{},\"timestamp\":{}}}",
-                json_str(env!("CARGO_PKG_VERSION")),
-                count,
-                persistent,
-                ts
-            ))
+            match state.read() {
+                Ok(m) => HttpResponse::ok_json(format!(
+                    "{{\"status\":\"healthy\",\"version\":{},\"engine\":\"abrial-core\",\"workspaces\":{},\"persistent\":{},\"timestamp\":{}}}",
+                    json_str(env!("CARGO_PKG_VERSION")),
+                    m.workspaces.len(),
+                    m.is_persistent(),
+                    ts
+                )),
+                Err(_) => HttpResponse::json(
+                    503,
+                    "Service Unavailable",
+                    format!(
+                        "{{\"status\":\"degraded\",\"reason\":\"state_lock_poisoned\",\"version\":{},\"engine\":\"abrial-core\",\"timestamp\":{}}}",
+                        json_str(env!("CARGO_PKG_VERSION")),
+                        ts
+                    ),
+                ),
+            }
         }
 
         // GET /api/v1/kb
         ("GET", ["kb"]) => {
-            let mgr = state.read().unwrap();
+            let mgr = match read_state(state) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
             let items: Vec<String> = mgr
                 .workspaces
                 .values()
@@ -98,11 +108,20 @@ fn handle_api_v1(
 
         // DELETE /api/v1/kb/{id}
         ("DELETE", ["kb", id]) => {
-            let mut mgr = state.write().unwrap();
-            if mgr.delete(id) {
-                HttpResponse::no_content()
-            } else {
-                kb_not_found(id)
+            let mut mgr = match write_state(state) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
+            let Some(current_rev) = mgr.workspaces.get(*id).map(|ws| ws.revision) else {
+                return kb_not_found(id);
+            };
+            if let Some(resp) = check_if_match(req, current_rev) {
+                return resp;
+            }
+            match mgr.delete(id) {
+                Ok(true) => HttpResponse::no_content(),
+                Ok(false) => kb_not_found(id),
+                Err(e) => map_abrial_error(e),
             }
         }
 
@@ -139,7 +158,10 @@ fn handle_api_v1(
 
         // GET /api/v1/kb/{id}/export?scope=all|struct|data|classes|links&format=json|text
         ("GET", ["kb", id, "export"]) => {
-            let mgr = state.read().unwrap();
+            let mgr = match read_state(state) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
             let Some(ws) = mgr.workspaces.get(*id) else {
                 return kb_not_found(id);
             };
@@ -171,7 +193,10 @@ fn handle_api_v1(
 
         // GET /api/v1/kb/{id}/graph
         ("GET", ["kb", id, "graph"]) => {
-            let mgr = state.read().unwrap();
+            let mgr = match read_state(state) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
             let Some(ws) = mgr.workspaces.get(*id) else {
                 return kb_not_found(id);
             };
@@ -286,6 +311,32 @@ enum HistoryAction {
     Reset,
 }
 
+fn read_state(
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> Result<std::sync::RwLockReadGuard<'_, WorkspaceManager>, HttpResponse> {
+    state.read().map_err(|_| {
+        HttpResponse::error_json(
+            503,
+            "Service Unavailable",
+            "STATE_LOCK_POISONED",
+            "Server state lock is poisoned",
+        )
+    })
+}
+
+fn write_state(
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> Result<std::sync::RwLockWriteGuard<'_, WorkspaceManager>, HttpResponse> {
+    state.write().map_err(|_| {
+        HttpResponse::error_json(
+            503,
+            "Service Unavailable",
+            "STATE_LOCK_POISONED",
+            "Server state lock is poisoned",
+        )
+    })
+}
+
 fn kb_not_found(id: &str) -> HttpResponse {
     HttpResponse::error_json(
         404,
@@ -376,7 +427,10 @@ fn handle_create_kb(req: &HttpRequest, state: &Arc<RwLock<WorkspaceManager>>) ->
         .unwrap_or(false);
     let initial_ddl = body.get("ddl").and_then(|v| v.as_str());
 
-    let mut mgr = state.write().unwrap();
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     match mgr.create(
         name,
         description,
@@ -396,7 +450,10 @@ fn handle_inspect_kb(
     id: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -457,7 +514,10 @@ fn handle_inspect_kb(
 }
 
 fn handle_list_revisions(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -480,7 +540,10 @@ fn handle_diff_revisions(
     id: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -520,7 +583,7 @@ fn handle_diff_revisions(
     };
 
     let result = diff_lines(from_rev, &from_ddl, to_rev, &to_ddl);
-    HttpResponse::ok_json(result.to_json())
+    HttpResponse::ok_json(result.to_json()).with_revision_etag(ws.revision)
 }
 
 fn handle_restore_revision(
@@ -537,7 +600,10 @@ fn handle_restore_revision(
             "Invalid revision number",
         );
     };
-    let mut mgr = state.write().unwrap();
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
         return kb_not_found(id);
     };
@@ -627,16 +693,19 @@ fn handle_move_list_fact(
         );
     };
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let Some(link_id) = staged.link_id(link_name) else {
         return HttpResponse::error_json(
             404,
@@ -659,12 +728,9 @@ fn handle_move_list_fact(
 
     match staged.move_list_fact(link_id, aspect_idx, obj_id, fact_id, new_pos) {
         Ok(()) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary =
                 format!("Move {link_name}.{aspect_name} fact #{fact_id} -> pos {new_pos}");
-            let rev = match mgr.record_mutation(id, before_net, "move_list", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "move_list", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -684,7 +750,10 @@ fn handle_history(
     id: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -717,7 +786,10 @@ fn handle_undo_redo_reset(
     state: &Arc<RwLock<WorkspaceManager>>,
     action: HistoryAction,
 ) -> HttpResponse {
-    let mut mgr = state.write().unwrap();
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(current_rev) = mgr.workspaces.get(id).map(|ws| ws.revision) else {
         return kb_not_found(id);
     };
@@ -761,22 +833,23 @@ fn handle_load_ddl(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // Validate If-Match BEFORE cloning the workspace network.
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
 
-    // Clone network before applying multi-statement DDL so syntax/schema failures never half-mutate the KB!
-    let mut staged = before_net.clone();
     match load_ddl(&mut staged, ddl, run_rules) {
         Ok(report) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!(
                 "Load DDL ({} classes, {} links, {} facts, {} VR, {} rules)",
                 report.classes_loaded,
@@ -785,7 +858,7 @@ fn handle_load_ddl(
                 report.associations_loaded,
                 report.rules_loaded
             );
-            let rev = match mgr.record_mutation(id, before_net, "load_ddl", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "load_ddl", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -807,7 +880,10 @@ fn handle_list_facts(
     id: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -902,16 +978,19 @@ fn handle_assert_fact(
         );
     };
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let tx_res = if !is_event && matches!(fact_ast.rel_name.as_str(), "ISA" | "CATEG" | "GENLK") {
         // Route schema-modifying `ISA`/`CATEG` statements through `load_statements` so
         // `ClassDef.parents` and `ClassDef.categ` remain synchronized (matching CLI REPL).
@@ -937,9 +1016,6 @@ fn handle_assert_fact(
 
     match tx_res {
         Ok(report) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let op = if is_event {
                 "assert_event"
             } else {
@@ -950,9 +1026,9 @@ fn handle_assert_fact(
             } else {
                 format!("Assert {expr}")
             };
-            let rev = match mgr.record_mutation(
+            let rev = match mgr.commit_staged_mutation(
                 id,
-                before_net,
+                staged,
                 op,
                 summary,
                 report.steps,
@@ -997,9 +1073,15 @@ fn handle_delete_fact(
             );
         }
     };
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev, rel_label) = match mgr.workspaces.get(id) {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let (mut staged, rel_label) = match mgr.workspaces.get(id) {
         Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
             let Some(fact) = ws.network.fact(raw_id) else {
                 return HttpResponse::error_json(
                     404,
@@ -1013,24 +1095,17 @@ fn handle_delete_fact(
                 .link_def(fact.link_id)
                 .map(|l| l.name.clone())
                 .unwrap_or_else(|| "?".to_string());
-            (ws.network.clone(), ws.revision, rel)
+            (ws.network.clone(), rel)
         }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
 
-    let mut staged = before_net.clone();
     match staged.retract_fact_tx(raw_id) {
         Ok(report) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Retract fact #{raw_id} ({rel_label})");
-            let rev = match mgr.record_mutation(
+            let rev = match mgr.commit_staged_mutation(
                 id,
-                before_net,
+                staged,
                 "retract_fact",
                 summary,
                 report.steps,
@@ -1074,7 +1149,10 @@ fn handle_query(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -1085,7 +1163,9 @@ fn handle_query(
         ..Default::default()
     };
     match ws.network.query_str(expr, opts) {
-        Ok(result) => HttpResponse::ok_json(query_result_to_json(&result)),
+        Ok(result) => {
+            HttpResponse::ok_json(query_result_to_json(&result)).with_revision_etag(ws.revision)
+        }
         Err(e) => map_abrial_error(e),
     }
 }
@@ -1110,7 +1190,10 @@ fn handle_nav_object(
     let include_nucleo = req.query_bool("include_nucleo", false);
     let include_empty = req.query_bool("include_empty", false);
 
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -1122,27 +1205,17 @@ fn handle_nav_object(
     let class_name = cdef.map(|c| c.name.as_str()).unwrap_or("TOBJ");
     let categ = cdef.map(|c| c.categ.as_str()).unwrap_or("ITEM");
 
-    let aspects = if include_empty {
-        net.nav_all_aspects(oid, include_nucleo)
-    } else {
-        net.nav_non_empty_aspects(oid, include_nucleo)
-    };
-    let aspects = match aspects {
+    let aspects = match net.nav_aspects_with_rows(oid, include_nucleo, include_empty) {
         Ok(a) => a,
         Err(e) => return map_abrial_error(e),
     };
 
     let mut aspect_entries = Vec::with_capacity(aspects.len());
-    for asp in &aspects {
+    for (asp, facts, virt_rows) in &aspects {
         let facts_json: Vec<String> = if asp.is_virtual {
-            net.nav_aspect_virtual_rows(oid, &asp.link_name, &asp.aspect_name)
-                .unwrap_or_default()
-                .iter()
-                .map(nav_virtual_tuple_to_json)
-                .collect()
+            virt_rows.iter().map(nav_virtual_tuple_to_json).collect()
         } else {
-            net.nav_aspect_facts(oid, &asp.link_name, &asp.aspect_name)
-                .unwrap_or_default()
+            facts
                 .iter()
                 .filter_map(|&fid| net.fact(fid).map(|f| fact_record_to_json(net, f)))
                 .collect()
@@ -1207,7 +1280,10 @@ fn handle_list_objects(
     id: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -1378,16 +1454,19 @@ fn handle_create_object(
         );
     }
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let Some(cid) = staged.class_id(class_name) else {
         return HttpResponse::error_json(
             404,
@@ -1419,11 +1498,8 @@ fn handle_create_object(
         Ok(oid) => {
             let display = staged.display_object(oid);
             let obj_json = object_summary_json(&staged, oid);
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Create {display}:{class_name} (#{})", oid.get());
-            let rev = match mgr.record_mutation(id, before_net, "create_object", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "create_object", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1474,20 +1550,30 @@ fn handle_patch_object(
         );
     }
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let (mut staged, old_display, is_num_cls) = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            let Some(existing_obj) = ws.network.object(oid) else {
+                return HttpResponse::error_json(
+                    404,
+                    "Not Found",
+                    "OBJECT_NOT_FOUND",
+                    "Object not found",
+                );
+            };
+            let is_num = existing_obj.class_id == ws.network.nucleo().num;
+            let disp = ws.network.display_object(oid);
+            (ws.network.clone(), disp, is_num)
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-    let Some(existing_obj) = before_net.object(oid) else {
-        return HttpResponse::error_json(404, "Not Found", "OBJECT_NOT_FOUND", "Object not found");
-    };
-    let old_display = before_net.display_object(oid);
 
-    let mut staged = before_net.clone();
     if has_name {
         let Some(new_name) = body
             .get("name")
@@ -1506,15 +1592,12 @@ fn handle_patch_object(
             Ok(()) => {
                 let new_display = staged.display_object(oid);
                 let obj_json = object_summary_json(&staged, oid);
-                if let Some(ws) = mgr.workspaces.get_mut(id) {
-                    ws.network = staged;
-                }
                 let summary = format!("Rename #{oid} '{old_display}' -> '{new_display}'");
-                let rev = match mgr.record_mutation(id, before_net, "rename_object", summary, 0, 0)
-                {
-                    Ok(r) => r,
-                    Err(e) => return map_abrial_error(e),
-                };
+                let rev =
+                    match mgr.commit_staged_mutation(id, staged, "rename_object", summary, 0, 0) {
+                        Ok(r) => r,
+                        Err(e) => return map_abrial_error(e),
+                    };
                 let stats_json = stats_to_json(&mgr.workspaces[id].network.stats());
                 HttpResponse::ok_json(format!(
                     "{{\"ok\":true,\"revision\":{},\"object\":{},\"stats\":{}}}",
@@ -1525,7 +1608,6 @@ fn handle_patch_object(
             Err(e) => map_abrial_error(e),
         }
     } else {
-        let is_num_cls = existing_obj.class_id == before_net.nucleo().num;
         let new_val = match body.get("value").unwrap() {
             JsonValue::String(s) => Value::Str(s.clone()),
             JsonValue::Number(n) if n.is_finite() => {
@@ -1548,13 +1630,10 @@ fn handle_patch_object(
         match staged.update_value_tx(oid, new_val) {
             Ok(report) => {
                 let obj_json = object_summary_json(&staged, oid);
-                if let Some(ws) = mgr.workspaces.get_mut(id) {
-                    ws.network = staged;
-                }
                 let summary = format!("Update value #{oid} {old_display} -> {val_repr}");
-                let rev = match mgr.record_mutation(
+                let rev = match mgr.commit_staged_mutation(
                     id,
-                    before_net,
+                    staged,
                     "update_value",
                     summary,
                     report.steps,
@@ -1595,9 +1674,15 @@ fn handle_delete_object(
             );
         }
     };
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev, display) = match mgr.workspaces.get(id) {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let (mut staged, display) = match mgr.workspaces.get(id) {
         Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
             if ws.network.object(oid).is_none() {
                 return HttpResponse::error_json(
                     404,
@@ -1606,26 +1691,15 @@ fn handle_delete_object(
                     "Object not found",
                 );
             }
-            (
-                ws.network.clone(),
-                ws.revision,
-                ws.network.display_object(oid),
-            )
+            (ws.network.clone(), ws.network.display_object(oid))
         }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
 
-    let mut staged = before_net.clone();
     match staged.delete_object(oid) {
         Ok(()) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Delete object #{oid} ({display})");
-            let rev = match mgr.record_mutation(id, before_net, "delete_object", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "delete_object", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1654,9 +1728,15 @@ fn handle_clear_aspect_links(
             );
         }
     };
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev, display) = match mgr.workspaces.get(id) {
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let (mut staged, display) = match mgr.workspaces.get(id) {
         Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
             if ws.network.object(oid).is_none() {
                 return HttpResponse::error_json(
                     404,
@@ -1665,19 +1745,11 @@ fn handle_clear_aspect_links(
                     "Object not found",
                 );
             }
-            (
-                ws.network.clone(),
-                ws.revision,
-                ws.network.display_object(oid),
-            )
+            (ws.network.clone(), ws.network.display_object(oid))
         }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
 
-    let mut staged = before_net.clone();
     let Some(link_id) = staged.link_id(link_name) else {
         return HttpResponse::error_json(
             404,
@@ -1700,11 +1772,8 @@ fn handle_clear_aspect_links(
 
     match staged.delete_aspect_links(oid, link_id, aspect_idx) {
         Ok(deleted) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Clear {link_name}.{aspect_name} on {display} ({deleted} facts)");
-            let rev = match mgr.record_mutation(id, before_net, "clear_aspect", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "clear_aspect", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1754,16 +1823,19 @@ fn handle_toggle_unary(
         );
     };
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let Some(link_id) = staged.link_id(link_name) else {
         return HttpResponse::error_json(
             404,
@@ -1779,11 +1851,8 @@ fn handle_toggle_unary(
 
     match staged.toggle_unary_fact(link_id, obj_id) {
         Ok(present) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Toggle {link_name}({display}) -> {present}");
-            let rev = match mgr.record_mutation(id, before_net, "toggle_unary", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "toggle_unary", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1814,16 +1883,19 @@ fn handle_delete_schema(
         );
     }
 
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let res = match kind {
         "class" => staged.delete_class(name),
         "link" => staged.delete_link(name),
@@ -1834,11 +1906,8 @@ fn handle_delete_schema(
 
     match res {
         Ok(()) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Delete {kind} '{name}'");
-            let rev = match mgr.record_mutation(id, before_net, "delete_schema", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "delete_schema", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1863,16 +1932,19 @@ fn handle_remove_isa(
     sup_name: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let mut mgr = state.write().unwrap();
-    let (before_net, current_rev) = match mgr.workspaces.get(id) {
-        Some(ws) => (ws.network.clone(), ws.revision),
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let mut staged = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+            ws.network.clone()
+        }
         None => return kb_not_found(id),
     };
-    if let Some(resp) = check_if_match(req, current_rev) {
-        return resp;
-    }
-
-    let mut staged = before_net.clone();
     let Some(sub_id) = staged.class_id(sub_name) else {
         return HttpResponse::error_json(
             404,
@@ -1892,11 +1964,8 @@ fn handle_remove_isa(
 
     match staged.remove_isa(sub_id, sup_id) {
         Ok(()) => {
-            if let Some(ws) = mgr.workspaces.get_mut(id) {
-                ws.network = staged;
-            }
             let summary = format!("Remove ISA({sub_name}, {sup_name})");
-            let rev = match mgr.record_mutation(id, before_net, "remove_isa", summary, 0, 0) {
+            let rev = match mgr.commit_staged_mutation(id, staged, "remove_isa", summary, 0, 0) {
                 Ok(r) => r,
                 Err(e) => return map_abrial_error(e),
             };
@@ -1971,11 +2040,14 @@ fn map_abrial_error(err: AbrialError) -> HttpResponse {
 }
 
 fn serve_static(dir: &Path, req_path: &str) -> HttpResponse {
-    let rel = req_path.trim_start_matches('/');
-    // Guard against path traversal (`..`).
-    if rel.split('/').any(|seg| seg == "..") {
+    let rel = req_path.trim_start_matches(['/', '\\']);
+    // Guard against path traversal (`..` across both POSIX `/` and Windows `\`) and null bytes.
+    if rel.contains('\0') || rel.contains(':') || rel.split(['/', '\\']).any(|seg| seg == "..") {
         return HttpResponse::error_json(400, "Bad Request", "INVALID_PATH", "Invalid static path");
     }
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "Static root not found");
+    };
     let candidate = if rel.is_empty() {
         dir.join("index.html")
     } else {
@@ -1986,7 +2058,13 @@ fn serve_static(dir: &Path, req_path: &str) -> HttpResponse {
             dir.join("index.html")
         }
     };
-    let Ok(bytes) = fs::read(&candidate) else {
+    let Ok(canon_candidate) = fs::canonicalize(&candidate) else {
+        return HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "Static asset not found");
+    };
+    if !canon_candidate.starts_with(&canon_dir) {
+        return HttpResponse::error_json(400, "Bad Request", "INVALID_PATH", "Invalid static path");
+    }
+    let Ok(bytes) = fs::read(&canon_candidate) else {
         return HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "Static asset not found");
     };
     let content_type = match candidate.extension().and_then(|e| e.to_str()) {
@@ -2178,7 +2256,10 @@ fn handle_macro_eval(
 
     // Clone workspace network so evaluation is 100% atomic (zero partial mutations on failure).
     let (mut working_net, before_rev) = {
-        let mgr = state.read().unwrap();
+        let mgr = match read_state(state) {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
         let Some(ws) = mgr.workspaces.get(id) else {
             return kb_not_found(id);
         };
@@ -2217,25 +2298,42 @@ fn handle_macro_eval(
     };
 
     let (final_rev, final_stats) = if allow_mutations && report.mutated {
-        let mut mgr = state.write().unwrap();
+        let mut mgr = match write_state(state) {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
         let Some(ws) = mgr.workspaces.get(id) else {
             return kb_not_found(id);
         };
         if let Some(conflict) = check_if_match(req, ws.revision) {
             return conflict;
         }
-        let before_net = {
-            let ws_mut = mgr.workspaces.get_mut(id).unwrap();
-            std::mem::replace(&mut ws_mut.network, working_net)
-        };
+        // Prevent TOCTOU lost updates even when the client omitted `If-Match`.
+        if ws.revision != before_rev {
+            return HttpResponse::json(
+                409,
+                "Conflict",
+                format!(
+                    "{{\"error\":{{\"code\":\"REVISION_CONFLICT\",\"message\":{},\"expected_revision\":{},\"current_revision\":{}}}}}",
+                    json_str(&format!(
+                        "Workspace was modified concurrently during macro execution (started at revision {before_rev}, current is {})",
+                        ws.revision
+                    )),
+                    before_rev,
+                    ws.revision
+                ),
+            );
+        }
         let label = match &macro_name {
             Some(m) => format!("Macro method '{m}'"),
             None => "Macro eval (mutating)".to_string(),
         };
-        let rev = match mgr.record_mutation(id, before_net, "macro_eval", label, report.steps, 0) {
-            Ok(r) => r,
-            Err(e) => return map_abrial_error(e),
-        };
+        let rev =
+            match mgr.commit_staged_mutation(id, working_net, "macro_eval", label, report.steps, 0)
+            {
+                Ok(r) => r,
+                Err(e) => return map_abrial_error(e),
+            };
         let stats = mgr.workspaces.get(id).unwrap().network.stats();
         (rev, stats)
     } else {
@@ -2267,7 +2365,10 @@ fn handle_macro_eval(
 }
 
 fn handle_list_macros(id: &str, state: &Arc<RwLock<WorkspaceManager>>) -> HttpResponse {
-    let mgr = state.read().unwrap();
+    let mgr = match read_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let Some(ws) = mgr.workspaces.get(id) else {
         return kb_not_found(id);
     };
@@ -2298,7 +2399,8 @@ fn handle_put_macro(
     raw_name: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let name = percent_decode(raw_name).trim().to_string();
+    // Path segment is already percent-decoded once by `read_http_request` (preserving `+`).
+    let name = raw_name.trim().to_string();
     if name.is_empty() {
         return HttpResponse::error_json(400, "Bad Request", "INVALID_NAME", "Macro name is empty");
     }
@@ -2322,25 +2424,26 @@ fn handle_put_macro(
         }
     };
 
-    let mut mgr = state.write().unwrap();
-    let Some(ws) = mgr.workspaces.get(id) else {
-        return kb_not_found(id);
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
     };
-    if let Some(conflict) = check_if_match(req, ws.revision) {
-        return conflict;
-    }
-    let mut next_net = ws.network.clone();
+    let mut next_net = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(conflict) = check_if_match(req, ws.revision) {
+                return conflict;
+            }
+            ws.network.clone()
+        }
+        None => return kb_not_found(id),
+    };
     let rec = match upsert_db_macro(&mut next_net, &name, &macro_body) {
         Ok(r) => r,
         Err(e) => return map_abrial_error(e),
     };
-    let before_net = {
-        let ws_mut = mgr.workspaces.get_mut(id).unwrap();
-        std::mem::replace(&mut ws_mut.network, next_net)
-    };
-    let rev = match mgr.record_mutation(
+    let rev = match mgr.commit_staged_mutation(
         id,
-        before_net,
+        next_net,
         "macro_save",
         format!("Save macro MACRO\\{name}"),
         1,
@@ -2368,18 +2471,24 @@ fn handle_delete_macro(
     raw_name: &str,
     state: &Arc<RwLock<WorkspaceManager>>,
 ) -> HttpResponse {
-    let name = percent_decode(raw_name).trim().to_string();
+    // Path segment is already percent-decoded once by `read_http_request` (preserving `+`).
+    let name = raw_name.trim().to_string();
     if name.is_empty() {
         return HttpResponse::error_json(400, "Bad Request", "INVALID_NAME", "Macro name is empty");
     }
-    let mut mgr = state.write().unwrap();
-    let Some(ws) = mgr.workspaces.get(id) else {
-        return kb_not_found(id);
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
     };
-    if let Some(conflict) = check_if_match(req, ws.revision) {
-        return conflict;
-    }
-    let mut next_net = ws.network.clone();
+    let mut next_net = match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(conflict) = check_if_match(req, ws.revision) {
+                return conflict;
+            }
+            ws.network.clone()
+        }
+        None => return kb_not_found(id),
+    };
     let deleted = match delete_db_macro(&mut next_net, &name) {
         Ok(d) => d,
         Err(e) => return map_abrial_error(e),
@@ -2392,13 +2501,9 @@ fn handle_delete_macro(
             &format!("Macro '{name}' not found in MACRO\\MACRO library"),
         );
     }
-    let before_net = {
-        let ws_mut = mgr.workspaces.get_mut(id).unwrap();
-        std::mem::replace(&mut ws_mut.network, next_net)
-    };
-    let rev = match mgr.record_mutation(
+    let rev = match mgr.commit_staged_mutation(
         id,
-        before_net,
+        next_net,
         "macro_delete",
         format!("Delete macro MACRO\\{name}"),
         1,
