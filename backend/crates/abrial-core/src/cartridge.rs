@@ -1551,15 +1551,15 @@ AuthService:SpecComponent
 PolicyEngine:SpecComponent
 AuditStore:SpecComponent
 FlowEdge:LINK(From:{&SpecComponent}, To:{&SpecComponent}, Action:[STR], Role:[STR], Version:[STR], Status:[STR])
-SourceAnchor:LINK(From:{&SpecComponent}, To:{&SpecComponent}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+SpecAnchor:LINK(From:{&SpecComponent}, To:{&SpecComponent}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
 FlowReaches:LINK(From(X):{&SpecComponent}, To(Y):{&SpecComponent})
 FlowReaches(X, Y) :- FlowEdge(X, Y, A, R, V, S).
 FlowReaches(X, Z) :- FlowEdge(X, Y, A, R, V, S), FlowReaches(Y, Z).
 FlowEdge(ApiGateway, AuthService, "verify_jwt", "R_API", "v1", "measured_pass")
 FlowEdge(AuthService, PolicyEngine, "check_rbac", "R_API", "v1", "measured_pass")
 FlowEdge(PolicyEngine, AuditStore, "append_log", "R_API", "v1", "human_verified")
-SourceAnchor(ApiGateway, AuthService, "gateway.rs", "verify_jwt()", "v1", "a1b2c3d4")
-SourceAnchor(PolicyEngine, AuditStore, "audit.rs", "append_log()", "v1", "e5f6a7b8")
+SpecAnchor(ApiGateway, AuthService, "gateway.rs", "verify_jwt()", "v1", "a1b2c3d4")
+SpecAnchor(PolicyEngine, AuditStore, "audit.rs", "append_log()", "v1", "e5f6a7b8")
 TestSpecReachable:TEST(
   EXPECT(FlowReaches(ApiGateway, AuditStore))
 )
@@ -1594,7 +1594,7 @@ Clause_Art9:RegClause
 Clause_Sec29:RegClause
 RegMention:LINK(Doc:{&RegDocument}, Clause:{&RegClause}, Excerpt:[STR], Version:[STR], Status:[STR])
 RegApplicable:LINK(Doc:{&RegDocument}, Clause:{&RegClause}, Rationale:[STR], Author:[STR], Reviewer:[STR], Status:[STR])
-RuleIndepReview:RULE(RegApplicable(D, C, Rat, Auth, Rev, St) => NE(Auth, Rev))
+RuleRegIndepReview:RULE(RegApplicable(D, C, Rat, Auth, Rev, St) => NE(Auth, Rev))
 RegMention(Doc_PolicyA, Clause_Art9, "Mentions Art. 9 sensitive data handling", "v1", "mentioned")
 RegApplicable(Doc_PolicyA, Clause_Art9, "Verified strict isolation rule applies", "analyst_alice", "guardian_bob", "human_verified")
 RegMention(Doc_AuditB, Clause_Sec29, "Footnote reference only", "v1", "mentioned")
