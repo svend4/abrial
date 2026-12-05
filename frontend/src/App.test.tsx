@@ -2963,4 +2963,122 @@ describe('Abrial Frontend UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Markdown + Mermaid Source' }));
     expect(await screen.findByText(/# Banking Living Spec/)).toBeInTheDocument();
   });
+
+  it('supports Stage 14A external LLM L1->L2 distill bridge and MCP tools/list probe in Dialog4Workbench', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/dialog4/distill-llm') && method === 'POST') {
+        return jsonResponse({
+          revision: 5,
+          provider: 'llm',
+          model: 'qwen2.5:7b',
+          fallback_used: false,
+          planted_count: 1,
+          planted_cells: [
+            {
+              cell_id: 'c-0002',
+              row_label: 'Eve',
+              col_label: 'Balance',
+              title: 'LLM Draft: Eve -> Balance',
+              candidate_ddl: 'Eve:Account\nBalance(Eve, 42)',
+              note: 'Extracted by Ollama',
+              source_l1_ids: ['m-0001'],
+              author_id: 'llm_distiller',
+              author_kind: 'machine',
+              status: 'planted',
+              score_10: 9.0,
+              dry_run_ok: true,
+              dry_run_error: null,
+              linked_proposal_id: null,
+              applied_fact_ids: [],
+              created_at: 1002,
+            },
+          ],
+          warnings: [],
+          dialog4: {
+            version: 1,
+            rows: ['Eve'],
+            cols: ['Balance'],
+            avg_score_10: 9.0,
+            next_msg_seq: 1,
+            next_cell_seq: 2,
+            next_action_seq: 0,
+            stream: [],
+            cells: [
+              {
+                cell_id: 'c-0002',
+                row_label: 'Eve',
+                col_label: 'Balance',
+                title: 'LLM Draft: Eve -> Balance',
+                candidate_ddl: 'Eve:Account\nBalance(Eve, 42)',
+                note: 'Extracted by Ollama',
+                source_l1_ids: ['m-0001'],
+                author_id: 'llm_distiller',
+                author_kind: 'machine',
+                status: 'planted',
+                score_10: 9.0,
+                dry_run_ok: true,
+                dry_run_error: null,
+                linked_proposal_id: null,
+                applied_fact_ids: [],
+                created_at: 1002,
+              },
+            ],
+            actions: [],
+          },
+        });
+      }
+      if (url.includes('/mcp') && method === 'POST') {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            tools: [
+              { name: 'abrial_query', description: 'Query KB' },
+              { name: 'abrial_dialog4_plant', description: 'Plant L2 Draft' },
+            ],
+          },
+        });
+      }
+      if (url.includes('/dialog4')) {
+        return jsonResponse({
+          workspace_id: 'banking',
+          revision: 4,
+          dialog4: {
+            version: 1,
+            rows: [],
+            cols: [],
+            avg_score_10: 0,
+            next_msg_seq: 0,
+            next_cell_seq: 0,
+            next_action_seq: 0,
+            stream: [],
+            cells: [],
+            actions: [],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <Dialog4Workbench
+        kbId="banking"
+        workspaceName="Banking"
+        preset="banking"
+        revision={4}
+        offlineMode={false}
+        onToggleOfflineMode={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Дистиллировать через LLM (Draft)' }));
+    expect(await screen.findByText(/LLM-дистилляция \(llm, qwen2\.5:7b\): создано 1 L2 Machine Draft/)).toBeInTheDocument();
+    expect(await screen.findByText(/LLM Draft: Eve -> Balance/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Проверить MCP tools/list' }));
+    expect(await screen.findByText('abrial_dialog4_plant')).toBeInTheDocument();
+  });
 });

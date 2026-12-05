@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod http;
+pub mod llm_bridge;
 pub mod metrics;
 pub mod openapi;
 pub mod persistence;
@@ -9,6 +10,7 @@ pub mod stage10;
 pub mod stage11;
 pub mod stage12;
 pub mod stage13;
+pub mod stage14a;
 pub mod stage9d;
 pub mod state;
 

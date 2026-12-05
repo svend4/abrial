@@ -70,6 +70,17 @@ export const Dialog4Workbench: React.FC<Dialog4WorkbenchProps> = ({
   const [runExpr, setRunExpr] = useState('');
   const [fetchBack, setFetchBack] = useState(true);
 
+  // Stage 14A: External LLM L1->L2 Bridge & MCP Server integration
+  const [llmEndpoint, setLlmEndpoint] = useState('http://127.0.0.1:11434/v1/chat/completions');
+  const [llmModel, setLlmModel] = useState('qwen2.5:7b');
+  const [llmApiKey, setLlmApiKey] = useState('');
+  const [llmFallbackOffline, setLlmFallbackOffline] = useState(true);
+  const [llmBusy, setLlmBusy] = useState(false);
+  const [llmWarnings, setLlmWarnings] = useState<string[]>([]);
+  const [mcpTools, setMcpTools] = useState<Array<{ name: string; description: string }>>([]);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpCopied, setMcpCopied] = useState(false);
+
   // Offline WASM + IndexedDB + CRDT state
   const [offlineSnap, setOfflineSnap] = useState<OfflineWorkspaceRecord | null>(null);
   const [outboxOps, setOutboxOps] = useState<CrdtOpInput[]>([]);
@@ -316,6 +327,64 @@ export const Dialog4Workbench: React.FC<Dialog4WorkbenchProps> = ({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Ошибка дистилляции L1 → L2',
       });
+    }
+  };
+
+  const handleDistillLlm = async () => {
+    setBanner(null);
+    setLlmBusy(true);
+    setLlmWarnings([]);
+    try {
+      const res = await abrialApi.distillDialog4Llm(
+        kbId,
+        {
+          endpoint_url: llmEndpoint.trim() || undefined,
+          model: llmModel.trim() || 'qwen2.5:7b',
+          api_key: llmApiKey.trim() || undefined,
+          actor_id: 'llm_distiller',
+          fallback_offline: llmFallbackOffline,
+        },
+        revision,
+      );
+      setDialog4(res.dialog4);
+      setLlmWarnings(res.warnings);
+      setBanner({
+        kind: 'ok',
+        text: `LLM-дистилляция (${res.provider}, ${res.model}): создано ${res.planted_count} L2 Machine Draft ячейки${res.fallback_used ? ' (использован offline-fallback)' : ''}.`,
+      });
+      onWorkspaceMutated?.();
+    } catch (err) {
+      setBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Ошибка LLM-дистилляции L1 → L2',
+      });
+    } finally {
+      setLlmBusy(false);
+    }
+  };
+
+  const handleProbeMcpTools = async () => {
+    setMcpBusy(true);
+    setBanner(null);
+    try {
+      const rpc = await abrialApi.callMcpRpc(
+        { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+        kbId,
+      );
+      const result = rpc.result as { tools?: Array<{ name: string; description: string }> } | undefined;
+      const list = result?.tools ?? [];
+      setMcpTools(list);
+      setBanner({
+        kind: 'ok',
+        text: `MCP JSON-RPC активен (/api/v1/kb/${kbId}/mcp): доступно ${list.length} инструментов (Machine Draft-only).`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Ошибка проверки MCP tools/list',
+      });
+    } finally {
+      setMcpBusy(false);
     }
   };
 
@@ -923,6 +992,179 @@ export const Dialog4Workbench: React.FC<Dialog4WorkbenchProps> = ({
           </div>
         </div>
       </div>
+
+      {/* ==================== STAGE 14A: EXTERNAL LLM BRIDGE & MCP SERVER ==================== */}
+      {!offlineMode && (
+        <div
+          style={{
+            marginTop: '1rem',
+            border: '1px solid rgba(124,58,237,0.45)',
+            borderRadius: '10px',
+            padding: '0.85rem 1rem',
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
+            gap: '1rem',
+            fontSize: '0.84rem',
+          }}
+        >
+          {/* Left: OpenAI-Compatible LLM Bridge (L1 -> L2 Machine Drafts) */}
+          <div style={{ display: 'grid', gap: '0.5rem', alignContent: 'start' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <strong>LLM-коннектор (L1 → L2 Machine Drafts · Stage 14A)</strong>
+              <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: '0.74rem', padding: '0.18rem 0.45rem' }}
+                  onClick={() => {
+                    setLlmEndpoint('http://127.0.0.1:11434/v1/chat/completions');
+                    setLlmModel('qwen2.5:7b');
+                  }}
+                >
+                  Ollama
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: '0.74rem', padding: '0.18rem 0.45rem' }}
+                  onClick={() => {
+                    setLlmEndpoint('http://127.0.0.1:1234/v1/chat/completions');
+                    setLlmModel('local-model');
+                  }}
+                >
+                  LM Studio
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: '0.74rem', padding: '0.18rem 0.45rem' }}
+                  onClick={() => {
+                    setLlmEndpoint('');
+                    setLlmModel('deterministic-offline');
+                  }}
+                >
+                  Offline
+                </button>
+              </div>
+            </div>
+            <input
+              aria-label="LLM OpenAI-compatible endpoint URL"
+              type="text"
+              value={llmEndpoint}
+              onChange={(e) => setLlmEndpoint(e.target.value)}
+              placeholder="http://127.0.0.1:11434/v1/chat/completions (пусто = offline)"
+              style={{ fontFamily: 'ui-monospace, monospace', fontSize: '0.8rem' }}
+            />
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              <input
+                aria-label="LLM model name"
+                type="text"
+                value={llmModel}
+                onChange={(e) => setLlmModel(e.target.value)}
+                placeholder="Модель (напр. qwen2.5:7b)"
+                style={{ flex: 1, minWidth: '130px' }}
+              />
+              <input
+                aria-label="LLM optional API key"
+                type="password"
+                value={llmApiKey}
+                onChange={(e) => setLlmApiKey(e.target.value)}
+                placeholder="API Key (опц., только в памяти)"
+                style={{ flex: 1, minWidth: '140px' }}
+              />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <label style={{ display: 'inline-flex', gap: '0.3rem', alignItems: 'center', fontSize: '0.8rem' }}>
+                <input
+                  type="checkbox"
+                  checked={llmFallbackOffline}
+                  onChange={(e) => setLlmFallbackOffline(e.target.checked)}
+                />
+                Fallback на offline-дистиллятор при недоступности LLM
+              </label>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={llmBusy}
+                onClick={() => void handleDistillLlm()}
+              >
+                {llmBusy ? 'Дистилляция…' : 'Дистиллировать через LLM (Draft)'}
+              </button>
+            </div>
+            {llmWarnings.length > 0 && (
+              <ul style={{ margin: '0.2rem 0 0', paddingLeft: '1.1rem', color: '#d97706', fontSize: '0.78rem' }}>
+                {llmWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Right: MCP 2024-11-05 Server (stdio + Streamable HTTP) */}
+          <div style={{ display: 'grid', gap: '0.5rem', alignContent: 'start' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <strong>MCP-сервер (JSON-RPC 2.0 · stdio + HTTP)</strong>
+              <div style={{ display: 'flex', gap: '0.35rem' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={mcpBusy}
+                  onClick={() => void handleProbeMcpTools()}
+                >
+                  {mcpBusy ? 'Проверка…' : 'Проверить MCP tools/list'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    const snippet = JSON.stringify(
+                      {
+                        mcpServers: {
+                          abrial: {
+                            command: 'abrial',
+                            args: ['mcp', 'workspace.ab'],
+                            httpUrl: `${window.location.origin}/api/v1/kb/${kbId}/mcp`,
+                          },
+                        },
+                      },
+                      null,
+                      2,
+                    );
+                    void navigator.clipboard?.writeText(snippet);
+                    setMcpCopied(true);
+                    setTimeout(() => setMcpCopied(false), 1800);
+                  }}
+                >
+                  {mcpCopied ? '✓ Скопировано' : 'Копировать MCP-конфиг'}
+                </button>
+              </div>
+            </div>
+            <div style={{ opacity: 0.85, fontSize: '0.79rem' }}>
+              HTTP endpoint: <code>POST /api/v1/kb/{kbId}/mcp</code> · CLI stdio:{' '}
+              <code>abrial mcp workspace.ab</code> · Политика:{' '}
+              <strong>только чтение и L2/Trust Drafts (Canon заблокирован)</strong>.
+            </div>
+            {mcpTools.length > 0 && (
+              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                {mcpTools.map((t) => (
+                  <code
+                    key={t.name}
+                    title={t.description}
+                    style={{
+                      padding: '0.16rem 0.45rem',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(124,58,237,0.45)',
+                      fontSize: '0.75rem',
+                    }}
+                  >
+                    {t.name}
+                  </code>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

@@ -1939,6 +1939,48 @@ export const abrialApi = {
   livingDocsUrl(kbId: string, format: 'html' | 'md' | 'json' = 'html', locale: 'ru' | 'en' = 'ru'): string {
     return `${API_BASE}/kb/${encodeId(kbId)}/docs/living?format=${format}&locale=${locale}`;
   },
+
+  // Stage 14A: Zero-dep MCP Server & OpenAI-Compatible LLM Bridge (L1 -> L2 Machine Drafts)
+  getMcpConfig(): Promise<McpConfigResponse> {
+    return requestJson<McpConfigResponse>('/mcp/config');
+  },
+
+  callMcpRpc(
+    rpcBody: Record<string, unknown>,
+    kbId?: string,
+    expectedRevision?: number,
+  ): Promise<Record<string, unknown>> {
+    const path = kbId ? `/kb/${encodeId(kbId)}/mcp` : '/mcp';
+    return requestJson<Record<string, unknown>>(path, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(rpcBody),
+    });
+  },
+
+  getLlmStatus(kbId: string): Promise<LlmStatusResponse> {
+    return requestJson<LlmStatusResponse>(`/kb/${encodeId(kbId)}/llm/status`);
+  },
+
+  distillDialog4Llm(
+    kbId: string,
+    payload: {
+      endpoint_url?: string;
+      model?: string;
+      api_key?: string;
+      actor_id?: string;
+      fallback_offline?: boolean;
+      max_candidates?: number;
+      message_ids?: string[];
+    } = {},
+    expectedRevision?: number,
+  ): Promise<LlmDistillResponse> {
+    return requestJson<LlmDistillResponse>(`/kb/${encodeId(kbId)}/dialog4/distill-llm`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -2887,4 +2929,62 @@ export interface LivingDocReport {
   signature_hex: string | null;
   markdown: string;
   html: string;
+}
+
+// =============================================================================
+// Stage 14A: MCP Server & OpenAI-Compatible LLM Distill Bridge Types
+// =============================================================================
+
+export interface McpToolSpec {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpResourceSpec {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface McpConfigResponse {
+  protocol_version: string;
+  server_name: string;
+  http_endpoint: string;
+  workspace_http_endpoint_template: string;
+  sample_workspace_http_endpoint: string;
+  stdio_command: { command: string; args: string[] };
+  workspaces: string[];
+  security_policy: string;
+  tools: McpToolSpec[];
+  resources: McpResourceSpec[];
+}
+
+export interface LlmPresetSpec {
+  id: string;
+  label: string;
+  endpoint_url: string;
+  model: string;
+}
+
+export interface LlmStatusResponse {
+  workspace_id: string;
+  configured: boolean;
+  endpoint_hint: string | null;
+  default_model: string;
+  has_api_key: boolean;
+  privacy_mode: string;
+  presets: LlmPresetSpec[];
+}
+
+export interface LlmDistillResponse {
+  revision: number;
+  provider: 'llm' | 'offline_fallback' | string;
+  model: string;
+  fallback_used: boolean;
+  planted_count: number;
+  planted_cells: DraftCell[];
+  warnings: string[];
+  dialog4: Dialog4State;
 }

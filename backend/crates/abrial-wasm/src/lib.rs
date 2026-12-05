@@ -23,11 +23,11 @@ use abrial_core::json::{
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, parse_ddl_to_dataflow, parse_json,
-    refresh_dataflow_graph, verify_auditor_bundle_json, verify_signature_hex, verify_trust_store,
-    ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId, HypertableQuery,
-    JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter, Network, NucleoConfig,
-    ProvenanceLevelsRequest, QueryOptions,
+    export_ddl, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl, parse_ddl_to_dataflow,
+    parse_json, refresh_dataflow_graph, verify_auditor_bundle_json, verify_signature_hex,
+    verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId,
+    HypertableQuery, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter, Network,
+    NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -1297,6 +1297,43 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("LIVING_DOCS_ERROR", &e.to_string()),
             }
         }
+        "mcp_rpc" => {
+            let Some(rpc_req) = req.get("request") else {
+                return err_json(
+                    "MISSING_REQUEST",
+                    "Field 'request' (JSON-RPC 2.0 object) is required",
+                );
+            };
+            let ts = req
+                .get("timestamp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            if let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) {
+                let Ok(mut st) = store().lock() else {
+                    return err_json("LOCK_ERROR", "session store poisoned");
+                };
+                let Some(entry) = st.sessions.get_mut(&sid) else {
+                    return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"));
+                };
+                let res = handle_mcp_jsonrpc(&mut entry.network, rpc_req, ts);
+                let resp_raw = res.response_json.unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\"ok\":true,\"mutated\":{},\"response\":{resp_raw}}}",
+                    res.mutated
+                )
+            } else {
+                let mut net = match load_network_from_req(&req) {
+                    Ok(n) => n,
+                    Err(e) => return err_json("DDL_ERROR", &e),
+                };
+                let res = handle_mcp_jsonrpc(&mut net, rpc_req, ts);
+                let resp_raw = res.response_json.unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\"ok\":true,\"mutated\":{},\"response\":{resp_raw}}}",
+                    res.mutated
+                )
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1488,5 +1525,26 @@ mod tests {
         assert!(ld.contains("\"doc_sha256\""), "ld: {ld}");
         assert!(ld.contains("\"signature_hex\""), "ld: {ld}");
         assert!(ld.contains("<!doctype html>"), "ld: {ld}");
+
+        // 9. Stage 14A WASM op: mcp_rpc (initialize + abrial_query + Machine Canon block)
+        let mcp_q = exec_json_str(
+            r#"{
+              "op": "mcp_rpc",
+              "ddl": "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account\nBalance(Alice, 333)",
+              "request": {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"abrial_query","arguments":{"expr":"Balance(Alice, V)"}}}
+            }"#,
+        );
+        assert!(mcp_q.contains("333"), "mcp_q: {mcp_q}");
+        let mcp_blk = exec_json_str(
+            r#"{
+              "op": "mcp_rpc",
+              "ddl": "Account:CLASS()",
+              "request": {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"accept_canon","arguments":{}}}
+            }"#,
+        );
+        assert!(
+            mcp_blk.contains("MACHINE_CANNOT_APPROVE_CANON"),
+            "mcp_blk: {mcp_blk}"
+        );
     }
 }

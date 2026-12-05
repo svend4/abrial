@@ -133,7 +133,12 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/dataflow/compile": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Compile visual DataflowGraph to canonical DDL and run isolated-clone Dry-Run simulation", "responses": {{"200": {{"description": "Compiled graph and dry-run preview"}}}}}}}},
     "/kb/{{id}}/dataflow/apply": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Apply compiled DataflowGraph to KB or submit as Stage 11 signed Trust Draft", "responses": {{"200": {{"description": "Applied or submitted as Trust Draft"}}}}}}}},
     "/kb/{{id}}/docs/generate": {{"post": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Generate Living Documentation (Markdown + HTML5 + Mermaid + SHA-256 + optional Ed25519 signature)", "responses": {{"200": {{"description": "Living documentation report"}}}}}}}},
-    "/kb/{{id}}/docs/living": {{"get": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Serve or download live zero-CDN HTML5 / Markdown / JSON Living Documentation portal", "responses": {{"200": {{"description": "Living documentation output"}}}}}}}}
+    "/kb/{{id}}/docs/living": {{"get": {{"tags": ["Stage 13: Visual Rule Studio & Living Docs"], "summary": "Serve or download live zero-CDN HTML5 / Markdown / JSON Living Documentation portal", "responses": {{"200": {{"description": "Living documentation output"}}}}}}}},
+    "/mcp/config": {{"get": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Get Abrial MCP stdio/HTTP setup snippet, 10 tools, and 7 resources catalog", "responses": {{"200": {{"description": "MCP configuration"}}}}}}}},
+    "/mcp": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint (default or params.arguments.workspace_id)", "responses": {{"200": {{"description": "JSON-RPC 2.0 response"}}}}}}}},
+    "/kb/{{id}}/mcp": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Workspace-scoped Streamable HTTP MCP JSON-RPC 2.0 endpoint (Machine Drafts only)", "responses": {{"200": {{"description": "JSON-RPC 2.0 response"}}}}}}}},
+    "/kb/{{id}}/llm/status": {{"get": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Inspect configured external LLM defaults and local presets without exposing secrets", "responses": {{"200": {{"description": "LLM connector status"}}}}}}}},
+    "/kb/{{id}}/dialog4/distill-llm": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Distill L1 dialog messages into scored L2 Machine Drafts via OpenAI-compatible LLM or offline fallback", "responses": {{"200": {{"description": "Planted L2 draft cells"}}}}}}}}
   }}
 }}"#
     )

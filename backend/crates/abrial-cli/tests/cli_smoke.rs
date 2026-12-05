@@ -552,3 +552,61 @@ fn cli_stage13_docs_and_dataflow() {
     let _ = std::fs::remove_file(&tmp_ab);
     let _ = std::fs::remove_file(&tmp_html);
 }
+
+#[test]
+fn cli_stage14a_mcp_stdio_session() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_s14a_mcp_{}.ab", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account\nBalance(Alice, 250)\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(abrial_bin())
+        .args(["mcp", tmp_ab.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn abrial mcp");
+
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"abrial_query\",\"arguments\":{\"expr\":\"Balance(Alice, V)\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"abrial_dialog4_plant\",\"arguments\":{\"row_label\":\"Bob\",\"col_label\":\"Balance\",\"candidate_ddl\":\"Bob:Account\\nBalance(Bob, 75)\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"accept_canon\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"abrial://stats\"}}\n"
+    );
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait abrial mcp");
+    assert!(
+        out.status.success(),
+        "abrial mcp stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        6,
+        "expected 6 JSON-RPC responses, got: {stdout}"
+    );
+    assert!(lines[0].contains("abrial-mcp"));
+    assert!(lines[1].contains("abrial_dialog4_plant"));
+    assert!(lines[2].contains("250"));
+    assert!(lines[3].contains("\"dry_run_ok\":true"));
+    assert!(lines[4].contains("MACHINE_CANNOT_APPROVE_CANON"));
+    assert!(lines[5].contains("abrial://stats"));
+
+    let _ = std::fs::remove_file(&tmp_ab);
+}

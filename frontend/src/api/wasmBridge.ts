@@ -279,4 +279,21 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  mcpRpc(payload: {
+    ddl?: string;
+    session_id?: number;
+    request: Record<string, unknown>;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      mutated?: boolean;
+      response?: Record<string, unknown> | null;
+      error?: { code: string; message: string };
+    }>({
+      op: "mcp_rpc",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
 }

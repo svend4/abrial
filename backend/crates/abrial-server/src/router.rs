@@ -535,6 +535,15 @@ fn handle_api_v1(
             crate::stage13::handle_get_living_docs(req, id, state)
         }
 
+        // Stage 14A: Zero-dep Streamable HTTP MCP Server & OpenAI-Compatible LLM Distill Bridge
+        ("GET", ["mcp", "config"]) => crate::stage14a::handle_mcp_config(state),
+        ("POST", ["mcp"]) => crate::stage14a::handle_mcp_http(req, None, state),
+        ("POST", ["kb", id, "mcp"]) => crate::stage14a::handle_mcp_http(req, Some(id), state),
+        ("GET", ["kb", id, "llm", "status"]) => crate::stage14a::handle_llm_status(id, state),
+        ("POST", ["kb", id, "dialog4", "distill-llm"]) => {
+            crate::stage14a::handle_dialog4_distill_llm(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

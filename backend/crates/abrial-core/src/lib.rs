@@ -14,6 +14,7 @@ pub mod ids;
 pub mod json;
 pub mod living_docs;
 pub mod matrix_graph;
+pub mod mcp;
 pub mod merge;
 pub mod nav;
 pub mod neuro;
@@ -74,6 +75,10 @@ pub use matrix_graph::{
     CoverageDenominator, EdgeKind, EpistemicStatus, MatrixGraphEdge, MatrixGraphFilter,
     MatrixGraphProjection, MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport,
     PairwiseVerdict, SourceAnchor,
+};
+pub use mcp::{
+    build_llm_distill_prompt, handle_mcp_jsonrpc, mcp_resources_catalog_json,
+    mcp_tools_catalog_json, McpDispatchResult, MCP_PROTOCOL_VERSION,
 };
 pub use merge::{
     three_way_merge, MergeConflict, MergeConflictKind, MergeReport, MergeStats, MergeStrategy,

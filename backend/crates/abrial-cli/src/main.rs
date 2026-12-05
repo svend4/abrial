@@ -1,4 +1,5 @@
 mod lsp;
+mod mcp_stdio;
 
 use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
@@ -68,6 +69,8 @@ COMMANDS:
       Export RULE and VIRT clauses as visual DataflowGraphs with RU/EN narratives and Mermaid.
   lsp
       Start a JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio for .AB files.
+  mcp [file.ab]
+      Start a zero-dep Model Context Protocol (MCP 2024-11-05) JSON-RPC 2.0 server over stdio.
   macro <file> <template> [--object=Name:Class] [--method=Name] [--allow-mutations] [--json]
       Evaluate an Abris 1 macro template or OOP DB method against a .AB file.
   repl [file]
@@ -384,6 +387,13 @@ fn main() -> ExitCode {
             }
         }
         "lsp" => lsp::run_stdio_lsp(config),
+        "mcp" => {
+            if rest.len() > 1 {
+                Err("usage: abrial mcp [file.ab]".to_string())
+            } else {
+                mcp_stdio::run_stdio_mcp(config, rest.first().map(PathBuf::from))
+            }
+        }
         "macro" => {
             let obj_flag = flags
                 .iter()
