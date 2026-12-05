@@ -11,10 +11,10 @@ use abrial_core::json::{
     ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
-    verify_auditor_bundle_json, verify_signature_hex, AudienceLevel, DerivationNode,
-    Ed25519Keypair, FactId, LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig,
-    ProvenanceLevelsRequest, QueryOptions,
+    export_ddl, export_network_sql, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl,
+    parse_json, sql_export_report_to_json, verify_auditor_bundle_json, verify_signature_hex,
+    AudienceLevel, DerivationNode, Ed25519Keypair, FactId, LivingDocOptions, MatrixGraphFilter,
+    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
 };
 use std::collections::HashMap;
 use std::env;
@@ -47,6 +47,8 @@ COMMANDS:
       Load a .AB file executing all facts through the transactional rule engine.
   export <file>
       Canonicalize and export a .AB file (excluding immutable Nucleo).
+  export-sql <file.ab> [--dialect=sqlite|postgres] [--out=<path>] [--json]
+      Export a .AB file into a transactional SQLite (WAL mode) or PostgreSQL SQL script.
   ukif export <file.ab>
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
@@ -229,6 +231,25 @@ fn main() -> ExitCode {
                 Err("usage: abrial export <file>".to_string())
             } else {
                 cmd_export(config, PathBuf::from(&rest[0]))
+            }
+        }
+        "export-sql" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 1 {
+                Err("usage: abrial export-sql <file.ab> [--dialect=sqlite|postgres] [--out=<path>] [--json]".to_string())
+            } else {
+                cmd_export_sql(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    get_flag("--dialect=").unwrap_or_else(|| "sqlite".to_string()),
+                    get_flag("--out=").map(PathBuf::from),
+                    has_flag("--json"),
+                )
             }
         }
         "ukif" => {
@@ -1513,6 +1534,46 @@ fn cmd_dataflow(
             );
             println!("  RU:  {}", g.narrative_ru);
             println!("  DDL: {}", g.canonical_ddl);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_export_sql(
+    config: NucleoConfig,
+    file: PathBuf,
+    dialect_raw: String,
+    out_path: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let dialect = SqlDialect::parse(&dialect_raw).ok_or_else(|| {
+        format!("unsupported --dialect='{dialect_raw}' (expected 'sqlite' or 'postgres')")
+    })?;
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let ws_id = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    let rep = export_network_sql(&net, ws_id, ws_id, 1, dialect);
+    let payload = if json {
+        sql_export_report_to_json(&rep)
+    } else {
+        rep.sql
+    };
+    if let Some(path) = out_path {
+        fs::write(&path, &payload)
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        println!(
+            "Wrote {} SQL dump ({} bytes, sha256={}) to '{}'",
+            dialect.as_str(),
+            payload.len(),
+            rep.sql_sha256,
+            path.display()
+        );
+    } else {
+        print!("{payload}");
+        if !payload.ends_with('\n') {
+            println!();
         }
     }
     Ok(())

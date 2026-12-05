@@ -138,7 +138,12 @@ pub fn openapi_spec_json() -> String {
     "/mcp": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint (default or params.arguments.workspace_id)", "responses": {{"200": {{"description": "JSON-RPC 2.0 response"}}}}}}}},
     "/kb/{{id}}/mcp": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Workspace-scoped Streamable HTTP MCP JSON-RPC 2.0 endpoint (Machine Drafts only)", "responses": {{"200": {{"description": "JSON-RPC 2.0 response"}}}}}}}},
     "/kb/{{id}}/llm/status": {{"get": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Inspect configured external LLM defaults and local presets without exposing secrets", "responses": {{"200": {{"description": "LLM connector status"}}}}}}}},
-    "/kb/{{id}}/dialog4/distill-llm": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Distill L1 dialog messages into scored L2 Machine Drafts via OpenAI-compatible LLM or offline fallback", "responses": {{"200": {{"description": "Planted L2 draft cells"}}}}}}}}
+    "/kb/{{id}}/dialog4/distill-llm": {{"post": {{"tags": ["Stage 14A: MCP Server & LLM Bridge"], "summary": "Distill L1 dialog messages into scored L2 Machine Drafts via OpenAI-compatible LLM or offline fallback", "responses": {{"200": {{"description": "Planted L2 draft cells"}}}}}}}},
+    "/kb/{{id}}/storage/status": {{"get": {{"tags": ["Stage 14B: WAL Storage & SQL Backups"], "summary": "Inspect live SHA-256 WAL frames, LSN, checkpoint status, and disk usage", "responses": {{"200": {{"description": "Storage telemetry"}}}}}}}},
+    "/kb/{{id}}/storage/checkpoint": {{"post": {{"tags": ["Stage 14B: WAL Storage & SQL Backups"], "summary": "Force atomic WAL checkpoint and log compaction", "responses": {{"200": {{"description": "Checkpoint metadata"}}}}}}}},
+    "/kb/{{id}}/storage/export-sql": {{"get": {{"tags": ["Stage 14B: WAL Storage & SQL Backups"], "summary": "Export full workspace to transactional SQLite (WAL mode) or PostgreSQL SQL script", "responses": {{"200": {{"description": "Transactional SQL dump"}}}}}}}},
+    "/kb/{{id}}/storage/backup": {{"post": {{"tags": ["Stage 14B: WAL Storage & SQL Backups"], "summary": "Export tamper-evident abrial-backup-v1 archive with SHA-256 and optional Ed25519 signature", "responses": {{"200": {{"description": "Backup archive JSON"}}}}}}}},
+    "/kb/{{id}}/storage/restore-backup": {{"post": {{"tags": ["Stage 14B: WAL Storage & SQL Backups"], "summary": "Cryptographically verify and atomically restore a workspace from abrial-backup-v1 (Admin)", "responses": {{"200": {{"description": "Restored workspace revision"}}}}}}}}
   }}
 }}"#
     )

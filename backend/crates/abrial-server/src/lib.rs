@@ -11,8 +11,10 @@ pub mod stage11;
 pub mod stage12;
 pub mod stage13;
 pub mod stage14a;
+pub mod stage14b;
 pub mod stage9d;
 pub mod state;
+pub mod wal_storage;
 
 use crate::http::{read_http_request, HttpResponse};
 use crate::metrics::ServerMetrics;

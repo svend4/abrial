@@ -296,4 +296,20 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  sqlExport(payload: {
+    ddl?: string;
+    session_id?: number;
+    dialect?: "sqlite" | "postgres";
+    workspace_id?: string;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "sql_export",
+      ...payload,
+    });
+  }
 }

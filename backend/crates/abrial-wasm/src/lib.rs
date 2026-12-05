@@ -23,11 +23,12 @@ use abrial_core::json::{
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl, parse_ddl_to_dataflow,
-    parse_json, refresh_dataflow_graph, verify_auditor_bundle_json, verify_signature_hex,
-    verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId,
-    HypertableQuery, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter, Network,
-    NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
+    export_ddl, export_network_sql, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl,
+    parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph, sql_export_report_to_json,
+    verify_auditor_bundle_json, verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel,
+    CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId, HypertableQuery, JsonValue, LivingDocOptions,
+    LtlFormula, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
+    SqlDialect,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -1334,6 +1335,45 @@ pub fn exec_json_str(input: &str) -> String {
                 )
             }
         }
+        "sql_export" => {
+            let dialect_raw = req
+                .get("dialect")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("sqlite");
+            let Some(dialect) = SqlDialect::parse(dialect_raw) else {
+                return err_json(
+                    "INVALID_DIALECT",
+                    &format!(
+                        "Unsupported SQL dialect '{dialect_raw}' (expected sqlite or postgres)"
+                    ),
+                );
+            };
+            let ws_id = req
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("wasm-local");
+            let net = if let Some(sid) = req.get("session_id").and_then(JsonValue::as_u64) {
+                let Ok(st) = store().lock() else {
+                    return err_json("LOCK_ERROR", "session store poisoned");
+                };
+                match st.sessions.get(&sid) {
+                    Some(entry) => entry.network.clone(),
+                    None => {
+                        return err_json("SESSION_NOT_FOUND", &format!("session {sid} not found"))
+                    }
+                }
+            } else {
+                match load_network_from_req(&req) {
+                    Ok(n) => n,
+                    Err(e) => return err_json("DDL_ERROR", &e),
+                }
+            };
+            let rep = export_network_sql(&net, ws_id, ws_id, 1, dialect);
+            format!(
+                "{{\"ok\":true,\"report\":{}}}",
+                sql_export_report_to_json(&rep)
+            )
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1545,6 +1585,19 @@ mod tests {
         assert!(
             mcp_blk.contains("MACHINE_CANNOT_APPROVE_CANON"),
             "mcp_blk: {mcp_blk}"
+        );
+
+        // 10. Stage 14B WASM op: sql_export (SQLite WAL & PostgreSQL)
+        let sql_out = exec_json_str(
+            r#"{
+              "op": "sql_export",
+              "dialect": "sqlite",
+              "ddl": "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account\nBalance(Alice, 99)"
+            }"#,
+        );
+        assert!(
+            sql_out.contains("PRAGMA journal_mode = WAL;"),
+            "sql_out: {sql_out}"
         );
     }
 }

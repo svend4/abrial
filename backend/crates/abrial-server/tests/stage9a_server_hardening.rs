@@ -287,7 +287,24 @@ fn diskstore_corruption_recovery_and_journal_compaction() {
     )
     .unwrap();
 
-    // Restarting WorkspaceManager MUST NOT crash: `beta` loads intact and `alpha` recovers from rev-1!
+    // Tier 1 (Stage 14B WAL recovery): with intact SHA-256 `wal.jsonl`, rev #2 survives with zero data loss!
+    let mgr_wal = WorkspaceManager::with_persistence(false, None, Some(data_dir.clone()))
+        .expect("startup must recover from WAL");
+    assert!(mgr_wal.workspaces.contains_key("beta"));
+    let alpha_wal = mgr_wal
+        .workspaces
+        .get("alpha")
+        .expect("alpha should recover from WAL");
+    assert_eq!(alpha_wal.revision, 2);
+    assert!(alpha_wal
+        .network
+        .find_item(alpha_wal.network.class_id("Thing").unwrap(), "A2")
+        .is_some());
+
+    // Tier 2 (Revision fallback): when `wal.jsonl` AND `snapshot.ab` AND `rev-2.ab` are ALL corrupted,
+    // startup still isolates corruption and falls back cleanly to rev #1 (`A1`).
+    fs::write(data_dir.join("alpha").join("snapshot.ab"), ":::BROKEN:::").unwrap();
+    fs::write(data_dir.join("alpha").join("wal.jsonl"), ":::BROKEN_WAL:::").unwrap();
     let mgr2 = WorkspaceManager::with_persistence(false, None, Some(data_dir.clone()))
         .expect("startup must isolate corruption");
     assert!(mgr2.workspaces.contains_key("beta"));

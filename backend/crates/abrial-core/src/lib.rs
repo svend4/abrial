@@ -25,6 +25,7 @@ pub mod provenance;
 pub mod rules;
 pub mod schema;
 pub mod sha256;
+pub mod sql_export;
 pub mod storage;
 pub mod temporal;
 pub mod trust;
@@ -101,6 +102,9 @@ pub use schema::{
     ObjectRecord, RuleDef,
 };
 pub use sha256::{sha256_bytes, sha256_hex};
+pub use sql_export::{
+    export_network_sql, sql_export_report_to_json, sql_quote, SqlDialect, SqlExportReport,
+};
 pub use storage::{AspectInput, Network, NetworkStats};
 pub use temporal::{
     LtlFormula, LtlReport, LtlStepEval, PastNotPresentReport, SweepReport, TemporalMeta,

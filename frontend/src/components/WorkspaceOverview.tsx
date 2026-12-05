@@ -13,6 +13,8 @@ import {
   MergeReport,
   MergeStrategy,
   SchemaKind,
+  SqlExportReport,
+  StorageStatusReport,
   TestSuiteReport,
   TxTraceEvent,
   WorkspaceDetail,
@@ -25,7 +27,7 @@ interface WorkspaceOverviewProps {
   onWorkspaceMutated: () => void;
 }
 
-type SchemaTab = 'classes' | 'links' | 'logic' | 'history';
+type SchemaTab = 'classes' | 'links' | 'logic' | 'history' | 'storage';
 
 const SAMPLE_DDL_SNIPPETS: Array<{ label: string; code: string }> = [
   {
@@ -138,6 +140,16 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
 
   // Stage 9C: DB-stored CUSTOM_PRIMITIVE plugins & UKIF v1.0 interchange
   const [customPrims, setCustomPrims] = useState<CustomPrimitiveDef[]>([]);
+
+  // Stage 14B: Crash-Safe WAL Storage, SQL Export & Signed Backups
+  const [storageStatus, setStorageStatus] = useState<StorageStatusReport | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [storageMsg, setStorageMsg] = useState<string | null>(null);
+  const [storageErr, setStorageErr] = useState<string | null>(null);
+  const [sqlPreview, setSqlPreview] = useState<SqlExportReport | null>(null);
+  const [backupSignerId, setBackupSignerId] = useState('');
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [restoreJsonInput, setRestoreJsonInput] = useState('');
   const [primName, setPrimName] = useState('');
   const [primInputs, setPrimInputs] = useState('X:INT');
   const [primOutput, setPrimOutput] = useState('Y:INT');
@@ -168,13 +180,17 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
   const loadHistoryAndRevisions = useCallback(async () => {
     if (!kbId) return;
     try {
-      const [h, revResp, brResp, primResp] = await Promise.all([
+      const [h, revResp, brResp, primResp, stResp] = await Promise.all([
         abrialApi.getHistory(kbId, 100),
         abrialApi.listRevisions(kbId).catch(() => null),
         abrialApi.listBranches(kbId).catch(() => null),
         abrialApi.listPrimitives(kbId).catch(() => null),
+        abrialApi.getStorageStatus(kbId).catch(() => null),
       ]);
       setHistory(h);
+      if (stResp && typeof stResp.backend === 'string') {
+        setStorageStatus(stResp);
+      }
       if (primResp && Array.isArray(primResp.custom)) {
         setCustomPrims(primResp.custom);
       }
@@ -754,8 +770,17 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
             >
               History ({history?.total ?? 0})
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'storage'}
+              className={activeTab === 'storage' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('storage')}
+            >
+              Storage &amp; WAL
+            </button>
           </div>
-          {activeTab !== 'history' && (
+          {activeTab !== 'history' && activeTab !== 'storage' && (
             <label className="checkbox-label">
               <input
                 type="checkbox"
@@ -1143,6 +1168,265 @@ const WorkspaceOverview: React.FC<WorkspaceOverviewProps> = ({
                   </tbody>
                 </table>
               )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'storage' && (
+          <div style={{ display: 'grid', gap: '14px', paddingTop: '10px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <div>
+                <h4 style={{ margin: 0 }}>Crash-Safe SHA-256 WAL, SQLite/PostgreSQL Export &amp; Signed Backups (Stage 14B)</h4>
+                <p className="hint-inline" style={{ margin: '2px 0 0' }}>
+                  Журнал упреждающей записи <code>wal.jsonl</code> с SHA-256 цепочкой и авто-восстановлением после обрыва питания.
+                </p>
+              </div>
+              <div className="pill-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={storageBusy}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    try {
+                      const s = await abrialApi.getStorageStatus(kbId);
+                      setStorageStatus(s);
+                    } catch (err) {
+                      setStorageErr(err instanceof Error ? err.message : 'Failed to load WAL status');
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  Обновить WAL
+                </button>
+                <button
+                  type="button"
+                  disabled={storageBusy}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    setStorageMsg(null);
+                    try {
+                      const res = await abrialApi.checkpointStorage(kbId, detail.revision);
+                      setStorageStatus(res.status);
+                      setStorageMsg(
+                        `WAL Checkpoint выполнен: LSN #${res.checkpoint.last_checkpoint_lsn}, rev #${res.checkpoint.last_checkpoint_rev}, активных WAL-фреймов: ${res.status.wal_frames}.`,
+                      );
+                    } catch (err) {
+                      setStorageErr(err instanceof Error ? err.message : 'Checkpoint failed');
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  WAL Checkpoint
+                </button>
+              </div>
+            </div>
+
+            {storageMsg && (
+              <div className="success-box inline-alert" role="status">
+                {storageMsg}
+              </div>
+            )}
+            {storageErr && (
+              <div className="error-box inline-alert" role="alert">
+                {storageErr}
+              </div>
+            )}
+
+            {storageStatus && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                  gap: '8px',
+                }}
+              >
+                <div className="stat-card">
+                  <span className="stat-label">Backend</span>
+                  <strong>{storageStatus.backend}</strong>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">WAL Frames / LSN</span>
+                  <strong>
+                    {storageStatus.wal_frames} / #{storageStatus.last_lsn}
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Last Checkpoint</span>
+                  <strong>
+                    LSN #{storageStatus.last_checkpoint_lsn} (rev #{storageStatus.last_checkpoint_rev})
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">WAL Chain Integrity</span>
+                  <strong style={{ color: storageStatus.chain_valid ? '#15803d' : '#dc2626' }}>
+                    {storageStatus.chain_valid ? '✓ VALID' : `✗ ${storageStatus.corrupt_frames} CORRUPT`}
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Disk / WAL Bytes</span>
+                  <strong>
+                    {storageStatus.storage_bytes} B / {storageStatus.wal_bytes} B
+                  </strong>
+                </div>
+              </div>
+            )}
+
+            {/* SQLite WAL & PostgreSQL SQL Export */}
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <strong>SQL-экспорт:</strong>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={storageBusy}
+                onClick={async () => {
+                  setStorageBusy(true);
+                  setStorageErr(null);
+                  try {
+                    const rep = await abrialApi.exportSqlJson(kbId, 'sqlite');
+                    setSqlPreview(rep);
+                    setStorageMsg(
+                      `Сгенерирован SQLite WAL дамп (${rep.facts_rows} фактов, sha256=${rep.sql_sha256.slice(0, 12)}…).`,
+                    );
+                  } catch (err) {
+                    setStorageErr(err instanceof Error ? err.message : 'SQLite export failed');
+                  } finally {
+                    setStorageBusy(false);
+                  }
+                }}
+              >
+                Сгенерировать SQLite WAL (.sql)
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={storageBusy}
+                onClick={async () => {
+                  setStorageBusy(true);
+                  setStorageErr(null);
+                  try {
+                    const rep = await abrialApi.exportSqlJson(kbId, 'postgres');
+                    setSqlPreview(rep);
+                    setStorageMsg(
+                      `Сгенерирован PostgreSQL дамп (${rep.facts_rows} фактов, sha256=${rep.sql_sha256.slice(0, 12)}…).`,
+                    );
+                  } catch (err) {
+                    setStorageErr(err instanceof Error ? err.message : 'PostgreSQL export failed');
+                  } finally {
+                    setStorageBusy(false);
+                  }
+                }}
+              >
+                Сгенерировать PostgreSQL (.sql)
+              </button>
+              <a href={abrialApi.exportSqlUrl(kbId, 'sqlite')} download>
+                Скачать sqlite.sql
+              </a>
+              <a href={abrialApi.exportSqlUrl(kbId, 'postgres')} download>
+                Скачать postgres.sql
+              </a>
+            </div>
+
+            {sqlPreview && (
+              <pre
+                style={{
+                  margin: 0,
+                  padding: '10px',
+                  maxHeight: '220px',
+                  overflow: 'auto',
+                  fontSize: '0.78rem',
+                  background: '#0f172a',
+                  color: '#93c5fd',
+                  borderRadius: '8px',
+                }}
+              >
+                {sqlPreview.sql}
+              </pre>
+            )}
+
+            {/* Cryptographically Verified Backup & Restore */}
+            <div style={{ display: 'grid', gap: '8px', borderTop: '1px solid rgba(148,163,184,0.3)', paddingTop: '10px' }}>
+              <strong>Крипто-бэкап и восстановление (<code>abrial-backup-v1</code> · SHA-256 + Ed25519)</strong>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <input
+                  aria-label="Backup signer ID"
+                  type="text"
+                  placeholder="Signer ID (опц., напр. ops_lead)"
+                  value={backupSignerId}
+                  onChange={(e) => setBackupSignerId(e.target.value)}
+                />
+                <input
+                  aria-label="Backup signing passphrase"
+                  type="password"
+                  placeholder="Ed25519 passphrase (опц.)"
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                />
+                <button
+                  type="button"
+                  disabled={storageBusy}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    setStorageMsg(null);
+                    try {
+                      const bundle = await abrialApi.createStorageBackup(kbId, {
+                        signer_id: backupSignerId.trim() || undefined,
+                        signing_passphrase: backupPassphrase.trim() || undefined,
+                      });
+                      const raw = JSON.stringify(bundle, null, 2);
+                      setRestoreJsonInput(raw);
+                      setStorageMsg(
+                        `Создан бэкап abrial-backup-v1 (sha256=${bundle.bundle_sha256.slice(0, 16)}…${bundle.signature_hex ? ', Ed25519 подписан' : ''}).`,
+                      );
+                    } catch (err) {
+                      setStorageErr(err instanceof Error ? err.message : 'Backup export failed');
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  Создать крипто-бэкап
+                </button>
+              </div>
+              <textarea
+                aria-label="Backup bundle JSON for restore"
+                rows={4}
+                value={restoreJsonInput}
+                onChange={(e) => setRestoreJsonInput(e.target.value)}
+                placeholder='Вставьте JSON abrial-backup-v1 для проверки SHA-256/Ed25519 и восстановления...'
+                style={{ fontFamily: 'ui-monospace, monospace', fontSize: '0.78rem' }}
+              />
+              <div>
+                <button
+                  type="button"
+                  disabled={storageBusy || !restoreJsonInput.trim()}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    setStorageMsg(null);
+                    try {
+                      const parsed = JSON.parse(restoreJsonInput) as unknown;
+                      const res = await abrialApi.restoreStorageBackup(kbId, parsed, detail.revision);
+                      setStorageStatus(res.status);
+                      setStorageMsg(
+                        `Восстановлено из проверенного бэкапа (rev #${res.revision}, sha256=${res.verified_sha256.slice(0, 12)}…, ed25519=${res.ed25519_verified}).`,
+                      );
+                      onWorkspaceMutated();
+                    } catch (err) {
+                      setStorageErr(err instanceof Error ? err.message : 'Restore backup failed');
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  Проверить и восстановить из Backup
+                </button>
+              </div>
             </div>
           </div>
         )}

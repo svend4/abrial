@@ -544,6 +544,23 @@ fn handle_api_v1(
             crate::stage14a::handle_dialog4_distill_llm(req, id, state)
         }
 
+        // Stage 14B: Crash-Safe WAL Storage, Checkpointing, SQLite/PostgreSQL Export & Signed Backups
+        ("GET", ["kb", id, "storage", "status"]) => {
+            crate::stage14b::handle_storage_status(id, state)
+        }
+        ("POST", ["kb", id, "storage", "checkpoint"]) => {
+            crate::stage14b::handle_storage_checkpoint(req, id, state)
+        }
+        ("GET", ["kb", id, "storage", "export-sql"]) => {
+            crate::stage14b::handle_export_sql(req, id, state)
+        }
+        ("POST", ["kb", id, "storage", "backup"]) => {
+            crate::stage14b::handle_create_backup(req, id, state)
+        }
+        ("POST", ["kb", id, "storage", "restore-backup"]) => {
+            crate::stage14b::handle_restore_backup(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

@@ -610,3 +610,49 @@ fn cli_stage14a_mcp_stdio_session() {
 
     let _ = std::fs::remove_file(&tmp_ab);
 }
+
+#[test]
+fn cli_stage14b_export_sql_sqlite_and_postgres() {
+    let tmp_ab = std::env::temp_dir().join(format!("abrial_s14b_{}.ab", std::process::id()));
+    let tmp_sql = std::env::temp_dir().join(format!("abrial_s14b_{}.sql", std::process::id()));
+    std::fs::write(
+        &tmp_ab,
+        "Account:CLASS()\nBalance:LINK(A:&Account, V:[INT])\nAlice:Account\nBalance(Alice, 120)\n",
+    )
+    .unwrap();
+
+    let out_sq = Command::new(abrial_bin())
+        .args([
+            "export-sql",
+            tmp_ab.to_str().unwrap(),
+            "--dialect=sqlite",
+            &format!("--out={}", tmp_sql.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_sq.status.success(),
+        "export-sql sqlite stderr: {}",
+        String::from_utf8_lossy(&out_sq.stderr)
+    );
+    let sq = std::fs::read_to_string(&tmp_sql).unwrap();
+    assert!(sq.contains("PRAGMA journal_mode = WAL;"));
+    assert!(sq.contains("Balance"));
+
+    let out_pg = Command::new(abrial_bin())
+        .args([
+            "export-sql",
+            tmp_ab.to_str().unwrap(),
+            "--dialect=postgres",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_pg.status.success());
+    let pg_stdout = String::from_utf8(out_pg.stdout).unwrap();
+    assert!(pg_stdout.contains("\"dialect\":\"postgres\""));
+    assert!(pg_stdout.contains("JSONB"));
+
+    let _ = std::fs::remove_file(&tmp_ab);
+    let _ = std::fs::remove_file(&tmp_sql);
+}

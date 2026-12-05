@@ -1981,6 +1981,60 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 14B: Crash-Safe WAL Storage, Checkpointing, SQLite/PostgreSQL Export & Signed Backups
+  getStorageStatus(kbId: string): Promise<StorageStatusReport> {
+    return requestJson<StorageStatusReport>(`/kb/${encodeId(kbId)}/storage/status`);
+  },
+
+  checkpointStorage(
+    kbId: string,
+    expectedRevision?: number,
+  ): Promise<{ ok: boolean; checkpoint: CheckpointMeta; status: StorageStatusReport }> {
+    return requestJson(`/kb/${encodeId(kbId)}/storage/checkpoint`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: '{}',
+    });
+  },
+
+  exportSqlUrl(kbId: string, dialect: 'sqlite' | 'postgres' = 'sqlite'): string {
+    return `${API_BASE}/kb/${encodeId(kbId)}/storage/export-sql?dialect=${dialect}`;
+  },
+
+  exportSqlJson(kbId: string, dialect: 'sqlite' | 'postgres' = 'sqlite'): Promise<SqlExportReport> {
+    return requestJson<SqlExportReport>(
+      `/kb/${encodeId(kbId)}/storage/export-sql?dialect=${dialect}&format=json`,
+    );
+  },
+
+  createStorageBackup(
+    kbId: string,
+    payload: { signer_id?: string; signing_passphrase?: string; signing_seed_hex?: string } = {},
+  ): Promise<WorkspaceBackupBundle> {
+    return requestJson<WorkspaceBackupBundle>(`/kb/${encodeId(kbId)}/storage/backup`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  restoreStorageBackup(
+    kbId: string,
+    bundle: unknown,
+    expectedRevision?: number,
+  ): Promise<{
+    ok: boolean;
+    revision: number;
+    verified_sha256: string;
+    ed25519_verified: boolean;
+    status: StorageStatusReport;
+  }> {
+    return requestJson(`/kb/${encodeId(kbId)}/storage/restore-backup`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify({ bundle }),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -2987,4 +3041,69 @@ export interface LlmDistillResponse {
   planted_cells: DraftCell[];
   warnings: string[];
   dialog4: Dialog4State;
+}
+
+// =============================================================================
+// Stage 14B: Crash-Safe WAL Storage, SQL Export & Signed Backups Types
+// =============================================================================
+
+export interface StorageStatusReport {
+  workspace_id: string;
+  backend: string;
+  persistent: boolean;
+  revision: number;
+  wal_frames: number;
+  wal_bytes: number;
+  last_lsn: number;
+  last_checkpoint_lsn: number;
+  last_checkpoint_rev: number;
+  last_checkpoint_ts: number;
+  chain_valid: boolean;
+  corrupt_frames: number;
+  torn_tail_bytes: number;
+  total_revisions_saved: number;
+  snapshot_sha256: string;
+  storage_bytes: number;
+}
+
+export interface CheckpointMeta {
+  version: number;
+  last_checkpoint_lsn: number;
+  last_checkpoint_rev: number;
+  last_checkpoint_ts: number;
+  head_frame_hash: string;
+  snapshot_sha256: string;
+}
+
+export interface SqlExportReport {
+  dialect: 'sqlite' | 'postgres' | string;
+  workspace_id: string;
+  revision: number;
+  classes_rows: number;
+  links_rows: number;
+  objects_rows: number;
+  facts_rows: number;
+  rules_rows: number;
+  trust_events_rows: number;
+  dialog4_cells_rows: number;
+  sql_sha256: string;
+  sql: string;
+}
+
+export interface WorkspaceBackupBundle {
+  format: 'abrial-backup-v1';
+  workspace_id: string;
+  workspace_name: string;
+  preset: string;
+  strict_v16: boolean;
+  revision: number;
+  exported_at: number;
+  bundle_sha256: string;
+  signer_id: string | null;
+  signer_pubkey_hex: string | null;
+  signature_hex: string | null;
+  canonical_ddl: string;
+  trust: Record<string, unknown>;
+  dialog4: Dialog4State;
+  journal: unknown[];
 }

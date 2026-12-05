@@ -3,6 +3,9 @@ use crate::persistence::{
     PersistedBranchesFile, WorkspaceMeta, JOURNAL_COMPACT_THRESHOLD, MAX_JOURNAL_ENTRIES,
     MAX_SAVED_REVISIONS,
 };
+use crate::wal_storage::{
+    CheckpointMeta, StorageBackend, StorageStatusReport, WorkspaceBackupBundle,
+};
 use abrial_core::{
     export_ddl, load_ddl, three_way_merge, AbrialError, AbrialResult, CrdtReplica, MergeReport,
     MergeStrategy, Network, NucleoConfig,
@@ -334,33 +337,81 @@ impl WorkspaceManager {
                     });
 
                     let loaded = match primary_load {
-                        Ok(v) => Some(v),
+                        Ok((mut net, mut ddl, mut effective_rev)) => {
+                            // Stage 14B WAL crash recovery: replay any valid fsync'd WAL frame newer than snapshot.ab.
+                            if let Ok(Some(wal_frame)) =
+                                disk.latest_wal_recovery_frame(&meta.id, effective_rev)
+                            {
+                                let replay_attempt = (|| -> AbrialResult<Network> {
+                                    let mut n = Network::with_config(config)?;
+                                    if !wal_frame.ddl.trim().is_empty() {
+                                        load_ddl(&mut n, &wal_frame.ddl, false)?;
+                                    }
+                                    Ok(n)
+                                })();
+                                if let Ok(replayed) = replay_attempt {
+                                    eprintln!(
+                                        "info: recovered workspace '{}' forward via WAL LSN={} (rev #{} -> #{})",
+                                        meta.id, wal_frame.lsn, effective_rev, wal_frame.revision
+                                    );
+                                    net = replayed;
+                                    ddl = wal_frame.ddl;
+                                    effective_rev = wal_frame.revision;
+                                    let _ = disk.save_snapshot(&meta.id, &ddl);
+                                }
+                            }
+                            Some((net, ddl, effective_rev))
+                        }
                         Err(primary_err) => {
                             eprintln!(
-                                "warning: failed to load primary snapshot for workspace '{}': {primary_err}; attempting revision fallback",
+                                "warning: failed to load primary snapshot for workspace '{}': {primary_err}; attempting WAL & revision fallback",
                                 meta.id
                             );
                             let mut recovered = None;
-                            for (&rev, snap_ddl) in revision_snapshots.iter().rev() {
-                                let attempt = (|| -> AbrialResult<Network> {
-                                    let mut net = Network::with_config(config)?;
-                                    if !snap_ddl.trim().is_empty() {
-                                        load_ddl(&mut net, snap_ddl, false)?;
+                            // 1. Prefer newest valid SHA-256 verified WAL frame first.
+                            if let Ok(wal_scan) = disk.scan_wal(&meta.id) {
+                                for wal_frame in wal_scan.valid_frames.into_iter().rev() {
+                                    let attempt = (|| -> AbrialResult<Network> {
+                                        let mut net = Network::with_config(config)?;
+                                        if !wal_frame.ddl.trim().is_empty() {
+                                            load_ddl(&mut net, &wal_frame.ddl, false)?;
+                                        }
+                                        Ok(net)
+                                    })();
+                                    if let Ok(net) = attempt {
+                                        eprintln!(
+                                            "warning: recovered workspace '{}' from WAL LSN={} (rev #{})",
+                                            meta.id, wal_frame.lsn, wal_frame.revision
+                                        );
+                                        let _ = disk.save_snapshot(&meta.id, &wal_frame.ddl);
+                                        recovered = Some((net, wal_frame.ddl, wal_frame.revision));
+                                        break;
                                     }
-                                    Ok(net)
-                                })();
-                                if let Ok(net) = attempt {
-                                    eprintln!(
-                                        "warning: recovered workspace '{}' from revision #{rev}",
-                                        meta.id
-                                    );
-                                    recovered = Some((net, snap_ddl.clone(), rev));
-                                    break;
+                                }
+                            }
+                            // 2. Fall back to revision snapshots if WAL had no newer frame.
+                            if recovered.is_none() {
+                                for (&rev, snap_ddl) in revision_snapshots.iter().rev() {
+                                    let attempt = (|| -> AbrialResult<Network> {
+                                        let mut net = Network::with_config(config)?;
+                                        if !snap_ddl.trim().is_empty() {
+                                            load_ddl(&mut net, snap_ddl, false)?;
+                                        }
+                                        Ok(net)
+                                    })();
+                                    if let Ok(net) = attempt {
+                                        eprintln!(
+                                            "warning: recovered workspace '{}' from revision #{rev}",
+                                            meta.id
+                                        );
+                                        recovered = Some((net, snap_ddl.clone(), rev));
+                                        break;
+                                    }
                                 }
                             }
                             if recovered.is_none() {
                                 eprintln!(
-                                    "warning: skipping corrupted workspace '{}' (no readable snapshots)",
+                                    "warning: skipping corrupted workspace '{}' (no readable WAL or snapshots)",
                                     meta.id
                                 );
                             }
@@ -1365,6 +1416,17 @@ impl WorkspaceManager {
         let Some(ref disk) = self.store else {
             return Ok(());
         };
+        // Stage 14B Write-Ahead Log: durably fsync SHA-256 WAL frame BEFORE updating snapshot.ab!
+        let wal_op = append_entry
+            .map(|j| j.op.as_str())
+            .or_else(|| compacted_journal.and_then(|c| c.last().map(|j| j.op.as_str())))
+            .unwrap_or("mutation");
+        let wal_summary = append_entry
+            .map(|j| j.summary.as_str())
+            .or_else(|| compacted_journal.and_then(|c| c.last().map(|j| j.summary.as_str())))
+            .unwrap_or("workspace update");
+        disk.append_wal(id, rev, wal_op, wal_summary, ddl)?;
+
         disk.save_snapshot(id, ddl)?;
         disk.save_revision_snapshot(id, rev, ddl)?;
         if let Some(entries) = compacted_journal {
@@ -1374,6 +1436,89 @@ impl WorkspaceManager {
         }
         disk.save_manifest(metas)?;
         Ok(())
+    }
+
+    /// Stage 14B: Returns live WAL, checkpoint, and disk telemetry for workspace `id`.
+    pub fn storage_status(&self, id: &str) -> AbrialResult<StorageStatusReport> {
+        let ws = self
+            .workspaces
+            .get(id)
+            .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+        let live_ddl = export_ddl(&ws.network);
+        if let Some(ref disk) = self.store {
+            disk.storage_status(id, ws.revision, &live_ddl)
+        } else {
+            Ok(StorageStatusReport {
+                workspace_id: id.to_string(),
+                backend: "in_memory".to_string(),
+                persistent: false,
+                revision: ws.revision,
+                wal_frames: 0,
+                wal_bytes: 0,
+                last_lsn: 0,
+                last_checkpoint_lsn: 0,
+                last_checkpoint_rev: 0,
+                last_checkpoint_ts: 0,
+                chain_valid: true,
+                corrupt_frames: 0,
+                torn_tail_bytes: 0,
+                total_revisions_saved: ws.revision_snapshots.len(),
+                snapshot_sha256: abrial_core::sha256_hex(live_ddl.as_bytes()),
+                storage_bytes: live_ddl.len() as u64,
+            })
+        }
+    }
+
+    /// Stage 14B: Forces an immediate atomic WAL checkpoint + snapshot compaction for workspace `id`.
+    pub fn checkpoint_workspace(&self, id: &str) -> AbrialResult<CheckpointMeta> {
+        let ws = self
+            .workspaces
+            .get(id)
+            .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+        let ddl = export_ddl(&ws.network);
+        if let Some(ref disk) = self.store {
+            disk.checkpoint(id, ws.revision, &ddl)
+        } else {
+            Ok(CheckpointMeta {
+                last_checkpoint_lsn: 0,
+                last_checkpoint_rev: ws.revision,
+                last_checkpoint_ts: now_unix_secs(),
+                head_frame_hash: crate::wal_storage::WAL_GENESIS_HASH.to_string(),
+                snapshot_sha256: abrial_core::sha256_hex(ddl.as_bytes()),
+            })
+        }
+    }
+
+    /// Stage 14B: Atomically restores workspace `id` from a cryptographically verified `WorkspaceBackupBundle`.
+    pub fn restore_backup_bundle(
+        &mut self,
+        id: &str,
+        bundle: WorkspaceBackupBundle,
+    ) -> AbrialResult<u64> {
+        let config = NucleoConfig {
+            strict_v16: bundle.strict_v16,
+        };
+        let mut staged = Network::with_config(config)?;
+        if !bundle.canonical_ddl.trim().is_empty() {
+            load_ddl(&mut staged, &bundle.canonical_ddl, false)?;
+        }
+        staged.set_trust_store(bundle.trust);
+        staged.set_dialog4_state(bundle.dialog4);
+        let rev = self.commit_staged_mutation(
+            id,
+            staged,
+            "restore_backup",
+            format!(
+                "Restored verified backup '{}' (rev #{}, sha256={}...)",
+                bundle.workspace_id,
+                bundle.revision,
+                &bundle.bundle_sha256[..12.min(bundle.bundle_sha256.len())]
+            ),
+            1,
+            0,
+        )?;
+        let _ = self.checkpoint_workspace(id);
+        Ok(rev)
     }
 
     fn make_slug_id(&mut self, name: &str) -> String {

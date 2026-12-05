@@ -3081,4 +3081,112 @@ describe('Abrial Frontend UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Проверить MCP tools/list' }));
     expect(await screen.findByText('abrial_dialog4_plant')).toBeInTheDocument();
   });
+
+  it('supports Stage 14B WAL checkpoint, SQLite/PostgreSQL export, and signed backup restore in WorkspaceOverview', async () => {
+    const sampleWalStatus = {
+      workspace_id: 'family',
+      backend: 'wal_disk',
+      persistent: true,
+      revision: 3,
+      wal_frames: 2,
+      wal_bytes: 512,
+      last_lsn: 4,
+      last_checkpoint_lsn: 2,
+      last_checkpoint_rev: 2,
+      last_checkpoint_ts: 1700000000,
+      chain_valid: true,
+      corrupt_frames: 0,
+      torn_tail_bytes: 0,
+      total_revisions_saved: 3,
+      snapshot_sha256: 'a'.repeat(64),
+      storage_bytes: 2048,
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/storage/status')) {
+        return jsonResponse(sampleWalStatus);
+      }
+      if (url.includes('/storage/checkpoint') && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          checkpoint: {
+            version: 1,
+            last_checkpoint_lsn: 4,
+            last_checkpoint_rev: 3,
+            last_checkpoint_ts: 1700000100,
+            head_frame_hash: 'b'.repeat(64),
+            snapshot_sha256: 'a'.repeat(64),
+          },
+          status: { ...sampleWalStatus, wal_frames: 0, last_checkpoint_lsn: 4 },
+        });
+      }
+      if (url.includes('/storage/export-sql')) {
+        return jsonResponse({
+          dialect: 'sqlite',
+          workspace_id: 'family',
+          revision: 3,
+          classes_rows: 2,
+          links_rows: 3,
+          objects_rows: 7,
+          facts_rows: 7,
+          rules_rows: 0,
+          trust_events_rows: 0,
+          dialog4_cells_rows: 0,
+          sql_sha256: 'c'.repeat(64),
+          sql: 'PRAGMA journal_mode = WAL;\nBEGIN TRANSACTION;\nCOMMIT;\n',
+        });
+      }
+      if (url.includes('/storage/backup') && method === 'POST') {
+        return jsonResponse({
+          format: 'abrial-backup-v1',
+          workspace_id: 'family',
+          workspace_name: 'Family',
+          preset: 'family',
+          strict_v16: false,
+          revision: 3,
+          exported_at: 1700000200,
+          bundle_sha256: 'd'.repeat(64),
+          signer_id: 'ops_lead',
+          signer_pubkey_hex: 'e'.repeat(64),
+          signature_hex: 'f'.repeat(128),
+          canonical_ddl: 'A:CLASS()\n',
+          trust: {},
+          dialog4: { version: 1, rows: [], cols: [], avg_score_10: 0, next_msg_seq: 0, next_cell_seq: 0, next_action_seq: 0, stream: [], cells: [], actions: [] },
+          journal: [],
+        });
+      }
+      if (url.includes('/storage/restore-backup') && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          revision: 4,
+          verified_sha256: 'd'.repeat(64),
+          ed25519_verified: true,
+          status: { ...sampleWalStatus, revision: 4, wal_frames: 0 },
+        });
+      }
+      if (url.includes('/history')) {
+        return jsonResponse({ id: 'family', revision: 3, can_undo: false, can_redo: false, undo_label: null, redo_label: null, total: 0, entries: [] });
+      }
+      return jsonResponse({ ...sampleWorkspaceDetail, revision: 3 });
+    });
+
+    render(<WorkspaceOverview kbId="family" onWorkspaceMutated={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'Storage & WAL' }));
+    expect(await screen.findByText('wal_disk')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'WAL Checkpoint' }));
+    expect(await screen.findByText(/WAL Checkpoint выполнен: LSN #4/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Сгенерировать SQLite WAL (.sql)' }));
+    expect(await screen.findByText(/PRAGMA journal_mode = WAL;/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Создать крипто-бэкап' }));
+    expect(await screen.findByText(/Ed25519 подписан/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Проверить и восстановить из Backup' }));
+    expect(await screen.findByText(/Восстановлено из проверенного бэкапа \(rev #4/)).toBeInTheDocument();
+  });
 });

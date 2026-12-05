@@ -35,8 +35,25 @@ services:
     networks:
       - abrial_network
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: abrial_postgres
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: "${ABRIAL_PG_DB:-abrial}"
+      POSTGRES_USER: "${ABRIAL_PG_USER:-abrial}"
+      POSTGRES_PASSWORD: "${ABRIAL_PG_PASSWORD:-abrial_dev}"
+    ports:
+      - "${ABRIAL_PG_PORT:-5432}:5432"
+    volumes:
+      - abrial_pg_data:/var/lib/postgresql/data
+      - ./backend/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    networks:
+      - abrial_network
+
 volumes:
   abrial_data:
+  abrial_pg_data:
 
 networks:
   abrial_network:

@@ -355,6 +355,21 @@ impl DiskStore {
         Ok(self.root.join(kb_id))
     }
 
+    pub(crate) fn workspace_dir_checked(&self, kb_id: &str) -> AbrialResult<PathBuf> {
+        self.safe_workspace_dir(kb_id)
+    }
+
+    pub(crate) fn atomic_write_workspace_file(
+        &self,
+        kb_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> AbrialResult<()> {
+        let dir = self.safe_workspace_dir(kb_id)?;
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(filename), bytes)
+    }
+
     pub fn load_manifest(&self) -> AbrialResult<Vec<WorkspaceMeta>> {
         let path = self.manifest_path();
         if !path.is_file() {
