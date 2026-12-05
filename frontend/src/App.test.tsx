@@ -3486,4 +3486,102 @@ describe('Abrial Frontend UI', () => {
     expect(await screen.findByText(/Загружено в KB \(rev #7\)/)).toBeInTheDocument();
     expect(onMutated).toHaveBeenCalled();
   });
+
+  it('supports Stage 16 4-Stage Pipeline Macro presets, execution timeline, and Abris macro report', async () => {
+    const samplePreset = {
+      format: 'abrial-pipeline-v1',
+      pipeline_id: 'ecom-4stage-rest-kafka',
+      title: 'E-com REST -> Kafka 4-Stage Pipeline',
+      description: 'Full 4-stage pipeline demo',
+      domain: 'code_reverse_engineering',
+      tags: ['4-stage', 'macro'],
+      files: [],
+      steps: [
+        { id: 's1', stage_label: 'Стадия 1 · grep-ast', title: 'Scope-Grep', op: 'code_grep_scope', params: {} },
+        { id: 's5', stage_label: 'Стадия 5 · Abris Macro', title: 'Abris Report', op: 'eval_abris_macro', params: {} },
+      ],
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/cartridges/catalog')) {
+        return jsonResponse({ count: 4, cartridges: [] });
+      }
+      if (url.includes('/pipelines/presets')) {
+        return jsonResponse({ count: 1, pipelines: [samplePreset] });
+      }
+      if (url.includes('/pipeline/run') && method === 'POST') {
+        return jsonResponse({
+          revision: 9,
+          dry_run: false,
+          report: {
+            pipeline_id: 'ecom-4stage-rest-kafka',
+            title: 'E-com REST -> Kafka 4-Stage Pipeline',
+            domain: 'code_reverse_engineering',
+            dry_run: false,
+            all_ok: true,
+            steps_total: 2,
+            steps_ok: 2,
+            steps_warn: 0,
+            steps_error: 0,
+            mutated_kb: true,
+            recommended_matrix_row_class: 'CodeService',
+            recommended_matrix_col_class: 'CodeKafkaTopic',
+            report_sha256: 'e'.repeat(64),
+            macro_output: '=== Abris 1 Macro Report: OrdersController -> Topic_orders_created ===',
+            compiled_markdown: '# Report\n',
+            compiled_html: '<!doctype html><html></html>',
+            steps: [
+              {
+                id: 's1',
+                stage_label: 'Стадия 1 · grep-ast',
+                title: 'Scope-Grep',
+                op: 'code_grep_scope',
+                status: 'ok',
+                summary: 'Found 2 comment FPs',
+                mutated_kb: false,
+                metrics: { comment_fp_hits: '2' },
+                output: {},
+                preview_text: '13 █ @PostMapping("/api/v1/orders")',
+              },
+              {
+                id: 's5',
+                stage_label: 'Стадия 5 · Abris Macro',
+                title: 'Abris Report',
+                op: 'eval_abris_macro',
+                status: 'ok',
+                summary: 'Rendered Abris macro report',
+                mutated_kb: true,
+                metrics: { macro_name: 'Ecom4StageAuditDoc' },
+                output: {},
+                preview_text: '=== Abris 1 Macro Report: OrdersController -> Topic_orders_created ===',
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const onMutated = vi.fn();
+    render(
+      <CartridgeIngestWorkbench
+        kbId="spec-matrix-pilot"
+        workspaceName="Spec Matrix"
+        revision={8}
+        onWorkspaceMutated={onMutated}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Pipeline Macro/ }));
+    expect(await screen.findByText('E-com REST -> Kafka 4-Stage Pipeline')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Запустить в KB' }));
+    expect(await screen.findByText(/Итог конвейера:/)).toBeInTheDocument();
+    expect(
+      (await screen.findAllByText(/Abris 1 Macro Report: OrdersController/)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(onMutated).toHaveBeenCalled();
+  });
 });

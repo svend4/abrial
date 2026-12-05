@@ -14,6 +14,7 @@ pub mod stage14a;
 pub mod stage14b;
 pub mod stage14c;
 pub mod stage15;
+pub mod stage16;
 pub mod stage9d;
 pub mod state;
 pub mod wal_storage;

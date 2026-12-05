@@ -7,6 +7,7 @@ import {
   DomainCartridgePack,
 } from '../api/client';
 import CodeScanPanel from './CodeScanPanel';
+import PipelineMacroPanel from './PipelineMacroPanel';
 
 interface CartridgeIngestWorkbenchProps {
   kbId: string;
@@ -55,7 +56,9 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
   refreshKey = 0,
   onWorkspaceMutated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'ingest' | 'codescan' | 'cartridges'>('ingest');
+  const [activeTab, setActiveTab] = useState<'ingest' | 'codescan' | 'pipeline' | 'cartridges'>(
+    'ingest',
+  );
 
   // --- Sub-tab 1: Document Ingest state ---
   const [filename, setFilename] = useState('architecture_spec.md');
@@ -316,6 +319,15 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
             onClick={() => setActiveTab('codescan')}
           >
             Code Scan (Grep → Structural)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'pipeline'}
+            className={activeTab === 'pipeline' ? '' : 'btn-secondary'}
+            onClick={() => setActiveTab('pipeline')}
+          >
+            Pipeline Macro (4 Stages)
           </button>
           <button
             type="button"
@@ -625,6 +637,14 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
 
       {activeTab === 'codescan' && (
         <CodeScanPanel
+          kbId={kbId}
+          revision={revision}
+          onWorkspaceMutated={onWorkspaceMutated}
+        />
+      )}
+
+      {activeTab === 'pipeline' && (
+        <PipelineMacroPanel
           kbId={kbId}
           revision={revision}
           onWorkspaceMutated={onWorkspaceMutated}

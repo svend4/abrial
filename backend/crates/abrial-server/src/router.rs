@@ -581,6 +581,12 @@ fn handle_api_v1(
             crate::stage15::handle_ingest_code(req, id, state)
         }
 
+        // Stage 16: Executable 4-Stage Pipeline Macro Engine (`abrial-pipeline-v1`)
+        ("GET", ["pipelines", "presets"]) => crate::stage16::handle_pipeline_presets(),
+        ("POST", ["kb", id, "pipeline", "run"]) => {
+            crate::stage16::handle_run_pipeline(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

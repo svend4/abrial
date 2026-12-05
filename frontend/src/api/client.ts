@@ -2142,6 +2142,28 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 16: Executable 4-Stage Pipeline Macro Engine (`abrial-pipeline-v1`)
+  getPipelinePresets(): Promise<PipelinePresetsResponse> {
+    return requestJson<PipelinePresetsResponse>('/pipelines/presets');
+  },
+
+  runPipeline(
+    kbId: string,
+    payload: {
+      pipeline_id?: string;
+      pipeline?: unknown;
+      files?: CodeFileInput[];
+      dry_run?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<PipelineRunResponse> {
+    return requestJson<PipelineRunResponse>(`/kb/${encodeId(kbId)}/pipeline/run`, {
+      method: 'POST',
+      headers: payload.dry_run ? {} : revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -3415,4 +3437,71 @@ export interface CodeScanIngestResponse {
   revision: number;
   report: CodeScanIngestReport;
   dialog4: Dialog4State;
+}
+
+// =============================================================================
+// Stage 16: Executable 4-Stage Pipeline Macro Engine Types
+// =============================================================================
+
+export interface PipelineStepSpec {
+  id: string;
+  stage_label: string;
+  title: string;
+  op: string;
+  params: Record<string, unknown>;
+}
+
+export interface PipelineSpec {
+  format: 'abrial-pipeline-v1';
+  pipeline_id: string;
+  title: string;
+  description: string;
+  domain: string;
+  tags: string[];
+  files: CodeFileInput[];
+  steps: PipelineStepSpec[];
+}
+
+export interface PipelinePresetsResponse {
+  count: number;
+  pipelines: PipelineSpec[];
+}
+
+export interface PipelineStepResult {
+  id: string;
+  stage_label: string;
+  title: string;
+  op: string;
+  status: 'ok' | 'warn' | 'error' | string;
+  summary: string;
+  mutated_kb: boolean;
+  metrics: Record<string, string>;
+  output: unknown;
+  preview_text: string | null;
+}
+
+export interface PipelineRunReport {
+  pipeline_id: string;
+  title: string;
+  domain: string;
+  dry_run: boolean;
+  all_ok: boolean;
+  steps_total: number;
+  steps_ok: number;
+  steps_warn: number;
+  steps_error: number;
+  mutated_kb: boolean;
+  recommended_matrix_row_class: string | null;
+  recommended_matrix_col_class: string | null;
+  report_sha256: string;
+  macro_output: string | null;
+  compiled_markdown: string;
+  compiled_html: string;
+  steps: PipelineStepResult[];
+}
+
+export interface PipelineRunResponse {
+  revision: number;
+  dry_run: boolean;
+  report: PipelineRunReport;
 }

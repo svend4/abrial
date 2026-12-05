@@ -151,7 +151,9 @@ pub fn openapi_spec_json() -> String {
     "/kb/{{id}}/cartridges/install": {{"post": {{"tags": ["Stage 14C: Document Ingest & Domain Cartridges"], "summary": "Verify and install a catalog or custom Domain Cartridge pack with automatic :TEST verification (supports dry_run)", "responses": {{"200": {{"description": "CartridgeInstallReport"}}}}}}}},
     "/code/grep-scope": {{"post": {{"tags": ["Stage 15: Two-Stage Code Reverse-Engineering"], "summary": "Stage 1 wide code search (zero-dep grep-ast) with hierarchical scope tree context and comment false-positive diagnostics", "responses": {{"200": {{"description": "CodeGrepScopeReport"}}}}}}}},
     "/code/structural-match": {{"post": {{"tags": ["Stage 15: Two-Stage Code Reverse-Engineering"], "summary": "Stage 2 comment/string-filtered structural capture (zero-dep ast-grep) extracting REST/Kafka or custom $VAR patterns with macro warnings", "responses": {{"200": {{"description": "StructuralScanReport"}}}}}}}},
-    "/kb/{{id}}/ingest/code": {{"post": {{"tags": ["Stage 15: Two-Stage Code Reverse-Engineering"], "summary": "Stage 3 code-to-KB ingestion into L2 Machine Drafts or extracted_code facts with CodeSourceAnchor drift checks and CodeEventFlow VIRT", "responses": {{"200": {{"description": "CodeScanIngestReport"}}}}}}}}
+    "/kb/{{id}}/ingest/code": {{"post": {{"tags": ["Stage 15: Two-Stage Code Reverse-Engineering"], "summary": "Stage 3 code-to-KB ingestion into L2 Machine Drafts or extracted_code facts with CodeSourceAnchor drift checks and CodeEventFlow VIRT", "responses": {{"200": {{"description": "CodeScanIngestReport"}}}}}}}},
+    "/pipelines/presets": {{"get": {{"tags": ["Stage 16: 4-Stage Pipeline Macro Engine"], "summary": "List built-in executable 4-stage abrial-pipeline-v1 demo scenarios", "responses": {{"200": {{"description": "Pipeline presets catalog"}}}}}}}},
+    "/kb/{{id}}/pipeline/run": {{"post": {{"tags": ["Stage 16: 4-Stage Pipeline Macro Engine"], "summary": "Execute a preset or custom abrial-pipeline-v1 4-stage macro pipeline (supports dry_run and Abris 1 macro report generation)", "responses": {{"200": {{"description": "PipelineRunReport"}}}}}}}}
   }}
 }}"#
     )

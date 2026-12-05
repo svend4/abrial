@@ -416,4 +416,33 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  pipelinePresets() {
+    return this.exec<{
+      ok: boolean;
+      count?: number;
+      pipelines?: Record<string, unknown>[];
+      error?: { code: string; message: string };
+    }>({
+      op: "pipeline_presets",
+    });
+  }
+
+  pipelineRun(payload: {
+    ddl?: string;
+    pipeline_id?: string;
+    pipeline?: unknown;
+    dry_run?: boolean;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      exported_ddl?: string;
+      error?: { code: string; message: string };
+    }>({
+      op: "pipeline_run",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
 }

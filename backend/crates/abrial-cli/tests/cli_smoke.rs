@@ -844,3 +844,45 @@ fn cli_stage15_code_grep_and_scan() {
     let _ = std::fs::remove_file(&kt_file);
     let _ = std::fs::remove_file(&out_ab);
 }
+
+#[test]
+fn cli_stage16_pipeline_list_and_run() {
+    let pid = std::process::id();
+    let out_md = std::env::temp_dir().join(format!("abrial_s16_{pid}.md"));
+    let out_html = std::env::temp_dir().join(format!("abrial_s16_{pid}.html"));
+
+    let lst = Command::new(abrial_bin())
+        .args(["pipeline", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(lst.status.success());
+    let lst_out = String::from_utf8(lst.stdout).unwrap();
+    assert!(lst_out.contains("\"count\":3"));
+    assert!(lst_out.contains("ecom-4stage-rest-kafka"));
+
+    let run = Command::new(abrial_bin())
+        .args([
+            "pipeline",
+            "run",
+            "ecom-4stage-rest-kafka",
+            &format!("--out-md={}", out_md.display()),
+            &format!("--out-html={}", out_html.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "pipeline run stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_out = String::from_utf8(run.stdout).unwrap();
+    assert!(run_out.contains("\"all_ok\":true"), "run_out: {run_out}");
+    let md = std::fs::read_to_string(&out_md).unwrap();
+    assert!(md.contains("E-com 4-Stage Pipeline"));
+    let html = std::fs::read_to_string(&out_html).unwrap();
+    assert!(html.contains("<!doctype html>"));
+
+    let _ = std::fs::remove_file(&out_md);
+    let _ = std::fs::remove_file(&out_html);
+}

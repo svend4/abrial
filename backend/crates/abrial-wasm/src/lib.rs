@@ -34,7 +34,10 @@ use abrial_core::{
     MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
     StructuralMatchOptions,
 };
-use abrial_macro::{eval_template, MacroOptions};
+use abrial_macro::{
+    builtin_pipeline_presets, eval_template, pipeline_run_report_to_json, run_pipeline,
+    MacroOptions, PipelineSpec,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::slice;
 use std::sync::{Mutex, OnceLock};
@@ -1618,6 +1621,55 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("CODE_INGEST_ERROR", &e.to_string()),
             }
         }
+        "pipeline_presets" => {
+            let items: Vec<String> = builtin_pipeline_presets()
+                .iter()
+                .map(PipelineSpec::to_json)
+                .collect();
+            format!(
+                "{{\"ok\":true,\"count\":{},\"pipelines\":[{}]}}",
+                items.len(),
+                items.join(",")
+            )
+        }
+        "pipeline_run" => {
+            let dry_run = req
+                .get("dry_run")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let spec = if let Some(pv) = req.get("pipeline") {
+                match PipelineSpec::parse_json(pv) {
+                    Ok(s) => s,
+                    Err(msg) => return err_json("INVALID_PIPELINE", &msg),
+                }
+            } else if let Some(pid) = req.get("pipeline_id").and_then(JsonValue::as_str) {
+                match builtin_pipeline_presets()
+                    .into_iter()
+                    .find(|p| p.pipeline_id == pid)
+                {
+                    Some(s) => s,
+                    None => {
+                        return err_json("PIPELINE_NOT_FOUND", &format!("Preset '{pid}' not found"))
+                    }
+                }
+            } else {
+                return err_json("MISSING_PIPELINE", "Provide 'pipeline_id' or 'pipeline'");
+            };
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let ts = req
+                .get("timestamp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let rep = run_pipeline(&mut net, &spec, dry_run, ts);
+            format!(
+                "{{\"ok\":true,\"report\":{},\"exported_ddl\":{}}}",
+                pipeline_run_report_to_json(&rep),
+                json_str(&export_ddl(&net))
+            )
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1899,5 +1951,14 @@ mod tests {
         assert!(cs.contains("\"stage2_confirmed_matches\":2"), "cs: {cs}");
         assert!(cs.contains("\"rejected_false_positives\":1"), "cs: {cs}");
         assert!(cs.contains("\"/orders\""), "cs: {cs}");
+
+        // 13. Stage 16 WASM ops: pipeline_presets & pipeline_run
+        let pp = exec_json_str(r#"{"op":"pipeline_presets"}"#);
+        assert!(pp.contains("\"count\":3"), "pp: {pp}");
+        let pr = exec_json_str(
+            r#"{"op":"pipeline_run","pipeline_id":"ecom-4stage-rest-kafka","dry_run":false}"#,
+        );
+        assert!(pr.contains("\"all_ok\":true"), "pr: {pr}");
+        assert!(pr.contains("E-com 4-Stage Pipeline"), "pr: {pr}");
     }
 }

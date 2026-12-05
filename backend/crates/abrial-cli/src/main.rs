@@ -20,6 +20,9 @@ use abrial_core::{
     FactId, IngestMode, LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig,
     ProvenanceLevelsRequest, QueryOptions, SqlDialect, StructuralMatchOptions,
 };
+use abrial_macro::{
+    builtin_pipeline_presets, pipeline_run_report_to_json, run_pipeline, PipelineSpec,
+};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -63,6 +66,10 @@ COMMANDS:
       Stage 1 wide code search (zero-dep grep-ast) with hierarchical scope tree context.
   code scan <path...> [--into=<file.ab>] [--mode=l2|direct] [--pattern=<dsl>] [--inside=any|function|class] [--service=<name>] [--version=v1] [--out=<out.ab>] [--json]
       Stage 2/3 comment-filtered structural capture ($PATH/$HANDLER/$TOPIC) & KB ingestion.
+  pipeline list [--json]
+      List built-in executable 4-stage demo pipeline scenarios (abrial-pipeline-v1).
+  pipeline run <preset_id|file.pipeline.json> [--into=<file.ab>] [--dry-run] [--out-md=<path>] [--out-html=<path>] [--out-ab=<path>] [--json]
+      Run a 4-stage macro pipeline (grep-ast -> ast-grep -> Matrix -> Graph+Drift -> Abris Macro).
   ukif export <file.ab>
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
@@ -393,6 +400,37 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => Err("usage: abrial code <grep|scan> [args]".to_string()),
+            }
+        }
+        "pipeline" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            match rest.first().map(String::as_str) {
+                Some("list") => cmd_pipeline_list(has_flag("--json")),
+                Some("run") => {
+                    if rest.len() != 2 {
+                        Err(
+                            "usage: abrial pipeline run <preset_id|file.pipeline.json> [--into=<file.ab>] [--dry-run] [--out-md=<path>] [--out-html=<path>] [--out-ab=<path>] [--json]"
+                                .to_string(),
+                        )
+                    } else {
+                        cmd_pipeline_run(
+                            config,
+                            &rest[1],
+                            get_flag("--into=").map(PathBuf::from),
+                            has_flag("--dry-run"),
+                            get_flag("--out-md=").map(PathBuf::from),
+                            get_flag("--out-html=").map(PathBuf::from),
+                            get_flag("--out-ab=").map(PathBuf::from),
+                            has_flag("--json"),
+                        )
+                    }
+                }
+                _ => Err("usage: abrial pipeline <list|run> [args]".to_string()),
             }
         }
         "matrix" => {
@@ -2023,6 +2061,104 @@ fn cmd_code_scan(
             rep.asserted_facts_count,
             rep.changed_anchors.len()
         );
+    }
+    Ok(())
+}
+
+fn cmd_pipeline_list(json: bool) -> Result<(), String> {
+    let presets = builtin_pipeline_presets();
+    if json {
+        let items: Vec<String> = presets.iter().map(PipelineSpec::to_json).collect();
+        println!(
+            "{{\"count\":{},\"pipelines\":[{}]}}",
+            items.len(),
+            items.join(",")
+        );
+    } else {
+        println!(
+            "=== Built-in 4-Stage Pipeline Macros ({}) ===",
+            presets.len()
+        );
+        for p in &presets {
+            println!(
+                "  - {} ({} steps, domain={}): {}",
+                p.pipeline_id,
+                p.steps.len(),
+                p.domain,
+                p.title
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_pipeline_run(
+    config: NucleoConfig,
+    target: &str,
+    into_ab: Option<PathBuf>,
+    dry_run: bool,
+    out_md: Option<PathBuf>,
+    out_html: Option<PathBuf>,
+    out_ab: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let spec = if let Some(preset) = builtin_pipeline_presets()
+        .into_iter()
+        .find(|p| p.pipeline_id == target)
+    {
+        preset
+    } else {
+        let raw = fs::read_to_string(target)
+            .map_err(|e| format!("failed to read pipeline '{target}': {e}"))?;
+        let val = parse_json(&raw).map_err(|e| format!("invalid pipeline JSON: {e}"))?;
+        PipelineSpec::parse_json(&val)?
+    };
+    let mut net = match into_ab {
+        Some(ref path) => load_file_into_network(config, path, false)?.0,
+        None => Network::with_config(config).map_err(|e| e.to_string())?,
+    };
+    let rep = run_pipeline(&mut net, &spec, dry_run, 0);
+    if let Some(p) = out_md {
+        fs::write(&p, &rep.compiled_markdown)
+            .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+    }
+    if let Some(p) = out_html {
+        fs::write(&p, &rep.compiled_html)
+            .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+    }
+    if let Some(p) = out_ab {
+        fs::write(&p, export_ddl(&net))
+            .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+    }
+    if json {
+        println!("{}", pipeline_run_report_to_json(&rep));
+    } else {
+        println!(
+            "=== Pipeline '{}' ({}) — {}/{} ok, {} warn, {} err, sha256={} ===",
+            rep.pipeline_id,
+            if rep.dry_run { "dry-run" } else { "applied" },
+            rep.steps_ok,
+            rep.steps_total,
+            rep.steps_warn,
+            rep.steps_error,
+            &rep.report_sha256[..16]
+        );
+        for s in &rep.steps {
+            println!(
+                "  [{} | {}] {} -> {}",
+                s.status.to_uppercase(),
+                s.stage_label,
+                s.title,
+                s.summary
+            );
+        }
+    }
+    if !rep.all_ok {
+        return Err(format!(
+            "pipeline '{}' completed with {} error step(s)",
+            rep.pipeline_id, rep.steps_error
+        ));
     }
     Ok(())
 }
