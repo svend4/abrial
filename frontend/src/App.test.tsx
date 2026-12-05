@@ -3357,4 +3357,133 @@ describe('Abrial Frontend UI', () => {
     expect(await screen.findByText(/Проверка пройдена \(VALID\)/)).toBeInTheDocument();
     expect(onMutated).toHaveBeenCalled();
   });
+
+  it('supports Stage 15 two-stage Code Scan (Scope-Grep -> Structural Capture -> KB Ingest)', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/cartridges/catalog')) {
+        return jsonResponse({ count: 4, cartridges: [] });
+      }
+      if (url.includes('/code/grep-scope') && method === 'POST') {
+        return jsonResponse({
+          pattern: '@GetMapping|@PostMapping',
+          ignore_case: false,
+          exclude_comments: false,
+          files_scanned: 2,
+          files_matched: 2,
+          total_hit_lines: 4,
+          false_positive_comment_hits: 2,
+          matches: [
+            {
+              path: 'OrdersController.kt',
+              language: 'kotlin',
+              content_sha256: 'a'.repeat(64),
+              hit_lines: [6, 13],
+              comment_only_lines: [6],
+              enclosing_scopes: ['OrdersController'],
+              rendered_context: '   9 │ class OrdersController {\n  13 █     @PostMapping("/api/v1/orders")\n',
+            },
+          ],
+        });
+      }
+      if (url.includes('/code/structural-match') && method === 'POST') {
+        return jsonResponse({
+          files_scanned: 2,
+          stage1_raw_candidates: 6,
+          stage2_confirmed_matches: 4,
+          rejected_false_positives: 2,
+          false_positive_reduction_pct: 33,
+          rag_fallback_recommended: false,
+          macro_or_dynamic_warnings: [
+            'billing_worker.go:9: DYNAMIC_ROUTE_LOOP — dynamic route registration detected',
+          ],
+          matches: [
+            {
+              rule_id: 'kotlin-spring-endpoint',
+              category: 'rest_endpoint',
+              language: 'kotlin',
+              file: 'OrdersController.kt',
+              line: 13,
+              enclosing_scope: 'OrdersController',
+              anchor: 'OrdersController#L13',
+              snippet_sha256: '1234567890abcdef',
+              captures: {
+                METHOD: 'POST',
+                PATH: '/api/v1/orders',
+                HANDLER: 'createOrder',
+                SERVICE: 'OrdersController',
+              },
+              raw_line: '@PostMapping("/api/v1/orders")',
+              context_preview: '',
+              warnings: [],
+            },
+          ],
+        });
+      }
+      if (url.includes('/ingest/code') && method === 'POST') {
+        return jsonResponse({
+          revision: 7,
+          report: {
+            version: 'v1',
+            mode: 'draft_l2',
+            planted_l2_count: 4,
+            asserted_facts_count: 0,
+            changed_anchors_count: 0,
+            planted_l2_cell_ids: ['c-0001'],
+            changed_anchors: [],
+            warnings: [],
+            scan: {
+              files_scanned: 2,
+              stage1_raw_candidates: 6,
+              stage2_confirmed_matches: 4,
+              rejected_false_positives: 2,
+              false_positive_reduction_pct: 33,
+              rag_fallback_recommended: false,
+              macro_or_dynamic_warnings: [],
+              matches: [],
+            },
+          },
+          dialog4: {
+            version: 1,
+            rows: [],
+            cols: [],
+            avg_score_10: 0,
+            next_msg_seq: 1,
+            next_cell_seq: 1,
+            next_action_seq: 0,
+            stream: [],
+            cells: [],
+            actions: [],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const onMutated = vi.fn();
+    render(
+      <CartridgeIngestWorkbench
+        kbId="spec-matrix-pilot"
+        workspaceName="Spec Matrix"
+        revision={6}
+        onWorkspaceMutated={onMutated}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Code Scan/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Стадия 1: Scope-Grep' }));
+    expect(
+      await screen.findByText(/Попаданий в комментарии\/строки \(FP\): 2/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Стадия 2: Structural Capture' }));
+    expect(await screen.findByText(/Отброшено FP: 2 \(33%\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/DYNAMIC_ROUTE_LOOP/)).toBeInTheDocument();
+    expect(await screen.findByText(/\$PATH=\/api\/v1\/orders/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Стадия 3: Загрузить в KB' }));
+    expect(await screen.findByText(/Загружено в KB \(rev #7\)/)).toBeInTheDocument();
+    expect(onMutated).toHaveBeenCalled();
+  });
 });

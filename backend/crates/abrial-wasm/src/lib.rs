@@ -23,13 +23,16 @@ use abrial_core::json::{
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    builtin_cartridge_catalog, document_ingest_report_to_json, export_ddl, export_network_sql,
-    export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl, parse_ddl_to_dataflow, parse_json,
-    refresh_dataflow_graph, sql_export_report_to_json, verify_auditor_bundle_json,
-    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica,
-    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId,
-    HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter,
-    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
+    builtin_cartridge_catalog, code_grep_scope, code_grep_scope_report_to_json,
+    code_scan_ingest_report_to_json, code_structural_match, document_ingest_report_to_json,
+    export_ddl, export_network_sql, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl,
+    parse_code_files_json, parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph,
+    sql_export_report_to_json, structural_scan_report_to_json, verify_auditor_bundle_json,
+    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CodeScanIngestRequest,
+    CrdtOpKind, CrdtReplica, DocumentFormat, DocumentIngestRequest, DomainCartridgePack,
+    Ed25519Keypair, FactId, HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula,
+    MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
+    StructuralMatchOptions,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -1483,6 +1486,138 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(msg) => err_json("CARTRIDGE_INTEGRITY_FAILED", &msg),
             }
         }
+        "code_grep_scope" => {
+            let Some(pattern) = req
+                .get("pattern")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return err_json("MISSING_PATTERN", "Field 'pattern' is required");
+            };
+            let Some(files_val) = req.get("files") else {
+                return err_json("MISSING_FILES", "Field 'files' is required");
+            };
+            let files = match parse_code_files_json(files_val) {
+                Ok(f) => f,
+                Err(msg) => return err_json("INVALID_FILES", &msg),
+            };
+            let ignore_case = req
+                .get("ignore_case")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let exclude_comments = req
+                .get("exclude_comments")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            match code_grep_scope(&files, pattern, ignore_case, exclude_comments) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    code_grep_scope_report_to_json(&rep)
+                ),
+                Err(e) => err_json("CODE_GREP_ERROR", &e.to_string()),
+            }
+        }
+        "code_structural_match" => {
+            let Some(files_val) = req.get("files") else {
+                return err_json("MISSING_FILES", "Field 'files' is required");
+            };
+            let files = match parse_code_files_json(files_val) {
+                Ok(f) => f,
+                Err(msg) => return err_json("INVALID_FILES", &msg),
+            };
+            let opts = StructuralMatchOptions {
+                custom_pattern: req
+                    .get("custom_pattern")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                inside_scope: req
+                    .get("inside_scope")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                service_name: req
+                    .get("service_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            };
+            match code_structural_match(&files, &opts) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    structural_scan_report_to_json(&rep)
+                ),
+                Err(e) => err_json("CODE_SCAN_ERROR", &e.to_string()),
+            }
+        }
+        "ingest_code" => {
+            let Some(files_val) = req.get("files") else {
+                return err_json("MISSING_FILES", "Field 'files' is required");
+            };
+            let files = match parse_code_files_json(files_val) {
+                Ok(f) => f,
+                Err(msg) => return err_json("INVALID_FILES", &msg),
+            };
+            let mode_raw = req
+                .get("mode")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("draft_l2");
+            let Some(mode) = IngestMode::parse(mode_raw) else {
+                return err_json(
+                    "INVALID_INGEST_MODE",
+                    &format!("Unsupported mode '{mode_raw}'"),
+                );
+            };
+            let ingest_req = CodeScanIngestRequest {
+                files,
+                service_name: req
+                    .get("service_name")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                version: req
+                    .get("version")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("v1")
+                    .to_string(),
+                mode,
+                actor_id: req
+                    .get("actor_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("wasm_code_scanner")
+                    .to_string(),
+                check_anchor_impact: req
+                    .get("check_anchor_impact")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                custom_pattern: req
+                    .get("custom_pattern")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                inside_scope: req
+                    .get("inside_scope")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                timestamp: req
+                    .get("timestamp")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            };
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.ingest_code_scan(&ingest_req) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{},\"exported_ddl\":{}}}",
+                    code_scan_ingest_report_to_json(&rep),
+                    json_str(&export_ddl(&net))
+                ),
+                Err(e) => err_json("CODE_INGEST_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1745,5 +1880,24 @@ mod tests {
             ver_bad.contains("CARTRIDGE_INTEGRITY_FAILED"),
             "ver_bad: {ver_bad}"
         );
+
+        // 12. Stage 15 WASM ops: code_grep_scope & code_structural_match
+        let cg = exec_json_str(
+            r#"{
+              "op": "code_grep_scope",
+              "pattern": "@PostMapping|@GetMapping",
+              "files": [{"path":"Orders.kt","content":"/** @GetMapping(\"/fake\") */\nclass Orders {\n @PostMapping(\"/orders\")\n fun create() { kafkaTemplate.send(\"orders.created\", id) }\n}\n"}]
+            }"#,
+        );
+        assert!(cg.contains("\"false_positive_comment_hits\":1"), "cg: {cg}");
+        let cs = exec_json_str(
+            r#"{
+              "op": "code_structural_match",
+              "files": [{"path":"Orders.kt","content":"/** @GetMapping(\"/fake\") */\nclass Orders {\n @PostMapping(\"/orders\")\n fun create() { kafkaTemplate.send(\"orders.created\", id) }\n}\n"}]
+            }"#,
+        );
+        assert!(cs.contains("\"stage2_confirmed_matches\":2"), "cs: {cs}");
+        assert!(cs.contains("\"rejected_false_positives\":1"), "cs: {cs}");
+        assert!(cs.contains("\"/orders\""), "cs: {cs}");
     }
 }

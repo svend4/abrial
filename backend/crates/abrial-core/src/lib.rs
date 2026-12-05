@@ -1,6 +1,7 @@
 pub mod ai2dtab;
 pub mod analysis;
 pub mod cartridge;
+pub mod code_scan;
 pub mod crdt;
 pub mod custom_prim;
 pub mod dataflow;
@@ -42,6 +43,13 @@ pub use cartridge::{
     document_ingest_report_to_json, CartridgeInstallReport, ChangedAnchorInfo, DocumentFormat,
     DocumentIngestReport, DocumentIngestRequest, DomainCartridgePack, ExtractedCandidate,
     IngestMode, IngestedSection,
+};
+pub use code_scan::{
+    code_grep_scope, code_grep_scope_report_to_json, code_scan_ingest_report_to_json,
+    code_scan_schema_ddl, code_scan_supported_languages_json, code_structural_match,
+    parse_code_files_json, structural_scan_report_to_json, CodeFileInput, CodeGrepFileMatch,
+    CodeGrepScopeReport, CodeLanguage, CodeScanIngestReport, CodeScanIngestRequest, ScopeSpan,
+    SourceFileIndex, StructuralMatch, StructuralMatchOptions, StructuralScanReport,
 };
 pub use crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtReplica, CrdtSyncReport};
 pub use custom_prim::{

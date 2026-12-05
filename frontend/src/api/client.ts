@@ -2096,6 +2096,52 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 15: Two-Stage Code Reverse-Engineering (Scope-Grep -> Structural Capture -> KB)
+  codeGrepScope(payload: {
+    pattern: string;
+    files: CodeFileInput[];
+    ignore_case?: boolean;
+    exclude_comments?: boolean;
+  }): Promise<CodeGrepScopeReport> {
+    return requestJson<CodeGrepScopeReport>('/code/grep-scope', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  codeStructuralMatch(payload: {
+    files: CodeFileInput[];
+    custom_pattern?: string;
+    inside_scope?: 'any' | 'function' | 'class';
+    service_name?: string;
+  }): Promise<StructuralScanReport> {
+    return requestJson<StructuralScanReport>('/code/structural-match', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  ingestCodeScan(
+    kbId: string,
+    payload: {
+      files: CodeFileInput[];
+      service_name?: string;
+      version?: string;
+      mode?: 'draft_l2' | 'assert_direct';
+      actor_id?: string;
+      check_anchor_impact?: boolean;
+      custom_pattern?: string;
+      inside_scope?: 'any' | 'function' | 'class';
+    },
+    expectedRevision?: number,
+  ): Promise<CodeScanIngestResponse> {
+    return requestJson<CodeScanIngestResponse>(`/kb/${encodeId(kbId)}/ingest/code`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -3294,4 +3340,79 @@ export interface CartridgeInstallResponse {
   revision: number;
   dry_run: boolean;
   report: CartridgeInstallReport;
+}
+
+// =============================================================================
+// Stage 15: Two-Stage Code Reverse-Engineering Types
+// =============================================================================
+
+export interface CodeFileInput {
+  path: string;
+  content: string;
+  language?: string;
+}
+
+export interface CodeGrepFileMatch {
+  path: string;
+  language: string;
+  content_sha256: string;
+  hit_lines: number[];
+  comment_only_lines: number[];
+  enclosing_scopes: string[];
+  rendered_context: string;
+}
+
+export interface CodeGrepScopeReport {
+  pattern: string;
+  ignore_case: boolean;
+  exclude_comments: boolean;
+  files_scanned: number;
+  files_matched: number;
+  total_hit_lines: number;
+  false_positive_comment_hits: number;
+  matches: CodeGrepFileMatch[];
+}
+
+export interface StructuralMatch {
+  rule_id: string;
+  category: string;
+  language: string;
+  file: string;
+  line: number;
+  enclosing_scope: string;
+  anchor: string;
+  snippet_sha256: string;
+  captures: Record<string, string>;
+  raw_line: string;
+  context_preview: string;
+  warnings: string[];
+}
+
+export interface StructuralScanReport {
+  files_scanned: number;
+  stage1_raw_candidates: number;
+  stage2_confirmed_matches: number;
+  rejected_false_positives: number;
+  false_positive_reduction_pct: number;
+  rag_fallback_recommended: boolean;
+  macro_or_dynamic_warnings: string[];
+  matches: StructuralMatch[];
+}
+
+export interface CodeScanIngestReport {
+  version: string;
+  mode: string;
+  planted_l2_count: number;
+  asserted_facts_count: number;
+  changed_anchors_count: number;
+  planted_l2_cell_ids: string[];
+  changed_anchors: ChangedAnchorInfo[];
+  warnings: string[];
+  scan: StructuralScanReport;
+}
+
+export interface CodeScanIngestResponse {
+  revision: number;
+  report: CodeScanIngestReport;
+  dialog4: Dialog4State;
 }

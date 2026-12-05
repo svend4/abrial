@@ -107,7 +107,7 @@ Component `Gateway_API` updated to enforce § 78 SGB IX with stricter timeout an
 #[test]
 fn builtin_cartridges_verify_install_pass_embedded_tests_and_reject_tamper() {
     let catalog = builtin_cartridge_catalog();
-    assert_eq!(catalog.len(), 3);
+    assert_eq!(catalog.len(), 4);
 
     for pack in &catalog {
         // Roundtrip JSON + cryptographic SHA-256 & Ed25519 verification

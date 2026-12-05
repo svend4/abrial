@@ -363,4 +363,57 @@ export class AbrialWasmEngine {
       pack,
     });
   }
+
+  codeGrepScope(payload: {
+    pattern: string;
+    files: Array<{ path: string; content: string; language?: string }>;
+    ignore_case?: boolean;
+    exclude_comments?: boolean;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "code_grep_scope",
+      ...payload,
+    });
+  }
+
+  codeStructuralMatch(payload: {
+    files: Array<{ path: string; content: string; language?: string }>;
+    custom_pattern?: string;
+    inside_scope?: "any" | "function" | "class";
+    service_name?: string;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "code_structural_match",
+      ...payload,
+    });
+  }
+
+  ingestCode(payload: {
+    ddl?: string;
+    files: Array<{ path: string; content: string; language?: string }>;
+    mode?: "draft_l2" | "assert_direct";
+    version?: string;
+    service_name?: string;
+    custom_pattern?: string;
+    inside_scope?: "any" | "function" | "class";
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      exported_ddl?: string;
+      error?: { code: string; message: string };
+    }>({
+      op: "ingest_code",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
 }

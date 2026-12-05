@@ -1651,7 +1651,67 @@ TestComparisonLoaded:TEST(
     )
     .expect("builtin project-comparison-matrix");
 
-    vec![tech_spec, reg_comp, proj_cmp]
+    let ms_api_kafka = DomainCartridgePack::build(
+        "microservice-api-kafka-audit",
+        "Microservice REST & Kafka Reverse-Engineering Audit",
+        "1.0.0",
+        "code_reverse_engineering",
+        "Models polyglot microservices (Go/Kotlin/PHP/Ruby/Elixir/Rust/TS) with REST APIs, Kafka producers/consumers, code SourceAnchors, transitive VIRT EventFlow & ApiToConsumer tracing, and embedded :TEST.",
+        "Abrial Core Team",
+        vec![
+            "code-scan".into(),
+            "rest-api".into(),
+            "kafka".into(),
+            "microservices".into(),
+        ],
+        Some("MsService".into()),
+        Some("MsKafkaTopic".into()),
+        r#"
+MsService:CLASS()
+MsEndpoint:CLASS()
+MsKafkaTopic:CLASS()
+OrdersService:MsService
+BillingService:MsService
+NotificationService:MsService
+EP_POST_Orders:MsEndpoint
+EP_GET_Invoice:MsEndpoint
+Topic_OrdersCreated:MsKafkaTopic
+Topic_PaymentSettled:MsKafkaTopic
+MsExposesApi:LINK(Svc:{&MsService}, Ep:{&MsEndpoint}, Method:[STR], Path:[STR], Handler:[STR], Version:[STR], Status:[STR])
+MsProducesTopic:LINK(Svc:{&MsService}, Topic:{&MsKafkaTopic}, Handler:[STR], Version:[STR], Status:[STR])
+MsConsumesTopic:LINK(Svc:{&MsService}, Topic:{&MsKafkaTopic}, Handler:[STR], Version:[STR], Status:[STR])
+MsCodeAnchor:LINK(Svc:{&MsService}, Target:[STR], File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+MsServiceFlow:LINK(Producer(P):{&MsService}, Topic(T):{&MsKafkaTopic}, Consumer(C):{&MsService})
+MsApiToConsumer:LINK(Endpoint(E):{&MsEndpoint}, Consumer(C):{&MsService})
+MsServiceFlow(P, T, C) :- MsProducesTopic(P, T, H1, V1, S1), MsConsumesTopic(C, T, H2, V2, S2).
+MsApiToConsumer(E, C) :- MsExposesApi(P, E, M, Path, H, V, S), MsServiceFlow(P, T, C).
+RuleMsNoSelfLoop:RULE(MsProducesTopic(S, T, H1, V1, S1), MsConsumesTopic(S, T, H2, V2, S2) => NE(S, S))
+MsExposesApi(OrdersService, EP_POST_Orders, "POST", "/api/v1/orders", "createOrder", "v1", "extracted_code")
+MsExposesApi(BillingService, EP_GET_Invoice, "GET", "/api/v1/invoices", "getInvoice", "v1", "extracted_code")
+MsProducesTopic(OrdersService, Topic_OrdersCreated, "createOrder", "v1", "extracted_code")
+MsConsumesTopic(BillingService, Topic_OrdersCreated, "onOrderCreated", "v1", "extracted_code")
+MsProducesTopic(BillingService, Topic_PaymentSettled, "settlePayment", "v1", "extracted_code")
+MsConsumesTopic(NotificationService, Topic_PaymentSettled, "sendReceipt", "v1", "extracted_code")
+MsCodeAnchor(OrdersService, "EP_POST_Orders", "OrdersController.kt", "OrdersController::createOrder#L14", "v1", "9f1a2b3c")
+MsCodeAnchor(BillingService, "Topic_OrdersCreated", "billing_worker.go", "StartConsumer#L22", "v1", "4d5e6f7a")
+TestMsEndToEndTrace:TEST(
+  EXPECT(MsServiceFlow(OrdersService, Topic_OrdersCreated, BillingService)),
+  EXPECT(MsApiToConsumer(EP_POST_Orders, BillingService))
+)
+"#,
+        vec![
+            "MsServiceFlow(P, T, C)".into(),
+            "MsApiToConsumer(E, C)".into(),
+            "MsExposesApi(S, E, M, Path, H, V, St)".into(),
+        ],
+        vec!["SAY Scan Kotlin/Go/PHP/Ruby/Elixir controllers for REST endpoints and Kafka topics.".into()],
+        1_770_000_000,
+        Some("abrial_official".into()),
+        Some(&seed),
+    )
+    .expect("builtin microservice-api-kafka-audit");
+
+    vec![tech_spec, reg_comp, proj_cmp, ms_api_kafka]
 }
 
 /// Exposes default doc-ingest DDL schema string for diagnostics/documentation.

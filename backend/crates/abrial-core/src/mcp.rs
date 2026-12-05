@@ -11,6 +11,12 @@
 //! cryptographically signed `Draft` proposals to `TrustStore`. An MCP caller can **never**
 //! approve or promote changes to `L3 Canon`.
 
+use crate::cartridge::IngestMode;
+use crate::code_scan::{
+    code_grep_scope, code_grep_scope_report_to_json, code_scan_ingest_report_to_json,
+    code_structural_match, parse_code_files_json, structural_scan_report_to_json,
+    CodeScanIngestRequest, StructuralMatchOptions,
+};
 use crate::ddl::export_ddl;
 use crate::ed25519::Ed25519Keypair;
 use crate::explain_levels::{AudienceLevel, ProvenanceLevelsRequest};
@@ -230,6 +236,39 @@ pub fn mcp_tools_catalog_json() -> String {
         "rationale": { "type": "string" },
         "seed_hex": { "type": "string" },
         "passphrase": { "type": "string" }
+      }
+    }
+  },
+  {
+    "name": "abrial_code_grep_scope",
+    "description": "Stage 1 wide code search (zero-dep grep-ast): searches source files by pattern and renders hierarchical parent/child AST-scope context with | / block / elision markers plus comment false-positive diagnostics.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["pattern", "files"],
+      "properties": {
+        "workspace_id": { "type": "string" },
+        "pattern": { "type": "string", "description": "Wide pattern supporting | alternation and .* wildcard, e.g. @GetMapping|@PostMapping|KafkaTemplate" },
+        "ignore_case": { "type": "boolean", "default": false },
+        "exclude_comments": { "type": "boolean", "default": false },
+        "files": { "type": "array", "items": { "type": "object", "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "language": { "type": "string" } } } }
+      }
+    }
+  },
+  {
+    "name": "abrial_code_structural_match",
+    "description": "Stage 2 structural code matcher (zero-dep ast-grep): filters out comments and string literals, extracts REST endpoints & Kafka producers/consumers (or custom $VAR patterns) with $METHOD/$PATH/$HANDLER/$TOPIC captures, and optionally plants Machine L2 Drafts.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["files"],
+      "properties": {
+        "workspace_id": { "type": "string" },
+        "custom_pattern": { "type": "string", "description": "Optional $VAR pattern such as $ROUTER.GET($PATH, $HANDLER)" },
+        "inside_scope": { "type": "string", "enum": ["any", "function", "class"], "default": "any" },
+        "service_name": { "type": "string" },
+        "plant_l2": { "type": "boolean", "default": false, "description": "When true, plants verified matches into Stage 12 L2 Machine Drafts (never L3 Canon)" },
+        "version": { "type": "string", "default": "v1" },
+        "actor_id": { "type": "string", "default": "mcp_code_agent" },
+        "files": { "type": "array", "items": { "type": "object", "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "language": { "type": "string" } } } }
       }
     }
   }
@@ -1013,6 +1052,160 @@ fn dispatch_tool_call(
                     )
                 }
                 Err(e) => (tool_err("TRUST_DRAFT_ERROR", &e.to_string()), false, None),
+            }
+        }
+
+        "abrial_code_grep_scope" => {
+            let Some(pattern) = args
+                .get("pattern")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return (
+                    tool_err("MISSING_PATTERN", "Argument 'pattern' is required"),
+                    false,
+                    None,
+                );
+            };
+            let Some(files_val) = args.get("files") else {
+                return (
+                    tool_err("MISSING_FILES", "Argument 'files' array is required"),
+                    false,
+                    None,
+                );
+            };
+            let files = match parse_code_files_json(files_val) {
+                Ok(f) => f,
+                Err(msg) => return (tool_err("INVALID_FILES", &msg), false, None),
+            };
+            let ignore_case = args
+                .get("ignore_case")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let exclude_comments = args
+                .get("exclude_comments")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            match code_grep_scope(&files, pattern, ignore_case, exclude_comments) {
+                Ok(rep) => {
+                    let sc = code_grep_scope_report_to_json(&rep);
+                    let mut text = format!(
+                        "Stage 1 Scope-Grep '{}': {}/{} files matched, {} hit line(s) ({} in comments/strings).\n",
+                        rep.pattern,
+                        rep.files_matched,
+                        rep.files_scanned,
+                        rep.total_hit_lines,
+                        rep.false_positive_comment_hits
+                    );
+                    for m in &rep.matches {
+                        text.push_str(&format!("\n--- {} ({}) ---\n{}", m.path, m.language.as_str(), m.rendered_context));
+                    }
+                    (tool_ok(&text, Some(&sc)), false, None)
+                }
+                Err(e) => (tool_err("CODE_GREP_ERROR", &e.to_string()), false, None),
+            }
+        }
+
+        "abrial_code_structural_match" => {
+            let Some(files_val) = args.get("files") else {
+                return (
+                    tool_err("MISSING_FILES", "Argument 'files' array is required"),
+                    false,
+                    None,
+                );
+            };
+            let files = match parse_code_files_json(files_val) {
+                Ok(f) => f,
+                Err(msg) => return (tool_err("INVALID_FILES", &msg), false, None),
+            };
+            let custom_pattern = args
+                .get("custom_pattern")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let inside_scope = args
+                .get("inside_scope")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let service_name = args
+                .get("service_name")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let plant_l2 = args
+                .get("plant_l2")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            if plant_l2 {
+                // Strictly ActorKind::Machine L2 Drafts — NEVER L3 Canon!
+                let version = args
+                    .get("version")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("v1")
+                    .to_string();
+                let actor_id = args
+                    .get("actor_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("mcp_code_agent")
+                    .to_string();
+                let req = CodeScanIngestRequest {
+                    files,
+                    service_name,
+                    version,
+                    mode: IngestMode::DraftL2,
+                    actor_id,
+                    check_anchor_impact: true,
+                    custom_pattern,
+                    inside_scope,
+                    timestamp: now_ts,
+                };
+                match net.ingest_code_scan(&req) {
+                    Ok(rep) => {
+                        let sc = code_scan_ingest_report_to_json(&rep);
+                        let out = format!(
+                            "Stage 2 Structural Match + L2 Plant: confirmed {} matches (rejected {} FPs, {}%), planted {} Machine L2 draft(s). Independent Human Guardian ACCEPT required for L3 Canon.",
+                            rep.scan.stage2_confirmed_matches,
+                            rep.scan.rejected_false_positives,
+                            rep.scan.false_positive_reduction_pct,
+                            rep.planted_l2_cell_ids.len()
+                        );
+                        (
+                            tool_ok(&out, Some(&sc)),
+                            true,
+                            Some(format!(
+                                "MCP abrial_code_structural_match planted {} L2 drafts",
+                                rep.planted_l2_cell_ids.len()
+                            )),
+                        )
+                    }
+                    Err(e) => (tool_err("CODE_SCAN_ERROR", &e.to_string()), false, None),
+                }
+            } else {
+                let opts = StructuralMatchOptions {
+                    custom_pattern,
+                    inside_scope,
+                    service_name,
+                };
+                match code_structural_match(&files, &opts) {
+                    Ok(rep) => {
+                        let sc = structural_scan_report_to_json(&rep);
+                        let out = format!(
+                            "Stage 2 Structural Match: raw={} -> confirmed={} (rejected {} FPs, {}%, rag_fallback={}).",
+                            rep.stage1_raw_candidates,
+                            rep.stage2_confirmed_matches,
+                            rep.rejected_false_positives,
+                            rep.false_positive_reduction_pct,
+                            rep.rag_fallback_recommended
+                        );
+                        (tool_ok(&out, Some(&sc)), false, None)
+                    }
+                    Err(e) => (tool_err("CODE_SCAN_ERROR", &e.to_string()), false, None),
+                }
             }
         }
 

@@ -771,3 +771,76 @@ fn cli_stage14c_ingest_and_cartridge() {
     let _ = std::fs::remove_file(&pack_file);
     let _ = std::fs::remove_file(&bad_pack_file);
 }
+
+#[test]
+fn cli_stage15_code_grep_and_scan() {
+    let pid = std::process::id();
+    let kt_file = std::env::temp_dir().join(format!("OrdersController_{pid}.kt"));
+    let out_ab = std::env::temp_dir().join(format!("abrial_s15_{pid}.ab"));
+    std::fs::write(
+        &kt_file,
+        "package demo\n/** Javadoc @GetMapping(\"/fake\") */\n@RestController\nclass OrdersController {\n  @PostMapping(\"/api/v1/orders\")\n  fun createOrder(id: String) {\n    kafkaTemplate.send(\"orders.created\", id)\n  }\n}\n",
+    )
+    .unwrap();
+
+    // Stage 1: abrial code grep
+    let g = Command::new(abrial_bin())
+        .args([
+            "code",
+            "grep",
+            "@GetMapping|@PostMapping",
+            kt_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        g.status.success(),
+        "code grep stderr: {}",
+        String::from_utf8_lossy(&g.stderr)
+    );
+    let g_out = String::from_utf8(g.stdout).unwrap();
+    assert!(
+        g_out.contains("\"false_positive_comment_hits\":1"),
+        "g_out: {g_out}"
+    );
+    assert!(g_out.contains("class OrdersController"), "g_out: {g_out}");
+
+    // Stage 2 + 3: abrial code scan --mode=direct --out=...
+    let s = Command::new(abrial_bin())
+        .args([
+            "code",
+            "scan",
+            kt_file.to_str().unwrap(),
+            "--mode=direct",
+            &format!("--out={}", out_ab.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        s.status.success(),
+        "code scan stderr: {}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    let s_out = String::from_utf8(s.stdout).unwrap();
+    assert!(
+        s_out.contains("\"stage2_confirmed_matches\":2"),
+        "s_out: {s_out}"
+    );
+    assert!(
+        s_out.contains("\"rejected_false_positives\":2"),
+        "s_out: {s_out}"
+    );
+    assert!(s_out.contains("/api/v1/orders"), "s_out: {s_out}");
+    let exported = std::fs::read_to_string(&out_ab).unwrap();
+    assert!(exported.contains("CodeExposesApi"));
+    assert!(exported.contains("CodeProducesTopic"));
+    assert!(
+        !exported.contains("/fake"),
+        "Javadoc FP leaked into DDL: {exported}"
+    );
+
+    let _ = std::fs::remove_file(&kt_file);
+    let _ = std::fs::remove_file(&out_ab);
+}

@@ -574,6 +574,13 @@ fn handle_api_v1(
             crate::stage14c::handle_install_cartridge(req, id, state)
         }
 
+        // Stage 15: Two-Stage Code Reverse-Engineering (Scope-Grep -> Structural Capture -> KB)
+        ("POST", ["code", "grep-scope"]) => crate::stage15::handle_code_grep_scope(req),
+        ("POST", ["code", "structural-match"]) => crate::stage15::handle_code_structural_match(req),
+        ("POST", ["kb", id, "ingest", "code"]) => {
+            crate::stage15::handle_ingest_code(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

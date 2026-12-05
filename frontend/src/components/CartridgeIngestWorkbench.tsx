@@ -6,6 +6,7 @@ import {
   DocumentIngestResponse,
   DomainCartridgePack,
 } from '../api/client';
+import CodeScanPanel from './CodeScanPanel';
 
 interface CartridgeIngestWorkbenchProps {
   kbId: string;
@@ -54,7 +55,7 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
   refreshKey = 0,
   onWorkspaceMutated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'ingest' | 'cartridges'>('ingest');
+  const [activeTab, setActiveTab] = useState<'ingest' | 'codescan' | 'cartridges'>('ingest');
 
   // --- Sub-tab 1: Document Ingest state ---
   const [filename, setFilename] = useState('architecture_spec.md');
@@ -306,6 +307,15 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
             onClick={() => setActiveTab('ingest')}
           >
             Ингест документов
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'codescan'}
+            className={activeTab === 'codescan' ? '' : 'btn-secondary'}
+            onClick={() => setActiveTab('codescan')}
+          >
+            Code Scan (Grep → Structural)
           </button>
           <button
             type="button"
@@ -611,6 +621,14 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'codescan' && (
+        <CodeScanPanel
+          kbId={kbId}
+          revision={revision}
+          onWorkspaceMutated={onWorkspaceMutated}
+        />
       )}
 
       {activeTab === 'cartridges' && (

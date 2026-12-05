@@ -11,12 +11,14 @@ use abrial_core::json::{
     test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    document_ingest_report_to_json, export_ddl, export_network_sql, export_ukif, import_ukif,
-    load_ddl, load_statements, parse_ddl, parse_json, sql_export_report_to_json,
-    verify_auditor_bundle_json, verify_signature_hex, AudienceLevel, DerivationNode,
-    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId, IngestMode,
-    LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest,
-    QueryOptions, SqlDialect,
+    code_grep_scope, code_grep_scope_report_to_json, code_scan_ingest_report_to_json,
+    code_structural_match, document_ingest_report_to_json, export_ddl, export_network_sql,
+    export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
+    sql_export_report_to_json, structural_scan_report_to_json, verify_auditor_bundle_json,
+    verify_signature_hex, AudienceLevel, CodeFileInput, CodeLanguage, CodeScanIngestRequest,
+    DerivationNode, DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair,
+    FactId, IngestMode, LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig,
+    ProvenanceLevelsRequest, QueryOptions, SqlDialect, StructuralMatchOptions,
 };
 use std::collections::HashMap;
 use std::env;
@@ -57,6 +59,10 @@ COMMANDS:
       Export a .AB knowledge base as a portable SHA-256 + Ed25519 signed abrial-cartridge-v1 pack.
   cartridge verify <pack.cartridge.json> [--json]
       Verify SHA-256 digest and Ed25519 signature of a Domain Cartridge pack.
+  code grep <pattern> <path...> [--ignore-case] [--exclude-comments] [--json]
+      Stage 1 wide code search (zero-dep grep-ast) with hierarchical scope tree context.
+  code scan <path...> [--into=<file.ab>] [--mode=l2|direct] [--pattern=<dsl>] [--inside=any|function|class] [--service=<name>] [--version=v1] [--out=<out.ab>] [--json]
+      Stage 2/3 comment-filtered structural capture ($PATH/$HANDLER/$TOPIC) & KB ingestion.
   ukif export <file.ab>
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
@@ -337,6 +343,56 @@ fn main() -> ExitCode {
                         "unknown cartridge subcommand '{other}' (expected 'export' or 'verify')"
                     )),
                 }
+            }
+        }
+        "code" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            match rest.first().map(String::as_str) {
+                Some("grep") => {
+                    if rest.len() < 3 {
+                        Err(
+                            "usage: abrial code grep <pattern> <path...> [--ignore-case] [--exclude-comments] [--json]"
+                                .to_string(),
+                        )
+                    } else {
+                        let paths: Vec<PathBuf> = rest[2..].iter().map(PathBuf::from).collect();
+                        cmd_code_grep(
+                            &rest[1],
+                            &paths,
+                            has_flag("--ignore-case"),
+                            has_flag("--exclude-comments"),
+                            has_flag("--json"),
+                        )
+                    }
+                }
+                Some("scan") => {
+                    if rest.len() < 2 {
+                        Err(
+                            "usage: abrial code scan <path...> [--into=<file.ab>] [--mode=l2|direct] [--pattern=<dsl>] [--inside=any|function|class] [--service=<name>] [--version=v1] [--out=<out.ab>] [--json]"
+                                .to_string(),
+                        )
+                    } else {
+                        let paths: Vec<PathBuf> = rest[1..].iter().map(PathBuf::from).collect();
+                        cmd_code_scan(
+                            config,
+                            &paths,
+                            get_flag("--into=").map(PathBuf::from),
+                            get_flag("--mode="),
+                            get_flag("--pattern="),
+                            get_flag("--inside="),
+                            get_flag("--service="),
+                            get_flag("--version=").unwrap_or_else(|| "v1".to_string()),
+                            get_flag("--out=").map(PathBuf::from),
+                            has_flag("--json"),
+                        )
+                    }
+                }
+                _ => Err("usage: abrial code <grep|scan> [args]".to_string()),
             }
         }
         "matrix" => {
@@ -1786,6 +1842,186 @@ fn cmd_cartridge_verify(pack_file: PathBuf, json: bool) -> Result<(), String> {
             pack.domain,
             pack.pack_sha256,
             pack.signature_hex.is_some()
+        );
+    }
+    Ok(())
+}
+
+fn collect_code_inputs(paths: &[PathBuf]) -> Result<Vec<CodeFileInput>, String> {
+    fn walk(p: &PathBuf, out: &mut Vec<CodeFileInput>) -> Result<(), String> {
+        if p.is_file() {
+            let content = fs::read_to_string(p)
+                .map_err(|e| format!("failed to read '{}': {e}", p.display()))?;
+            out.push(CodeFileInput {
+                path: p.display().to_string(),
+                content,
+                language: CodeLanguage::Auto,
+            });
+            return Ok(());
+        }
+        if p.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(p)
+                .map_err(|e| format!("failed to list '{}': {e}", p.display()))?
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .collect();
+            entries.sort();
+            for entry in entries {
+                let name = entry.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with('.')
+                    || matches!(name, "node_modules" | "target" | "dist" | "vendor")
+                {
+                    continue;
+                }
+                if entry.is_dir() {
+                    walk(&entry, out)?;
+                } else if entry.is_file() {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with(".go")
+                        || lower.ends_with(".kt")
+                        || lower.ends_with(".kts")
+                        || lower.ends_with(".php")
+                        || lower.ends_with(".rb")
+                        || lower.ends_with(".ex")
+                        || lower.ends_with(".exs")
+                        || lower.ends_with(".rs")
+                        || lower.ends_with(".ts")
+                        || lower.ends_with(".tsx")
+                        || lower.ends_with(".js")
+                        || lower.ends_with(".py")
+                    {
+                        if let Ok(content) = fs::read_to_string(&entry) {
+                            out.push(CodeFileInput {
+                                path: entry.display().to_string(),
+                                content,
+                                language: CodeLanguage::Auto,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(format!("path '{}' does not exist", p.display()))
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        walk(p, &mut files)?;
+    }
+    if files.is_empty() {
+        return Err("no supported source files found under given path(s)".to_string());
+    }
+    Ok(files)
+}
+
+fn cmd_code_grep(
+    pattern: &str,
+    paths: &[PathBuf],
+    ignore_case: bool,
+    exclude_comments: bool,
+    json: bool,
+) -> Result<(), String> {
+    let files = collect_code_inputs(paths)?;
+    let rep = code_grep_scope(&files, pattern, ignore_case, exclude_comments)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", code_grep_scope_report_to_json(&rep));
+    } else {
+        println!(
+            "=== Stage 1 Scope-Grep '{}' ({}/{} files, {} hits, {} comment/string hits) ===",
+            rep.pattern,
+            rep.files_matched,
+            rep.files_scanned,
+            rep.total_hit_lines,
+            rep.false_positive_comment_hits
+        );
+        for m in &rep.matches {
+            println!("\n--- {} ({}) ---", m.path, m.language.as_str());
+            print!("{}", m.rendered_context);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_code_scan(
+    config: NucleoConfig,
+    paths: &[PathBuf],
+    into_ab: Option<PathBuf>,
+    mode_flag: Option<String>,
+    custom_pattern: Option<String>,
+    inside_scope: Option<String>,
+    service_name: Option<String>,
+    version: String,
+    out_ab: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let files = collect_code_inputs(paths)?;
+    if into_ab.is_none() && out_ab.is_none() && mode_flag.is_none() {
+        let rep = code_structural_match(
+            &files,
+            &StructuralMatchOptions {
+                custom_pattern,
+                inside_scope,
+                service_name,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if json {
+            println!("{}", structural_scan_report_to_json(&rep));
+        } else {
+            println!(
+                "=== Stage 2 Structural Scan ({} files): raw={} -> confirmed={} (rejected {} FPs, {}%) ===",
+                rep.files_scanned,
+                rep.stage1_raw_candidates,
+                rep.stage2_confirmed_matches,
+                rep.rejected_false_positives,
+                rep.false_positive_reduction_pct
+            );
+            for m in &rep.matches {
+                println!(
+                    "  [{}] {}:L{} ({}) caps={:?}",
+                    m.rule_id, m.file, m.line, m.enclosing_scope, m.captures
+                );
+            }
+            for w in &rep.macro_or_dynamic_warnings {
+                println!("  WARN: {w}");
+            }
+        }
+        return Ok(());
+    }
+
+    let mode_raw = mode_flag.unwrap_or_else(|| "l2".to_string());
+    let mode = IngestMode::parse(&mode_raw)
+        .ok_or_else(|| format!("unsupported --mode='{mode_raw}' (expected l2|direct)"))?;
+    let mut net = match into_ab {
+        Some(ref p) => load_file_into_network(config, p, false)?.0,
+        None => Network::with_config(config).map_err(|e| e.to_string())?,
+    };
+    let req = CodeScanIngestRequest {
+        files,
+        service_name,
+        version,
+        mode,
+        custom_pattern,
+        inside_scope,
+        ..CodeScanIngestRequest::default()
+    };
+    let rep = net.ingest_code_scan(&req).map_err(|e| e.to_string())?;
+    if let Some(out_path) = out_ab {
+        fs::write(&out_path, export_ddl(&net))
+            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+    }
+    if json {
+        println!("{}", code_scan_ingest_report_to_json(&rep));
+    } else {
+        println!(
+            "CodeScan ingested ({}): confirmed={} (rejected {} FPs), L2={}, direct_facts={}, drifted={}",
+            rep.mode.as_str(),
+            rep.scan.stage2_confirmed_matches,
+            rep.scan.rejected_false_positives,
+            rep.planted_l2_cell_ids.len(),
+            rep.asserted_facts_count,
+            rep.changed_anchors.len()
         );
     }
     Ok(())
