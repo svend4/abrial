@@ -656,3 +656,118 @@ fn cli_stage14b_export_sql_sqlite_and_postgres() {
     let _ = std::fs::remove_file(&tmp_ab);
     let _ = std::fs::remove_file(&tmp_sql);
 }
+
+#[test]
+fn cli_stage14c_ingest_and_cartridge() {
+    let pid = std::process::id();
+    let doc_v1 = std::env::temp_dir().join(format!("abrial_s14c_spec_{pid}.md"));
+    let kb_ab = std::env::temp_dir().join(format!("abrial_s14c_kb_{pid}.ab"));
+    let pack_file = std::env::temp_dir().join(format!("abrial_s14c_{pid}.cartridge.json"));
+    let bad_pack_file = std::env::temp_dir().join(format!("abrial_s14c_bad_{pid}.cartridge.json"));
+
+    std::fs::write(
+        &doc_v1,
+        "# Auth Flow\nService calls `Token_Validator` and verifies `REQ-12`.\n",
+    )
+    .unwrap();
+
+    // 1. Ingest v1 direct and persist .ab
+    let ing1 = Command::new(abrial_bin())
+        .args([
+            "ingest",
+            doc_v1.to_str().unwrap(),
+            "--mode=direct",
+            "--version=v1",
+            &format!("--out={}", kb_ab.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ing1.status.success(),
+        "ingest v1 stderr: {}",
+        String::from_utf8_lossy(&ing1.stderr)
+    );
+    let ing1_out = String::from_utf8(ing1.stdout).unwrap();
+    assert!(ing1_out.contains("\"detected_format\":\"markdown\""));
+    assert!(ing1_out.contains("\"changed_anchors_count\":0"));
+
+    // 2. Modify same doc & re-ingest into saved .ab in safe L2 mode -> drift detected!
+    std::fs::write(
+        &doc_v1,
+        "# Auth Flow\nUpdated service requires `Token_Validator`, `REQ-12`, and `REQ-99`.\n",
+    )
+    .unwrap();
+    let ing2 = Command::new(abrial_bin())
+        .args([
+            "ingest",
+            doc_v1.to_str().unwrap(),
+            &format!("--into={}", kb_ab.display()),
+            "--mode=l2",
+            "--version=v2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ing2.status.success(),
+        "ingest v2 stderr: {}",
+        String::from_utf8_lossy(&ing2.stderr)
+    );
+    let ing2_out = String::from_utf8(ing2.stdout).unwrap();
+    assert!(
+        ing2_out.contains("\"changed_anchors_count\":1"),
+        "expected drift: {ing2_out}"
+    );
+
+    // 3. Export signed cartridge pack & verify -> valid; tamper -> verify fails!
+    let exp = Command::new(abrial_bin())
+        .args([
+            "cartridge",
+            "export",
+            kb_ab.to_str().unwrap(),
+            "--id=cli-spec-pack",
+            "--name=CLI Spec Pack",
+            "--domain=architecture",
+            "--signer=cli_steward",
+            "--passphrase=cli-secret",
+            &format!("--out={}", pack_file.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "cartridge export stderr: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let ver = Command::new(abrial_bin())
+        .args(["cartridge", "verify", pack_file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ver.status.success(),
+        "cartridge verify stderr: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_out = String::from_utf8(ver.stdout).unwrap();
+    assert!(ver_out.contains("\"valid\":true"));
+    assert!(ver_out.contains("\"ed25519_verified\":true"));
+
+    let pack_raw = std::fs::read_to_string(&pack_file).unwrap();
+    std::fs::write(
+        &bad_pack_file,
+        pack_raw.replace("CLI Spec Pack", "Tampered Spec Pack"),
+    )
+    .unwrap();
+    let bad_ver = Command::new(abrial_bin())
+        .args(["cartridge", "verify", bad_pack_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_ver.status.success(), "tampered pack must fail verify");
+
+    let _ = std::fs::remove_file(&doc_v1);
+    let _ = std::fs::remove_file(&kb_ab);
+    let _ = std::fs::remove_file(&pack_file);
+    let _ = std::fs::remove_file(&bad_pack_file);
+}

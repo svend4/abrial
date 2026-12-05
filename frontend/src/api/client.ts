@@ -2035,6 +2035,67 @@ export const abrialApi = {
       body: JSON.stringify({ bundle }),
     });
   },
+
+  // Stage 14C: Real Document Ingestion (SourceAnchor + Drift) & Signed Domain Cartridge Packs
+  ingestDocument(
+    kbId: string,
+    payload: DocumentIngestRequestInput,
+    expectedRevision?: number,
+  ): Promise<DocumentIngestResponse> {
+    return requestJson<DocumentIngestResponse>(`/kb/${encodeId(kbId)}/ingest/document`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getCartridgeCatalog(): Promise<CartridgeCatalogResponse> {
+    return requestJson<CartridgeCatalogResponse>('/cartridges/catalog');
+  },
+
+  verifyCartridge(pack: unknown): Promise<CartridgeVerifyResponse> {
+    return requestJson<CartridgeVerifyResponse>('/cartridges/verify', {
+      method: 'POST',
+      body: JSON.stringify({ pack }),
+    });
+  },
+
+  exportCartridge(
+    kbId: string,
+    payload: {
+      cartridge_id?: string;
+      name?: string;
+      version?: string;
+      domain?: string;
+      description?: string;
+      author?: string;
+      signer_id?: string;
+      signing_passphrase?: string;
+      signing_seed_hex?: string;
+    } = {},
+  ): Promise<DomainCartridgePack> {
+    return requestJson<DomainCartridgePack>(`/kb/${encodeId(kbId)}/cartridges/export`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  installCartridge(
+    kbId: string,
+    payload: {
+      cartridge_id?: string;
+      pack?: unknown;
+      run_rules?: boolean;
+      dry_run?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<CartridgeInstallResponse> {
+    return requestJson<CartridgeInstallResponse>(`/kb/${encodeId(kbId)}/cartridges/install`, {
+      method: 'POST',
+      headers: payload.dry_run ? {} : revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface ColumnViewSpec {
@@ -3106,4 +3167,131 @@ export interface WorkspaceBackupBundle {
   trust: Record<string, unknown>;
   dialog4: Dialog4State;
   journal: unknown[];
+}
+
+// =============================================================================
+// Stage 14C: Real Document Ingestion & Signed Domain Cartridge Packs Types
+// =============================================================================
+
+export interface DocumentIngestRequestInput {
+  filename: string;
+  format?: 'auto' | 'md' | 'txt' | 'csv' | 'json';
+  content: string;
+  version?: string;
+  mode?: 'draft_l2' | 'assert_direct';
+  actor_id?: string;
+  check_anchor_impact?: boolean;
+  max_candidates?: number;
+}
+
+export interface IngestedSection {
+  anchor: string;
+  heading: string;
+  line_start: number;
+  line_end: number;
+  content_hash: string;
+  excerpt: string;
+  mentions: string[];
+}
+
+export interface ExtractedCandidate {
+  row_label: string;
+  col_label: string;
+  relation: string;
+  anchor: string;
+  content_hash: string;
+  candidate_ddl: string;
+  note: string;
+}
+
+export interface ChangedAnchorInfo {
+  file: string;
+  anchor: string;
+  old_hash: string;
+  new_hash: string;
+  affected_direct_count: number;
+  affected_derived_count: number;
+  marked_stale_count: number;
+}
+
+export interface DocumentIngestReport {
+  filename: string;
+  detected_format: string;
+  version: string;
+  mode: string;
+  document_sha256: string;
+  sections_count: number;
+  candidates_count: number;
+  planted_l2_count: number;
+  asserted_facts_count: number;
+  changed_anchors_count: number;
+  total_marked_stale: number;
+  sections: IngestedSection[];
+  candidates: ExtractedCandidate[];
+  planted_l2_cell_ids: string[];
+  changed_anchors: ChangedAnchorInfo[];
+  warnings: string[];
+}
+
+export interface DocumentIngestResponse {
+  revision: number;
+  report: DocumentIngestReport;
+  dialog4: Dialog4State;
+}
+
+export interface DomainCartridgePack {
+  format: 'abrial-cartridge-v1';
+  cartridge_id: string;
+  name: string;
+  version: string;
+  domain: string;
+  description: string;
+  author: string;
+  tags: string[];
+  default_matrix_row_class: string | null;
+  default_matrix_col_class: string | null;
+  schema_and_rules_ddl: string;
+  sample_queries: string[];
+  sample_dialog4_prompts: string[];
+  created_at: number;
+  pack_sha256: string;
+  signer_id: string | null;
+  signer_pubkey_hex: string | null;
+  signature_hex: string | null;
+}
+
+export interface CartridgeCatalogResponse {
+  count: number;
+  cartridges: DomainCartridgePack[];
+}
+
+export interface CartridgeVerifyResponse {
+  valid: boolean;
+  cartridge_id: string;
+  name: string;
+  version: string;
+  domain: string;
+  pack_sha256: string;
+  ed25519_verified: boolean;
+  signer_id: string | null;
+  signer_pubkey_hex: string | null;
+}
+
+export interface CartridgeInstallReport {
+  cartridge_id: string;
+  name: string;
+  version: string;
+  pack_sha256: string;
+  ed25519_verified: boolean;
+  classes_loaded: number;
+  links_loaded: number;
+  rules_loaded: number;
+  facts_loaded: number;
+  tests: TestSuiteReport;
+}
+
+export interface CartridgeInstallResponse {
+  revision: number;
+  dry_run: boolean;
+  report: CartridgeInstallReport;
 }

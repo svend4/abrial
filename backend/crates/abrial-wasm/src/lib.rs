@@ -14,8 +14,8 @@ use abrial_core::json::{
     analysis_report_to_json, anchor_impact_report_to_json, auditor_bundle_check_to_json,
     crdt_op_to_json, crdt_sync_report_to_json, dataflow_graph_to_json, dataflow_preview_to_json,
     dialog4_command_result_to_json, dialog4_state_to_json, distill_report_to_json,
-    hypertable_page_to_json, impact_report_to_json, intervention_report_to_json, json_str,
-    living_doc_report_to_json, load_report_to_json, ltl_report_to_json, matrix2d_to_json,
+    hypertable_page_to_json, impact_report_to_json, intervention_report_to_json, json_opt_str,
+    json_str, living_doc_report_to_json, load_report_to_json, ltl_report_to_json, matrix2d_to_json,
     matrix_graph_projection_to_json, matrix_verify_report_to_json, nl_compile_report_to_json,
     parse_crdt_op_json, parse_dataflow_graph_json, parse_trust_store_json,
     provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, rca_report_to_json,
@@ -23,12 +23,13 @@ use abrial_core::json::{
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_network_sql, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl,
-    parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph, sql_export_report_to_json,
-    verify_auditor_bundle_json, verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel,
-    CrdtOpKind, CrdtReplica, Ed25519Keypair, FactId, HypertableQuery, JsonValue, LivingDocOptions,
-    LtlFormula, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions,
-    SqlDialect,
+    builtin_cartridge_catalog, document_ingest_report_to_json, export_ddl, export_network_sql,
+    export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl, parse_ddl_to_dataflow, parse_json,
+    refresh_dataflow_graph, sql_export_report_to_json, verify_auditor_bundle_json,
+    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CrdtOpKind, CrdtReplica,
+    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId,
+    HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter,
+    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
 };
 use abrial_macro::{eval_template, MacroOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -1374,6 +1375,114 @@ pub fn exec_json_str(input: &str) -> String {
                 sql_export_report_to_json(&rep)
             )
         }
+        "ingest_document" => {
+            let Some(content) = req
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return err_json("MISSING_CONTENT", "Field 'content' is required");
+            };
+            let filename = req
+                .get("filename")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("document.md")
+                .to_string();
+            let format_raw = req
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("auto");
+            let Some(format) = DocumentFormat::parse(format_raw) else {
+                return err_json(
+                    "INVALID_FORMAT",
+                    &format!("Unsupported format '{format_raw}'"),
+                );
+            };
+            let mode_raw = req
+                .get("mode")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("draft_l2");
+            let Some(mode) = IngestMode::parse(mode_raw) else {
+                return err_json(
+                    "INVALID_INGEST_MODE",
+                    &format!("Unsupported mode '{mode_raw}'"),
+                );
+            };
+            let version = req
+                .get("version")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("v1")
+                .to_string();
+            let actor_id = req
+                .get("actor_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("wasm_doc_ingestor")
+                .to_string();
+            let check_anchor_impact = req
+                .get("check_anchor_impact")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let max_candidates = req
+                .get("max_candidates")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(40)
+                .clamp(1, 200) as usize;
+            let ingest_req = DocumentIngestRequest {
+                filename,
+                format,
+                content: content.to_string(),
+                version,
+                mode,
+                actor_id,
+                check_anchor_impact,
+                timestamp: req
+                    .get("timestamp")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                max_candidates,
+            };
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.ingest_document(&ingest_req) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{},\"exported_ddl\":{}}}",
+                    document_ingest_report_to_json(&rep),
+                    json_str(&export_ddl(&net))
+                ),
+                Err(e) => err_json("INGEST_ERROR", &e.to_string()),
+            }
+        }
+        "cartridge_catalog" => {
+            let items: Vec<String> = builtin_cartridge_catalog()
+                .iter()
+                .map(DomainCartridgePack::to_json)
+                .collect();
+            format!(
+                "{{\"ok\":true,\"count\":{},\"cartridges\":[{}]}}",
+                items.len(),
+                items.join(",")
+            )
+        }
+        "cartridge_verify" => {
+            let Some(pack_val) = req.get("pack") else {
+                return err_json("MISSING_PACK", "Field 'pack' is required");
+            };
+            match DomainCartridgePack::parse_and_verify(pack_val) {
+                Ok(pack) => format!(
+                    "{{\"ok\":true,\"valid\":true,\"cartridge_id\":{},\"name\":{},\"version\":{},\"domain\":{},\"pack_sha256\":{},\"ed25519_verified\":{},\"signer_id\":{}}}",
+                    json_str(&pack.cartridge_id),
+                    json_str(&pack.name),
+                    json_str(&pack.version),
+                    json_str(&pack.domain),
+                    json_str(&pack.pack_sha256),
+                    pack.signature_hex.is_some(),
+                    json_opt_str(pack.signer_id.as_deref())
+                ),
+                Err(msg) => err_json("CARTRIDGE_INTEGRITY_FAILED", &msg),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1598,6 +1707,43 @@ mod tests {
         assert!(
             sql_out.contains("PRAGMA journal_mode = WAL;"),
             "sql_out: {sql_out}"
+        );
+
+        // 11. Stage 14C WASM ops: ingest_document, cartridge_catalog & cartridge_verify
+        let ing_out = exec_json_str(
+            r##"{
+              "op": "ingest_document",
+              "filename": "notes.md",
+              "mode": "draft_l2",
+              "content": "# Controls\nEnforce `RBAC_Gate` per `REQ-07`.\n"
+            }"##,
+        );
+        assert!(ing_out.contains("\"ok\":true"), "ing_out: {ing_out}");
+        assert!(
+            ing_out.contains("\"detected_format\":\"markdown\""),
+            "ing_out: {ing_out}"
+        );
+
+        let cat_out = exec_json_str(r#"{"op":"cartridge_catalog"}"#);
+        let cat_val = parse_json(&cat_out).unwrap();
+        let pack0 = &cat_val.get("cartridges").unwrap().as_array().unwrap()[0];
+        let pack0_json = DomainCartridgePack::parse_and_verify(pack0)
+            .unwrap()
+            .to_json();
+        let ver_ok = exec_json_str(&format!(
+            "{{\"op\":\"cartridge_verify\",\"pack\":{pack0_json}}}"
+        ));
+        assert!(
+            ver_ok.contains("\"ed25519_verified\":true"),
+            "ver_ok: {ver_ok}"
+        );
+        let tampered_pack = pack0_json.replace("Technical Architecture", "Tampered Architecture");
+        let ver_bad = exec_json_str(&format!(
+            "{{\"op\":\"cartridge_verify\",\"pack\":{tampered_pack}}}"
+        ));
+        assert!(
+            ver_bad.contains("CARTRIDGE_INTEGRITY_FAILED"),
+            "ver_bad: {ver_bad}"
         );
     }
 }

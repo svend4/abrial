@@ -12,6 +12,7 @@ import {
   HealthResponse,
   WorkspaceSummary,
 } from './api/client';
+import CartridgeIngestWorkbench from './components/CartridgeIngestWorkbench';
 import Dialog4Workbench from './components/Dialog4Workbench';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
@@ -322,6 +323,9 @@ export const AppShell: React.FC = () => {
         <NavLink to="/studio" className={({ isActive }) => (isActive ? 'active' : '')}>
           Rule Studio &amp; Docs
         </NavLink>
+        <NavLink to="/cartridges" className={({ isActive }) => (isActive ? 'active' : '')}>
+          Docs &amp; Cartridges
+        </NavLink>
       </nav>
 
       {showCreateForm && (
@@ -525,6 +529,18 @@ export const AppShell: React.FC = () => {
             path="/studio"
             element={
               <RuleStudioDocsWorkbench
+                kbId={selectedKbId}
+                workspaceName={activeWorkspace?.name}
+                revision={activeWorkspace?.revision}
+                refreshKey={refreshTick}
+                onWorkspaceMutated={handleWorkspaceMutated}
+              />
+            }
+          />
+          <Route
+            path="/cartridges"
+            element={
+              <CartridgeIngestWorkbench
                 kbId={selectedKbId}
                 workspaceName={activeWorkspace?.name}
                 revision={activeWorkspace?.revision}

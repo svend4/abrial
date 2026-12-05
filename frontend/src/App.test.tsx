@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './App';
+import CartridgeIngestWorkbench from './components/CartridgeIngestWorkbench';
 import Dialog4Workbench from './components/Dialog4Workbench';
 import FactList from './components/FactList';
 import HypertableView from './components/HypertableView';
@@ -3188,5 +3189,172 @@ describe('Abrial Frontend UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Проверить и восстановить из Backup' }));
     expect(await screen.findByText(/Восстановлено из проверенного бэкапа \(rev #4/)).toBeInTheDocument();
+  });
+
+  it('supports Stage 14C document ingest drift alert, cartridge catalog install, export and verification', async () => {
+    const samplePack = {
+      format: 'abrial-cartridge-v1',
+      cartridge_id: 'regulatory-compliance',
+      name: 'Regulatory & Legal Document Applicability Audit',
+      version: '1.0.0',
+      domain: 'legal_compliance',
+      description: 'Enforces Mentioned != Applicable separation',
+      author: 'Abrial Core Team',
+      tags: ['compliance', 'documents'],
+      default_matrix_row_class: 'RegDocument',
+      default_matrix_col_class: 'RegClause',
+      schema_and_rules_ddl: 'RegDocument:CLASS()\n',
+      sample_queries: ['RegMention(D, C, E, V, S)'],
+      sample_dialog4_prompts: [],
+      created_at: 1770000000,
+      pack_sha256: 'a'.repeat(64),
+      signer_id: 'abrial_official',
+      signer_pubkey_hex: 'b'.repeat(64),
+      signature_hex: 'c'.repeat(128),
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/cartridges/catalog')) {
+        return jsonResponse({ count: 1, cartridges: [samplePack] });
+      }
+      if (url.includes('/ingest/document') && method === 'POST') {
+        return jsonResponse({
+          revision: 5,
+          report: {
+            filename: 'architecture_spec.md',
+            detected_format: 'markdown',
+            version: 'v2',
+            mode: 'draft_l2',
+            document_sha256: 'd'.repeat(64),
+            sections_count: 1,
+            candidates_count: 1,
+            planted_l2_count: 1,
+            asserted_facts_count: 0,
+            changed_anchors_count: 1,
+            total_marked_stale: 2,
+            sections: [
+              {
+                anchor: 'access-audit-architecture',
+                heading: 'Access & Audit Architecture',
+                line_start: 1,
+                line_end: 3,
+                content_hash: '1122334455667788',
+                excerpt: 'ApiGateway delegates to AuthService',
+                mentions: ['ApiGateway', 'REQ-01'],
+              },
+            ],
+            candidates: [
+              {
+                row_label: 'Access_Audit_Architecture',
+                col_label: 'REQ_01',
+                relation: 'Mentions',
+                anchor: 'access-audit-architecture',
+                content_hash: '1122334455667788',
+                candidate_ddl: 'Mentions(Access_Audit_Architecture, REQ_01, "Access", "v2", "mentioned")',
+                note: 'Mention in Access & Audit Architecture (status=mentioned)',
+              },
+            ],
+            planted_l2_cell_ids: ['c-0001'],
+            changed_anchors: [
+              {
+                file: 'architecture_spec.md',
+                anchor: 'access-audit-architecture',
+                old_hash: '0000111122223333',
+                new_hash: '1122334455667788',
+                affected_direct_count: 1,
+                affected_derived_count: 1,
+                marked_stale_count: 2,
+              },
+            ],
+            warnings: [],
+          },
+          dialog4: {
+            version: 1,
+            rows: [],
+            cols: [],
+            avg_score_10: 0,
+            next_msg_seq: 1,
+            next_cell_seq: 1,
+            next_action_seq: 0,
+            stream: [],
+            cells: [],
+            actions: [],
+          },
+        });
+      }
+      if (url.includes('/cartridges/install') && method === 'POST') {
+        return jsonResponse({
+          revision: 6,
+          dry_run: false,
+          report: {
+            cartridge_id: 'regulatory-compliance',
+            name: 'Regulatory & Legal Document Applicability Audit',
+            version: '1.0.0',
+            pack_sha256: 'a'.repeat(64),
+            ed25519_verified: true,
+            classes_loaded: 2,
+            links_loaded: 2,
+            rules_loaded: 1,
+            facts_loaded: 3,
+            tests: {
+              total: 1,
+              passed: 1,
+              failed: 0,
+              results: [{ name: 'TestIndepGuardian', passed: true, message: 'ok', steps: 2 }],
+            },
+          },
+        });
+      }
+      if (url.includes('/cartridges/export') && method === 'POST') {
+        return jsonResponse(samplePack);
+      }
+      if (url.includes('/cartridges/verify') && method === 'POST') {
+        return jsonResponse({
+          valid: true,
+          cartridge_id: 'regulatory-compliance',
+          name: samplePack.name,
+          version: '1.0.0',
+          domain: 'legal_compliance',
+          pack_sha256: 'a'.repeat(64),
+          ed25519_verified: true,
+          signer_id: 'abrial_official',
+          signer_pubkey_hex: 'b'.repeat(64),
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const onMutated = vi.fn();
+    render(
+      <CartridgeIngestWorkbench
+        kbId="spec-matrix-pilot"
+        workspaceName="Spec Matrix"
+        revision={4}
+        onWorkspaceMutated={onMutated}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Загрузить документ (Ingest)' }));
+    expect(await screen.findByText(/Обнаружен дрейф SourceAnchor/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/access-audit-architecture/)).length).toBeGreaterThanOrEqual(
+      3,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Предметные картриджи/ }));
+    expect(
+      await screen.findByText('Regulatory & Legal Document Applicability Audit'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Установить в KB' }));
+    expect(await screen.findByText(/TestIndepGuardian/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Экспортировать картридж' }));
+    expect(await screen.findByText(/Ed25519 подписан/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Проверить SHA-256/ }));
+    expect(await screen.findByText(/Проверка пройдена \(VALID\)/)).toBeInTheDocument();
+    expect(onMutated).toHaveBeenCalled();
   });
 });

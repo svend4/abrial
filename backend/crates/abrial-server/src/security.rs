@@ -166,7 +166,9 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("POST", ["kb", _, "dataflow", "parse"])
             | ("POST", ["kb", _, "dataflow", "compile"])
             | ("POST", ["kb", _, "docs", "generate"])
-            | ("POST", ["kb", _, "storage", "backup"]) => Role::Viewer,
+            | ("POST", ["kb", _, "storage", "backup"])
+            | ("POST", ["cartridges", "verify"])
+            | ("POST", ["kb", _, "cartridges", "export"]) => Role::Viewer,
 
             // All other mutating API calls require Editor
             _ => Role::Editor,

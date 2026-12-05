@@ -312,4 +312,55 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  ingestDocument(payload: {
+    ddl?: string;
+    filename?: string;
+    format?: "auto" | "md" | "txt" | "csv" | "json";
+    content: string;
+    version?: string;
+    mode?: "draft_l2" | "assert_direct";
+    actor_id?: string;
+    check_anchor_impact?: boolean;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      exported_ddl?: string;
+      error?: { code: string; message: string };
+    }>({
+      op: "ingest_document",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
+
+  cartridgeCatalog() {
+    return this.exec<{
+      ok: boolean;
+      count?: number;
+      cartridges?: Record<string, unknown>[];
+      error?: { code: string; message: string };
+    }>({
+      op: "cartridge_catalog",
+    });
+  }
+
+  cartridgeVerify(pack: unknown) {
+    return this.exec<{
+      ok: boolean;
+      valid?: boolean;
+      cartridge_id?: string;
+      name?: string;
+      version?: string;
+      domain?: string;
+      pack_sha256?: string;
+      ed25519_verified?: boolean;
+      signer_id?: string | null;
+      error?: { code: string; message: string };
+    }>({
+      op: "cartridge_verify",
+      pack,
+    });
+  }
 }

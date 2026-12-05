@@ -1,5 +1,6 @@
 pub mod ai2dtab;
 pub mod analysis;
+pub mod cartridge;
 pub mod crdt;
 pub mod custom_prim;
 pub mod dataflow;
@@ -36,6 +37,12 @@ pub mod vr;
 
 pub use ai2dtab::{CombineCardsReport, Matrix2D, MatrixAxisItem, MatrixCard};
 pub use analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
+pub use cartridge::{
+    builtin_cartridge_catalog, cartridge_install_report_to_json, doc_ingest_schema_ddl,
+    document_ingest_report_to_json, CartridgeInstallReport, ChangedAnchorInfo, DocumentFormat,
+    DocumentIngestReport, DocumentIngestRequest, DomainCartridgePack, ExtractedCandidate,
+    IngestMode, IngestedSection,
+};
 pub use crdt::{CrdtConflict, CrdtOp, CrdtOpKind, CrdtReplica, CrdtSyncReport};
 pub use custom_prim::{
     eval_custom_primitive, validate_custom_primitive, CustomPrimitiveDef, PrimParamSpec,

@@ -561,6 +561,19 @@ fn handle_api_v1(
             crate::stage14b::handle_restore_backup(req, id, state)
         }
 
+        // Stage 14C: Real Document Ingestion (SourceAnchor + Drift) & Signed Domain Cartridge Packs
+        ("POST", ["kb", id, "ingest", "document"]) => {
+            crate::stage14c::handle_ingest_document(req, id, state)
+        }
+        ("GET", ["cartridges", "catalog"]) => crate::stage14c::handle_cartridge_catalog(),
+        ("POST", ["cartridges", "verify"]) => crate::stage14c::handle_verify_cartridge(req),
+        ("POST", ["kb", id, "cartridges", "export"]) => {
+            crate::stage14c::handle_export_cartridge(req, id, state)
+        }
+        ("POST", ["kb", id, "cartridges", "install"]) => {
+            crate::stage14c::handle_install_cartridge(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

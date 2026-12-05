@@ -5,16 +5,18 @@ use abrial_core::ddl::ast::Statement;
 use abrial_core::ddl::resolve_fact_args;
 use abrial_core::json::{
     analysis_report_to_json, auditor_bundle_check_to_json, coverage_denominator_to_json,
-    dataflow_graph_to_json, impact_report_to_json, json_str, living_doc_report_to_json,
-    load_report_to_json, matrix_verify_report_to_json, provenance_levels_report_to_json,
-    query_plan_to_json, query_result_to_json, stats_to_json, test_suite_report_to_json,
-    ukif_import_report_to_json,
+    dataflow_graph_to_json, impact_report_to_json, json_opt_str, json_str,
+    living_doc_report_to_json, load_report_to_json, matrix_verify_report_to_json,
+    provenance_levels_report_to_json, query_plan_to_json, query_result_to_json, stats_to_json,
+    test_suite_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    export_ddl, export_network_sql, export_ukif, import_ukif, load_ddl, load_statements, parse_ddl,
-    parse_json, sql_export_report_to_json, verify_auditor_bundle_json, verify_signature_hex,
-    AudienceLevel, DerivationNode, Ed25519Keypair, FactId, LivingDocOptions, MatrixGraphFilter,
-    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
+    document_ingest_report_to_json, export_ddl, export_network_sql, export_ukif, import_ukif,
+    load_ddl, load_statements, parse_ddl, parse_json, sql_export_report_to_json,
+    verify_auditor_bundle_json, verify_signature_hex, AudienceLevel, DerivationNode,
+    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId, IngestMode,
+    LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest,
+    QueryOptions, SqlDialect,
 };
 use std::collections::HashMap;
 use std::env;
@@ -49,6 +51,12 @@ COMMANDS:
       Canonicalize and export a .AB file (excluding immutable Nucleo).
   export-sql <file.ab> [--dialect=sqlite|postgres] [--out=<path>] [--json]
       Export a .AB file into a transactional SQLite (WAL mode) or PostgreSQL SQL script.
+  ingest <doc_file> [--into=<file.ab>] [--format=auto|md|csv|json|txt] [--mode=l2|direct] [--version=v1] [--out=<out.ab>] [--json]
+      Deterministically ingest a document with SourceAnchors and Anchor Impact drift checks.
+  cartridge export <file.ab> [--id=<id>] [--name=<name>] [--domain=<d>] [--seed-hex=<hex>] [--passphrase=<secret>] [--signer=<id>] [--out=<pack.cartridge.json>]
+      Export a .AB knowledge base as a portable SHA-256 + Ed25519 signed abrial-cartridge-v1 pack.
+  cartridge verify <pack.cartridge.json> [--json]
+      Verify SHA-256 digest and Ed25519 signature of a Domain Cartridge pack.
   ukif export <file.ab>
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
@@ -270,6 +278,63 @@ fn main() -> ExitCode {
                     ),
                     other => Err(format!(
                         "unknown ukif subcommand '{other}' (expected 'export' or 'import')"
+                    )),
+                }
+            }
+        }
+        "ingest" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 1 {
+                Err(
+                    "usage: abrial ingest <doc_file> [--into=<file.ab>] [--format=auto|md|csv|json|txt] [--mode=l2|direct] [--version=v1] [--out=<out.ab>] [--json]"
+                        .to_string(),
+                )
+            } else {
+                cmd_ingest(
+                    config,
+                    PathBuf::from(&rest[0]),
+                    get_flag("--into=").map(PathBuf::from),
+                    get_flag("--format=").unwrap_or_else(|| "auto".to_string()),
+                    get_flag("--mode=").unwrap_or_else(|| "l2".to_string()),
+                    get_flag("--version=").unwrap_or_else(|| "v1".to_string()),
+                    get_flag("--out=").map(PathBuf::from),
+                    has_flag("--json"),
+                )
+            }
+        }
+        "cartridge" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            if rest.len() != 2 {
+                Err(
+                    "usage: abrial cartridge export <file.ab> [options] | abrial cartridge verify <pack.cartridge.json> [--json]"
+                        .to_string(),
+                )
+            } else {
+                match rest[0].as_str() {
+                    "export" => cmd_cartridge_export(
+                        config,
+                        PathBuf::from(&rest[1]),
+                        get_flag("--id="),
+                        get_flag("--name="),
+                        get_flag("--domain=").unwrap_or_else(|| "custom".to_string()),
+                        get_flag("--seed-hex="),
+                        get_flag("--passphrase="),
+                        get_flag("--signer="),
+                        get_flag("--out=").map(PathBuf::from),
+                    ),
+                    "verify" => cmd_cartridge_verify(PathBuf::from(&rest[1]), has_flag("--json")),
+                    other => Err(format!(
+                        "unknown cartridge subcommand '{other}' (expected 'export' or 'verify')"
                     )),
                 }
             }
@@ -1575,6 +1640,153 @@ fn cmd_export_sql(
         if !payload.ends_with('\n') {
             println!();
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_ingest(
+    config: NucleoConfig,
+    doc_file: PathBuf,
+    into_ab: Option<PathBuf>,
+    format_raw: String,
+    mode_raw: String,
+    version: String,
+    out_ab: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let format = DocumentFormat::parse(&format_raw)
+        .ok_or_else(|| format!("unsupported --format='{format_raw}' (auto|md|csv|json|txt)"))?;
+    let mode = IngestMode::parse(&mode_raw)
+        .ok_or_else(|| format!("unsupported --mode='{mode_raw}' (l2|direct)"))?;
+    let content = fs::read_to_string(&doc_file)
+        .map_err(|e| format!("failed to read '{}': {e}", doc_file.display()))?;
+    let filename = doc_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document.md")
+        .to_string();
+
+    let mut net = match into_ab {
+        Some(ref path) => load_file_into_network(config, path, false)?.0,
+        None => Network::with_config(config).map_err(|e| e.to_string())?,
+    };
+    let req = DocumentIngestRequest {
+        filename,
+        format,
+        content,
+        version,
+        mode,
+        ..DocumentIngestRequest::default()
+    };
+    let rep = net.ingest_document(&req).map_err(|e| e.to_string())?;
+    if let Some(out_path) = out_ab {
+        let ddl = export_ddl(&net);
+        fs::write(&out_path, ddl)
+            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+    }
+    if json {
+        println!("{}", document_ingest_report_to_json(&rep));
+    } else {
+        println!(
+            "Ingested '{}' ({}, {}, mode={}): {} section(s), {} candidate(s), {} L2 planted, {} direct facts, {} drifted anchor(s) ({} stale)",
+            rep.filename,
+            rep.detected_format.as_str(),
+            rep.version,
+            rep.mode.as_str(),
+            rep.sections.len(),
+            rep.candidates.len(),
+            rep.planted_l2_cell_ids.len(),
+            rep.asserted_facts_count,
+            rep.changed_anchors.len(),
+            rep.total_marked_stale
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_cartridge_export(
+    config: NucleoConfig,
+    file: PathBuf,
+    cartridge_id: Option<String>,
+    name: Option<String>,
+    domain: String,
+    seed_hex: Option<String>,
+    passphrase: Option<String>,
+    signer: Option<String>,
+    out_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-cartridge")
+        .to_string();
+    let cid = cartridge_id.unwrap_or_else(|| stem.clone());
+    let cname = name.unwrap_or(stem);
+    let derived_seed = seed_hex.or_else(|| {
+        passphrase.map(|p| {
+            let who = signer.as_deref().unwrap_or("cartridge_author");
+            Ed25519Keypair::from_passphrase(who, &p).seed_hex()
+        })
+    });
+    let author = signer.clone().unwrap_or_else(|| "abrial-cli".to_string());
+    let pack = DomainCartridgePack::export_from_network(
+        &net,
+        &cid,
+        &cname,
+        "1.0.0",
+        &domain,
+        &format!("Exported from {}", file.display()),
+        &author,
+        0,
+        signer,
+        derived_seed.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let payload = pack.to_json();
+    if let Some(path) = out_path {
+        fs::write(&path, &payload)
+            .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+        println!(
+            "Exported cartridge '{}' (sha256={}, signed={}) to '{}'",
+            pack.cartridge_id,
+            pack.pack_sha256,
+            pack.signature_hex.is_some(),
+            path.display()
+        );
+    } else {
+        println!("{payload}");
+    }
+    Ok(())
+}
+
+fn cmd_cartridge_verify(pack_file: PathBuf, json: bool) -> Result<(), String> {
+    let raw = fs::read_to_string(&pack_file)
+        .map_err(|e| format!("failed to read '{}': {e}", pack_file.display()))?;
+    let val = parse_json(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let pack = DomainCartridgePack::parse_and_verify(&val)?;
+    if json {
+        println!(
+            "{{\"valid\":true,\"cartridge_id\":{},\"name\":{},\"version\":{},\"domain\":{},\"pack_sha256\":{},\"ed25519_verified\":{},\"signer_id\":{}}}",
+            json_str(&pack.cartridge_id),
+            json_str(&pack.name),
+            json_str(&pack.version),
+            json_str(&pack.domain),
+            json_str(&pack.pack_sha256),
+            pack.signature_hex.is_some(),
+            json_opt_str(pack.signer_id.as_deref())
+        );
+    } else {
+        println!(
+            "OK cartridge '{}' v{} ({}) — sha256={}, ed25519_verified={}",
+            pack.cartridge_id,
+            pack.version,
+            pack.domain,
+            pack.pack_sha256,
+            pack.signature_hex.is_some()
+        );
     }
     Ok(())
 }
