@@ -1,0 +1,35 @@
+# Отдельный тестовый стенд для другой компании (партнёра).
+# Свой сервер, свои данные (том partner_data), свои ключи (.env.partner.local, в git не попадает).
+# Пилотный стек (docker-compose.yml + docker-compose.pilot.yml) он не видит и не трогает.
+# Без встроенных демо-баз (среди них материалы 2006 года, права на которые не решены) и без
+# интерфейса: партнёр работает через API со своим ключом.
+# Порт слушает только 127.0.0.1: снаружи стенд не виден, пока владелец не решит открыть его
+# (туннель или отдельный сервер, обязательно с HTTPS). Подробности: docs/pilot/PARTNER_STAND.ru.md
+#
+# Запуск из корня репозитория:
+#   docker compose -p abrial_partner -f docker-compose.partner.yml --env-file .env.partner.local up -d --build
+services:
+  partner_backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: abrial_partner_server
+    command: ["--no-demos"]
+    environment:
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      DATA_DIR: "/data/workspaces"
+      ABRIAL_API_KEYS: "${ABRIAL_API_KEYS:?ABRIAL_API_KEYS must be set in .env.partner.local}"
+    ports:
+      - "127.0.0.1:${ABRIAL_PARTNER_PORT:-8002}:8000"
+    volumes:
+      - partner_data:/data/workspaces
+    networks:
+      - partner_network
+
+volumes:
+  partner_data:
+
+networks:
+  partner_network:
+    driver: bridge
