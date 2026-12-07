@@ -1,0 +1,13 @@
+[package]
+name = "abrial-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly (wasm32-unknown-unknown) C-ABI JSON bridge for local-first Abrial execution"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+abrial-core = { path = "../abrial-core" }
+abrial-macro = { path = "../abrial-macro" }

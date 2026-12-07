@@ -1,126 +1,85 @@
-.PHONY: help setup build test dev run clean fmt lint docker-up docker-down migrate seed
+.PHONY: help build build-frontend build-all test test-backend test-frontend check type-check fmt fmt-check lint lint-frontend dev-server dev-frontend demo docker-up docker-down docker-logs clean
 
 help:
-	@echo "Abrial Development Commands"
-	@echo "=============================="
+	@echo "Abrial Active Semantic Network (Backend + Web API + Frontend)"
+	@echo "============================================================="
 	@echo ""
-	@echo "Setup & Installation:"
-	@echo "  make setup          Install all dependencies (Rust + Node)"
-	@echo "  make build          Build both backend and frontend"
-	@echo ""
-	@echo "Development:"
-	@echo "  make dev            Start dev environment (docker + cargo run)"
-	@echo "  make run            Run backend only (cargo run)"
-	@echo "  make test           Run all tests"
-	@echo "  make fmt            Format code (cargo fmt + prettier)"
-	@echo "  make lint           Lint code (clippy + eslint)"
-	@echo ""
-	@echo "Docker:"
-	@echo "  make docker-up      Start PostgreSQL, Redis, Elasticsearch"
-	@echo "  make docker-down    Stop all containers"
-	@echo "  make docker-logs    View container logs"
-	@echo "  make docker-clean   Remove all containers and volumes"
-	@echo ""
-	@echo "Database:"
-	@echo "  make migrate        Run database migrations"
-	@echo "  make seed           Seed database with example data"
-	@echo ""
-	@echo "Cleanup:"
-	@echo "  make clean          Remove build artifacts"
-	@echo ""
-
-setup:
-	@echo "Installing Rust dependencies..."
-	cd backend && cargo build
-	@echo "Installing Node.js dependencies..."
-	cd frontend && npm install
-	@echo "✓ Setup complete!"
+	@echo "  make build          Build Rust workspace (abrial-core, abrial-cli, abrial-server)"
+	@echo "  make build-frontend Build production React/Vite bundle"
+	@echo "  make build-all      Build both backend and frontend"
+	@echo "  make test           Run all backend and frontend tests"
+	@echo "  make test-backend   Run Rust workspace unit, integration, CLI, and HTTP tests"
+	@echo "  make test-frontend  Run Vitest frontend test suite"
+	@echo "  make check          Fast cargo check + TypeScript type-check"
+	@echo "  make lint           Run clippy (-D warnings) and ESLint (--max-warnings 0)"
+	@echo "  make fmt            Format Rust code with rustfmt"
+	@echo "  make fmt-check      Verify Rust formatting"
+	@echo "  make dev-server     Run persistent abrial-server on http://127.0.0.1:8000"
+	@echo "  make dev-frontend   Run Vite dev server on http://127.0.0.1:3000"
+	@echo "  make demo           Run CLI verification against class1.AB and TestDB.ab"
+	@echo "  make docker-up      Build and start persistent backend + frontend via Docker Compose"
+	@echo "  make docker-down    Stop Docker Compose stack (preserves abrial_data volume)"
+	@echo "  make docker-logs    Tail Docker Compose logs"
+	@echo "  make clean          Remove Cargo and Vite build artifacts"
 
 build:
-	@echo "Building backend..."
-	cd backend && cargo build --release
-	@echo "Building frontend..."
-	cd frontend && npm run build
-	@echo "✓ Build complete!"
+	cd backend && cargo build --workspace --release
 
-test:
-	@echo "Running Rust tests..."
-	cd backend && cargo test
-	@echo "Running TypeScript tests..."
-	cd frontend && npm test
-	@echo "✓ Tests complete!"
+build-frontend:
+	npm --prefix frontend run build
 
-dev:
-	@echo "Starting development environment..."
-	docker-compose up -d
-	@echo "Waiting for services to be ready..."
-	sleep 5
-	@echo "Starting backend server..."
-	cd backend && cargo run
+build-all: build build-frontend
 
-run:
-	@echo "Starting backend server..."
-	cd backend && cargo run
+test: test-backend test-frontend
 
-fmt:
-	@echo "Formatting Rust code..."
-	cd backend && cargo fmt
-	@echo "Formatting TypeScript/React..."
-	cd frontend && npm run format || npx prettier --write src
-	@echo "✓ Code formatted!"
+test-backend:
+	cd backend && cargo test --workspace
 
-lint:
-	@echo "Linting Rust code..."
-	cd backend && cargo clippy -- -D warnings
-	@echo "Linting TypeScript/React..."
-	cd frontend && npm run lint || npx eslint src --max-warnings 0
-	@echo "✓ Linting complete!"
-
-docker-up:
-	@echo "Starting Docker containers..."
-	docker-compose up -d
-	@echo "Waiting for services..."
-	sleep 10
-	@echo "✓ Services running!"
-	@echo ""
-	@echo "Services:"
-	@echo "  PostgreSQL:    localhost:5432 (user: abrial_dev, pass: dev_password_123)"
-	@echo "  Redis:         localhost:6379"
-	@echo "  Elasticsearch: http://localhost:9200"
-
-docker-down:
-	@echo "Stopping containers..."
-	docker-compose down
-	@echo "✓ Containers stopped"
-
-docker-logs:
-	docker-compose logs -f
-
-docker-clean:
-	@echo "Removing all containers and volumes..."
-	docker-compose down -v
-	@echo "✓ Cleaned!"
-
-migrate:
-	@echo "Running database migrations..."
-	psql -h localhost -U abrial_dev -d abrial -f backend/migrations/001_initial_schema.sql
-	@echo "✓ Migrations complete!"
-
-seed:
-	@echo "Seeding database with example data..."
-	psql -h localhost -U abrial_dev -d abrial -f backend/migrations/002_seed_data.sql
-	@echo "✓ Database seeded!"
-
-clean:
-	@echo "Cleaning build artifacts..."
-	cd backend && cargo clean
-	cd frontend && rm -rf node_modules build dist
-	@echo "✓ Cleaned!"
+test-frontend:
+	npm --prefix frontend test
 
 check:
-	@echo "Running checks..."
-	cd backend && cargo check
-	cd frontend && npm run type-check
-	@echo "✓ All checks passed!"
+	cd backend && cargo check --workspace --all-targets
+	npm --prefix frontend run type-check
+
+type-check:
+	npm --prefix frontend run type-check
+
+fmt:
+	cd backend && cargo fmt --all
+
+fmt-check:
+	cd backend && cargo fmt --all -- --check
+
+lint: lint-frontend
+	cd backend && cargo clippy --workspace --all-targets -- -D warnings
+
+lint-frontend:
+	npm --prefix frontend run lint
+
+dev-server:
+	cd backend && cargo run --bin abrial-server -- --host 127.0.0.1 --port 8000 --roget-path ../class1.AB --data-dir ../data_local
+
+dev-frontend:
+	npm --prefix frontend run dev
+
+demo:
+	cd backend && cargo run --bin abrial -- check ../class1.AB
+	cd backend && cargo run --bin abrial -- check ../TestDB.ab
+	cd backend && cargo run --bin abrial -- inspect ../class1.AB --stats
+	cd backend && cargo run --bin abrial -- query ../class1.AB "ISA(Sub, List)"
+
+docker-up:
+	docker compose up --build -d
+
+docker-down:
+	docker compose down
+
+docker-logs:
+	docker compose logs -f
+
+clean:
+	cd backend && cargo clean
+	rm -rf frontend/dist
 
 .DEFAULT_GOAL := help

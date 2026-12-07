@@ -1,70 +1,60 @@
-version: '3.8'
-
 services:
-  postgres:
-    image: postgres:15-alpine
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: abrial_server
     environment:
-      POSTGRES_USER: abrial_dev
-      POSTGRES_PASSWORD: dev_password_123
-      POSTGRES_DB: abrial
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      ROGET_DDL_PATH: "/data/class1.AB"
+      DATA_DIR: "/data/workspaces"
     ports:
-      - "5432:5432"
+      - "${ABRIAL_API_PORT:-8000}:8000"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - ./class1.AB:/data/class1.AB:ro
+      - abrial_data:/data/workspaces
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U abrial_dev"]
+      test: ["CMD", "/usr/local/bin/abrial-server", "--healthcheck", "127.0.0.1:8000"]
       interval: 10s
-      timeout: 5s
+      timeout: 3s
       retries: 5
+    networks:
+      - abrial_network
 
-  redis:
-    image: redis:7-alpine
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: abrial_frontend
     ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.0
-    environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - xpack.security.transport.ssl.enabled=false
-      - ES_JAVA_OPTS=-Xms512m -Xmx512m
-    ports:
-      - "9200:9200"
-      - "9300:9300"
-    volumes:
-      - elasticsearch_data:/usr/share/elasticsearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  api:
-    image: abrial-api:latest
-    environment:
-      DATABASE_URL: postgresql://abrial_dev:dev_password_123@postgres:5432/abrial
-      REDIS_URL: redis://redis:6379
-      ELASTICSEARCH_URL: http://elasticsearch:9200
-      JWT_SECRET: abrial_jwt_secret_key_production_2026
-    ports:
-      - "8000:8000"
+      - "${ABRIAL_UI_PORT:-3000}:80"
     depends_on:
-      postgres:
+      backend:
         condition: service_healthy
-      redis:
-        condition: service_healthy
-      elasticsearch:
-        condition: service_healthy
+    networks:
+      - abrial_network
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: abrial_postgres
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: "${ABRIAL_PG_DB:-abrial}"
+      POSTGRES_USER: "${ABRIAL_PG_USER:-abrial}"
+      POSTGRES_PASSWORD: "${ABRIAL_PG_PASSWORD:-abrial_dev}"
+    ports:
+      - "${ABRIAL_PG_PORT:-5432}:5432"
+    volumes:
+      - abrial_pg_data:/var/lib/postgresql/data
+      - ./backend/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    networks:
+      - abrial_network
 
 volumes:
-  postgres_data:
-  redis_data:
-  elasticsearch_data:
+  abrial_data:
+  abrial_pg_data:
+
+networks:
+  abrial_network:
+    driver: bridge
