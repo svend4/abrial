@@ -18,6 +18,9 @@ frontend/public/wasm/*.wasm
 # Abrial binary memory snapshots & local persistent dev data
 *.am
 *.AM
+*.db
+*.db-wal
+*.db-shm
 data_local/
 
 # IDE & OS metadata
