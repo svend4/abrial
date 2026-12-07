@@ -1,0 +1,429 @@
+{
+  "repository": "svend4/AI2DTab",
+  "analysis_date": "2026-12-02",
+  "description": "Comprehensive analysis of all branches in AI2DTab repository",
+  "branches": [
+    {
+      "name": "main",
+      "purpose": "Main development branch - baseline for all other branches",
+      "tech_stack": {
+        "frontend": ["React", "TypeScript", "TSX"],
+        "backend": ["Node.js", "Vite"],
+        "database": ["SQLite (Python engine)"],
+        "orm": ["Kysely"],
+        "auth": ["better-auth"],
+        "ui": ["Radix UI"]
+      },
+      "architecture": {
+        "type": "Full-stack monorepo",
+        "frontend": "React + TypeScript SPA with Vite",
+        "backend": "Node.js with Python engine integration",
+        "storage": "SQLite with Kysely ORM wrapper",
+        "deployment": "Vite + Express-like setup"
+      },
+      "key_features": [
+        "2D table interface for AI dialogues (L1-L4 levels)",
+        "Authentication system with better-auth",
+        "Session management",
+        "Command bar interface",
+        "Cycle board visualization",
+        "Python engine for logic (pm.py)"
+      ],
+      "file_statistics": {
+        "total_files": 243,
+        "typescript_files": 47,
+        "tsx_files": 15,
+        "python_files": 6,
+        "json_files": 12,
+        "markdown_files": 87,
+        "src_files": 62
+      },
+      "key_files": [
+        "package.json (workspace config)",
+        "tsconfig.json",
+        "vite.config.ts",
+        "eslint.config.mjs",
+        "engine/pm.py (main engine)",
+        "engine/schema.sql",
+        "engine/LANG.md (command language spec)",
+        "src/components/ (UI components)",
+        "src/lib/app-data/ (app logic)",
+        "src/lib/auth/ (authentication)",
+        ".grok/ (81 skills for AI assistance)"
+      ],
+      "git_stats": {
+        "total_commits": 4,
+        "commits_ahead_of_main": 0,
+        "commits_behind_main": 0
+      },
+      "status": "stable",
+      "maturity": "baseline",
+      "notes": "Foundation branch with basic implementation of 2D table concept with Python-based engine"
+    },
+    {
+      "name": "docs/add-readme-ru",
+      "purpose": "Documentation branch - Russian README with comprehensive project description",
+      "tech_stack": {
+        "same_as": "main"
+      },
+      "architecture": {
+        "same_as": "main"
+      },
+      "key_features": [
+        "Extensive Russian documentation",
+        "L1-L4 level concept explanation",
+        "Project structure overview",
+        "Usage examples"
+      ],
+      "file_statistics": {
+        "total_files": 243,
+        "differences_from_main": "Only README.md is extended with Russian content"
+      },
+      "key_files": [
+        "README.md (1,500+ lines of Russian documentation)",
+        "engine/README.md"
+      ],
+      "git_stats": {
+        "total_commits": 5,
+        "commits_ahead_of_main": 1,
+        "commits_behind_main": 0,
+        "latest_commit": "docs: expand Russian README.md"
+      },
+      "status": "active",
+      "maturity": "documentation",
+      "notes": "Branch dedicated to comprehensive Russian documentation of the entire project"
+    },
+    {
+      "name": "codex/readme-overview-20261118",
+      "purpose": "Documentation branch - project overview and structure documentation",
+      "tech_stack": {
+        "same_as": "main"
+      },
+      "key_features": [
+        "High-level project overview",
+        "Component structure documentation",
+        "Integration points"
+      ],
+      "file_statistics": {
+        "total_files": 243,
+        "differences_from_main": "README.md with concise project overview"
+      },
+      "git_stats": {
+        "total_commits": 5,
+        "commits_ahead_of_main": 1,
+        "commits_behind_main": 0,
+        "latest_commit": "Document project overview"
+      },
+      "status": "active",
+      "maturity": "documentation",
+      "notes": "Branch for structured project documentation and codex entries"
+    },
+    {
+      "name": "claude/pensive-tesla-qb0rt4",
+      "purpose": "Active development - Cards system evaluation and engine improvements (Python)",
+      "tech_stack": {
+        "frontend": ["React", "TypeScript", "TSX"],
+        "backend": ["Node.js"],
+        "database": ["SQLite"],
+        "engine": ["Python (pm.py)"],
+        "evaluation": ["Python evaluation framework"]
+      },
+      "architecture": {
+        "type": "Full-stack with advanced evaluation system",
+        "new_subsystems": [
+          "engine/cards/ - Cards evaluation system",
+          "engine/cards/eval/ - Evaluation framework with data",
+          "Expanded test suite for pm.py"
+        ]
+      },
+      "key_features": [
+        "Advanced Python engine (pm.py) with --ids parameter support",
+        "Cards evaluation system (engine/cards/)",
+        "Evaluation framework with datasets (engine/cards/eval/)",
+        "Transaction support for bulk writes",
+        "Extensive test coverage",
+        "Transactions, journal events, audit features",
+        "SUPERSEDE command for record replacement"
+      ],
+      "file_statistics": {
+        "total_files": 458,
+        "typescript_files": 76,
+        "tsx_files": 18,
+        "python_files": 33,
+        "json_files": 149,
+        "markdown_files": 99,
+        "src_files": 95
+      },
+      "key_files": [
+        "engine/pm.py (enhanced engine)",
+        "engine/cards/cards.py (cards system)",
+        "engine/cards/eval/ (evaluation suite)",
+        "engine/cards/eval/data/ (candidate and question datasets)",
+        "src/lib/pm-*.ts (PM API, request, execution)",
+        "src/lib/desk-*.ts (desk operations)",
+        "src/lib/kit-*.ts (kit operations)"
+      ],
+      "git_stats": {
+        "total_commits": 69,
+        "commits_ahead_of_main": 66,
+        "commits_behind_main": 1,
+        "latest_commits": [
+          "docs: the transaction and --ids items are closed; PR #3 is the site-and-engine branch",
+          "engine: --ids refuses a command word or a set name in place of the list (AUD-15)",
+          "engine: the id-list check and the bulk write share one transaction (AUD-15)"
+        ]
+      },
+      "pull_request": "#2 (Draft)",
+      "status": "active",
+      "maturity": "experimental",
+      "notes": "Most active development branch with 66 commits ahead of main. Implements advanced features: cards evaluation system, enhanced Python engine with transaction support, bulk operations with --ids parameter. Contains extensive evaluation datasets."
+    },
+    {
+      "name": "claude/pensive-tesla-qb0rt4-site-engine",
+      "purpose": "Integration branch - Combines website and engine improvements",
+      "tech_stack": {
+        "frontend": ["React", "TypeScript", "TSX"],
+        "backend": ["Node.js"],
+        "database": ["SQLite"],
+        "engine": ["Python (pm.py with tests)"]
+      },
+      "architecture": {
+        "type": "Full-stack with site-engine integration",
+        "focus": "Harmonizing site interface with engine implementation"
+      },
+      "key_features": [
+        "REPAIR command with confirmed list (owner decision 1)",
+        "Enhanced engine/test_pm.py test suite",
+        "Invariant checking: client code doesn't reach server modules",
+        "Cell migration before writes",
+        "Read-only operations don't modify database"
+      ],
+      "file_statistics": {
+        "total_files": 283,
+        "typescript_files": 76,
+        "tsx_files": 18,
+        "python_files": 7,
+        "json_files": 13,
+        "markdown_files": 87,
+        "src_files": 95
+      },
+      "key_files": [
+        "engine/test_pm.py (new test suite)",
+        "engine/pm.py",
+        "src/lib/pm-*.ts (PM API)",
+        "src/lib/desk-*.ts (desk operations)"
+      ],
+      "git_stats": {
+        "total_commits": 35,
+        "commits_ahead_of_main": 32,
+        "commits_behind_main": 1,
+        "latest_commits": [
+          "engine: --ids refuses a command word or a set name in place of the list (AUD-15)",
+          "engine: the id-list check and the bulk write share one transaction (AUD-15)",
+          "REPAIR returns canon to raw only with a confirmed list (owner decision 1)",
+          "tests: client code does not reach server modules or Node file and process APIs (invariant 2)"
+        ]
+      },
+      "pull_request": "#3 (Draft)",
+      "status": "active",
+      "maturity": "experimental",
+      "notes": "Branch for integrating website and engine work. 32 commits ahead of main. Focus on site-engine harmony: REPAIR command improvements, invariant testing, cell migration, read-only guarantees."
+    },
+    {
+      "name": "ccr-16458c8b-rhgxsh",
+      "purpose": "TypeScript engine rewrite - v2.1 implementation with TypeScript engine",
+      "tech_stack": {
+        "frontend": ["React", "TypeScript", "TSX"],
+        "backend": ["Node.js"],
+        "database": ["IndexedDB", "SQLite (fallback)"],
+        "engine": ["TypeScript (pure functions)", "No Python"],
+        "storage": "IndexedDB with localStorage fallback"
+      },
+      "architecture": {
+        "type": "Full-stack with TypeScript engine migration",
+        "major_change": "Complete rewrite of engine from Python to TypeScript",
+        "engine_location": "src/engine/ (TypeScript modules)",
+        "data_storage": "IndexedDB instead of SQLite for browser",
+        "performance": "Optimized planting: 1.7s instead of 35s"
+      },
+      "key_features": [
+        "Complete TypeScript engine implementation (pure functions)",
+        "IndexedDB storage with localStorage fallback",
+        "Link graph visualization component",
+        "Engine modules: cells, plant, merge, hash, validate, sets",
+        "Extensive engine tests (engine.test.ts, plant.test.ts)",
+        "Storage tests (storage.test.mjs)",
+        "Performance optimizations (1.7s planting vs 35s)",
+        "Corpus experimentation",
+        "Second review corrections"
+      ],
+      "file_statistics": {
+        "total_files": 297,
+        "typescript_files": 54,
+        "tsx_files": 17,
+        "python_files": 6,
+        "json_files": 16,
+        "markdown_files": 92,
+        "src_files": 72
+      },
+      "key_files": [
+        "src/engine/engine.ts (main engine logic)",
+        "src/engine/engine.test.ts",
+        "src/engine/plant.ts (record planting)",
+        "src/engine/plant.test.ts",
+        "src/engine/cells.ts",
+        "src/engine/merge.ts",
+        "src/engine/hash.ts",
+        "src/engine/sets.ts",
+        "src/engine/validate.ts",
+        "src/engine/types.ts",
+        "src/components/link-graph.tsx",
+        "src/lib/storage.ts (IndexedDB)",
+        "src/lib/desk.ts (desk operations)",
+        "engine/pm.py (Python engine still present)",
+        "src/data/seed.json"
+      ],
+      "git_stats": {
+        "total_commits": 8,
+        "commits_ahead_of_main": 6,
+        "commits_behind_main": 2,
+        "latest_commits": [
+          "v2.1: посадка корпуса за 1,7 с вместо 35, правки документации по второму кругу",
+          "Скриншоты проверки v2.1 после исправлений второго круга",
+          "v2.1: исправления по второму кругу ревью (журнал, слияние, роли, посадка)",
+          "v2.1: интерфейс под новый движок, эксперимент на корпусе, слияние без дублей",
+          "v2.1: движок после встречного ревью, хранилище IndexedDB, errata аудита"
+        ]
+      },
+      "status": "active",
+      "maturity": "experimental",
+      "notes": "v2.1 - Major architectural change: complete TypeScript engine rewrite, elimination of Python dependency, IndexedDB storage, 20x performance improvement on planting. Ready for review (2 commits behind main). Commits in Russian indicating local development focus."
+    },
+    {
+      "name": "neq-candidates-pass9",
+      "purpose": "Data branch - NEQ (differences) candidates from Innovation OS export",
+      "tech_stack": {
+        "same_as": "main",
+        "data": ["JSON datasets of NEQ candidates"]
+      },
+      "key_features": [
+        "1009 NEQ candidates mined from Innovation OS export",
+        "Pass 9-10 mining results",
+        "Corpus data for training/testing"
+      ],
+      "file_statistics": {
+        "total_files": 244,
+        "differences_from_main": "+1 file (NEQ candidate data)"
+      },
+      "git_stats": {
+        "total_commits": 4,
+        "commits_ahead_of_main": 1,
+        "commits_behind_main": 1,
+        "latest_commit": "Add 1009 NEQ candidates mined from Innovation OS export (pass 9-10)"
+      },
+      "status": "active",
+      "maturity": "data",
+      "notes": "Branch containing curated NEQ (differences/inequalities) candidates dataset mined from Innovation OS. 1009 records from passes 9-10. Used for training and testing engine capabilities."
+    },
+    {
+      "name": "svend4-patch-1",
+      "purpose": "Patch branch - Initial patch/fix for main branch",
+      "tech_stack": {
+        "same_as": "main"
+      },
+      "file_statistics": {
+        "total_files": 242,
+        "differences_from_main": "Minimal changes"
+      },
+      "git_stats": {
+        "total_commits": 2,
+        "commits_ahead_of_main": 0,
+        "commits_behind_main": 2,
+        "latest_commit": "Add initial README.md with info"
+      },
+      "status": "merged",
+      "maturity": "obsolete",
+      "pull_request": "#1 (Merged)",
+      "notes": "Early patch branch that was merged into main via PR #1. Historical significance - shows initial setup of the repository."
+    }
+  ],
+  "branch_relationships": {
+    "hierarchy": {
+      "main": "baseline",
+      "documentation": ["docs/add-readme-ru", "codex/readme-overview-20261118"],
+      "development": {
+        "python_engine": ["claude/pensive-tesla-qb0rt4", "claude/pensive-tesla-qb0rt4-site-engine"],
+        "typescript_engine": ["ccr-16458c8b-rhgxsh"]
+      },
+      "data": ["neq-candidates-pass9"],
+      "obsolete": ["svend4-patch-1"]
+    },
+    "dependencies": {
+      "claude/pensive-tesla-qb0rt4": "extends main with cards evaluation",
+      "claude/pensive-tesla-qb0rt4-site-engine": "extends main with site-engine integration",
+      "ccr-16458c8b-rhgxsh": "major refactor of main (Python->TypeScript engine)",
+      "neq-candidates-pass9": "data branch based on main",
+      "docs/add-readme-ru": "documentation branch based on main"
+    }
+  },
+  "technology_comparison": {
+    "engine_implementation": {
+      "main": "Python (pm.py) - SQLite backend",
+      "claude/pensive-tesla-qb0rt4": "Python (pm.py) + Cards evaluation system (Python)",
+      "claude/pensive-tesla-qb0rt4-site-engine": "Python (pm.py) with enhanced tests",
+      "ccr-16458c8b-rhgxsh": "TypeScript (pure functions) - IndexedDB backend"
+    },
+    "database": {
+      "main": "SQLite",
+      "claude/pensive-tesla-qb0rt4": "SQLite",
+      "claude/pensive-tesla-qb0rt4-site-engine": "SQLite",
+      "ccr-16458c8b-rhgxsh": "IndexedDB (primary) + localStorage (fallback)"
+    },
+    "ui_components": {
+      "all_branches_core": ["command-bar", "cycle-board", "cycle-panel", "desk-nav", "instruments"],
+      "claude/pensive-tesla-qb0rt4": "added: access-bar, user-chip",
+      "ccr-16458c8b-rhgxsh": "added: link-graph"
+    }
+  },
+  "development_status": {
+    "active_development": [
+      "claude/pensive-tesla-qb0rt4 (66 commits ahead)",
+      "claude/pensive-tesla-qb0rt4-site-engine (32 commits ahead)",
+      "ccr-16458c8b-rhgxsh (6 commits ahead - v2.1 rewrite)"
+    ],
+    "documentation": [
+      "docs/add-readme-ru",
+      "codex/readme-overview-20261118"
+    ],
+    "data_branches": [
+      "neq-candidates-pass9"
+    ],
+    "pull_requests": {
+      "#1": "svend4-patch-1 (MERGED)",
+      "#2": "claude/pensive-tesla-qb0rt4 (DRAFT)",
+      "#3": "claude/pensive-tesla-qb0rt4-site-engine (DRAFT)",
+      "#4": "codex/readme-overview-20261118 (DRAFT)"
+    }
+  },
+  "key_insights": {
+    "architecture_strategy": "Multi-branch experimental development with parallel engine implementations (Python and TypeScript)",
+    "major_milestone": "v2.1 TypeScript engine rewrite in ccr-16458c8b-rhgxsh - 20x performance improvement",
+    "evaluation_focus": "claude/pensive-tesla-qb0rt4 with cards evaluation system and 149 JSON data files",
+    "integration_path": "claude/pensive-tesla-qb0rt4-site-engine focusing on site-engine harmonization",
+    "data_curation": "neq-candidates-pass9 with 1009 NEQ candidates for training/testing",
+    "documentation": "Comprehensive multilingual documentation efforts (Russian emphasis)"
+  },
+  "recommendations": {
+    "merge_priority": [
+      "1. ccr-16458c8b-rhgxsh (v2.1) - Performance improvements and TypeScript simplification",
+      "2. claude/pensive-tesla-qb0rt4-site-engine - Integration improvements",
+      "3. docs/add-readme-ru - Documentation"
+    ],
+    "next_steps": [
+      "Evaluate ccr-16458c8b-rhgxsh v2.1 for production readiness",
+      "Complete site-engine integration (PR #3)",
+      "Consolidate evaluation results from claude/pensive-tesla-qb0rt4",
+      "Consider Python->TypeScript migration strategy"
+    ]
+  }
+}

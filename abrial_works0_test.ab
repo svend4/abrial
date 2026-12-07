@@ -1,0 +1,100 @@
+Work:CLASS(Beg\Beg,Len\Len,End\End)
+Beg:LINK(Beg:&Work,B_of:[INT])
+End:LINK(End:&Work,End-of:[INT])
+Len:LINK(Len:&Work,Len-of:[INT])
+After:LINK(Before:{&Work},After:{&Work})
+Rule0:RULE(
+  Beg(W,B)=>
+  GT(B,0).
+Rule1:RULE(
+  Beg(W,B),
+  Len(W,L)=>
+  INT(E,-1),
+  ADD(E,L),
+  ADD(E,B),
+  End(W,E).  
+Rule2:RULE(
+  End(W,E),
+  Len(W,L)=>
+  INT(B,1),
+  ADD(B,E),
+  SUB(B,L),
+  Beg(W,B).
+Rule3:RULE(
+  Beg(W,B),
+  Len(W,L),
+  End(W,E),
+  INT(bx,1),
+  ADD(bx,E),
+  SUB(bx,L),
+  NE(B,bx)=>
+  Beg(W,bx)|  
+  INT(ex,-1),
+  ADD(ex,L),
+  ADD(ex,B),
+  End(W,ex).  
+Rule4:RULE(
+  End(W1,E),
+  Beg(W2,B),
+  After(W1,W2),
+  GE(E,B)=>
+  INT(x,-1),
+  ADD(x,B), 
+  LET(E,x)|
+  INT(y,1),
+  ADD(y,E),
+  LET(B,y).
+W1:Work
+W2:Work
+W3:Work
+W4:Work
+ Beg(W1,1)
+ Beg(W2,1)
+ Beg(W3,1)
+ Beg(W4,1)
+ Len(W1,10)
+ Len(W2,10)
+ Len(W3,10)
+ Len(W4,10)
+ After(W1,W2)
+ After(W2,W3)
+ After(W3,W4)
+ WIDE(NAME\NAME_OF,64)
+ WIDE(NAME\CLASS,166)
+ WIDER(NAME\ITEMS,64)
+ WIDER(ANAME\ASPECTS,64)
+ WIDER(SL_LK\LINK_SLOTS,123)
+ WIDER(LKEY\LKEY,64)
+ WIDER(KEYS\KEYS,64)
+ WIDER(VNAME\VARIABLES,64)
+ WIDER(LTYPE\LTYPE,64)
+ WIDER(GENLK\GENCL,64)
+ WIDER(ALTS\ALTS,64)
+ WIDER(PRED\PRED_OF,64)
+ WIDER(CONDS\CONDS,64)
+ WIDER(RPRED\RULES,64)
+ WIDE(SL_LK\SLOT_LINK,120)
+ WIDER(DOMAIN\DOMAIN,64)
+ WIDER(ATYPE\ATYPE,64)
+ WIDER(HOLD\HOLD,64)
+ WIDER(POLY\POLY,64)
+ WIDER(SL_LK\SLOT_LINK,64)
+ WIDER(SKEY\SKEY,64)
+ WIDER(ASPKEY\ASPKEY,64)
+ WIDER(SOUR\SOUR,64)
+ WIDER(VARIS\VARIS,64)
+ WIDER(TITLE\TITLE,64)
+ WIDER(TITLR\TITLER,64)
+ WIDER(MASK\MASK,64)
+ WIDER(NO_TXT\NO_TXT,64)
+ WIDER(WIDE\WIDE,64)
+ WIDER(WIDER\WIDER,64)
+ WIDER(LOCAL\LOCAL,64)
+ WIDER(BODYATR\BODY_OF,64)
+ WIDER(ROOTATR\ROOT_OF,64)
+ WIDER(VARS\VARS,64)
+ WIDE(ANAME\ANAM2,64)
+ WIDE(ANAME\ASPOFLK,64)
+ WIDER(Beg\Beg,64)
+ WIDER(End\End,64)
+ WIDER(Len\Len,74)
