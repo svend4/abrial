@@ -13,12 +13,13 @@ use abrial_core::json::{
 use abrial_core::{
     code_grep_scope, code_grep_scope_report_to_json, code_scan_ingest_report_to_json,
     code_structural_match, document_ingest_report_to_json, export_ddl, export_network_sql,
-    export_ukif, import_ukif, load_ddl, load_statements, parse_ddl, parse_json,
-    sql_export_report_to_json, structural_scan_report_to_json, verify_auditor_bundle_json,
-    verify_signature_hex, AudienceLevel, CodeFileInput, CodeLanguage, CodeScanIngestRequest,
-    DerivationNode, DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair,
-    FactId, IngestMode, LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig,
-    ProvenanceLevelsRequest, QueryOptions, SqlDialect, StructuralMatchOptions,
+    export_ukif, formal_audit_report_to_json, import_ukif, lean4_export_bundle_to_json, load_ddl,
+    load_statements, parse_ddl, parse_json, sql_export_report_to_json,
+    structural_scan_report_to_json, verify_auditor_bundle_json, verify_signature_hex,
+    AudienceLevel, CodeFileInput, CodeLanguage, CodeScanIngestRequest, DerivationNode,
+    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId, IngestMode,
+    LivingDocOptions, MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest,
+    QueryOptions, SqlDialect, StructuralMatchOptions,
 };
 use abrial_macro::{
     builtin_pipeline_presets, pipeline_run_report_to_json, run_pipeline, PipelineSpec,
@@ -70,6 +71,10 @@ COMMANDS:
       List built-in executable 4-stage demo pipeline scenarios (abrial-pipeline-v1).
   pipeline run <preset_id|file.pipeline.json> [--into=<file.ab>] [--dry-run] [--out-md=<path>] [--out-html=<path>] [--out-ab=<path>] [--json]
       Run a 4-stage macro pipeline (grep-ast -> ast-grep -> Matrix -> Graph+Drift -> Abris Macro).
+  formal audit <file.ab> [--expr=<query>] [--json]
+      Run Dual-Axis Formal Audit (lake exe axioms footprint x independent human Source Faithfulness).
+  formal export-lean4 <file.ab> [--out-lean=<path>] [--out-yaml=<path>] [--signer=<id>] [--passphrase=<secret>] [--seed-hex=<hex>] [--json]
+      Export a .AB KB to zero-sorry Lean 4 (.lean) + formalization.yaml with optional Ed25519 signature.
   ukif export <file.ab>
       Export a .AB file into UKIF v1.0 JSON format.
   ukif import <file.ukif.json> [--export-ab] [--run-rules] [--json]
@@ -431,6 +436,53 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => Err("usage: abrial pipeline <list|run> [args]".to_string()),
+            }
+        }
+        "formal" => {
+            let get_flag = |prefix: &str| {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(prefix))
+                    .map(str::to_string)
+            };
+            match rest.first().map(String::as_str) {
+                Some("audit") => {
+                    if rest.len() != 2 {
+                        Err(
+                            "usage: abrial formal audit <file.ab> [--expr=<query>] [--json]"
+                                .to_string(),
+                        )
+                    } else {
+                        cmd_formal_audit(
+                            config,
+                            PathBuf::from(&rest[1]),
+                            get_flag("--expr="),
+                            has_flag("--json"),
+                        )
+                    }
+                }
+                Some("export-lean4") => {
+                    if rest.len() != 2 {
+                        Err(
+                            "usage: abrial formal export-lean4 <file.ab> [--out-lean=<path>] [--out-yaml=<path>] [--signer=<id>] [--passphrase=<secret>] [--seed-hex=<hex>] [--json]"
+                                .to_string(),
+                        )
+                    } else {
+                        cmd_formal_export_lean4(
+                            config,
+                            PathBuf::from(&rest[1]),
+                            get_flag("--out-lean=").map(PathBuf::from),
+                            get_flag("--out-yaml=").map(PathBuf::from),
+                            get_flag("--signer="),
+                            get_flag("--passphrase="),
+                            get_flag("--seed-hex="),
+                            has_flag("--json"),
+                        )
+                    }
+                }
+                _ => {
+                    Err("usage: abrial formal <audit|export-lean4> <file.ab> [options]".to_string())
+                }
             }
         }
         "matrix" => {
@@ -2159,6 +2211,112 @@ fn cmd_pipeline_run(
             "pipeline '{}' completed with {} error step(s)",
             rep.pipeline_id, rep.steps_error
         ));
+    }
+    Ok(())
+}
+
+fn cmd_formal_audit(
+    config: NucleoConfig,
+    file: PathBuf,
+    expr: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let rep = net
+        .audit_axiom_footprint(expr.as_deref(), true)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", formal_audit_report_to_json(&rep));
+    } else {
+        println!(
+            "=== Stage 17 Formal Audit (Dual-Axis) ===\n  Verdict:        {}\n  Axis 1 Kernel:  {} (tests={}/{}, stratified={})\n  Axis 2 Source:  {} (aligned={}, discrepancies={})\n  Footprint:      proven={}, @[megatheorem]={}, unverified={}, stale={}, refuted={}",
+            rep.overall_verdict,
+            rep.kernel_status,
+            rep.tests_passed,
+            rep.tests_total,
+            rep.stratified,
+            rep.source_faithfulness_status,
+            rep.aligned_claims_count,
+            rep.discrepancy_count,
+            rep.proven_facts_count,
+            rep.megatheorem_axioms_count,
+            rep.unverified_leaves_count,
+            rep.stale_leaves_count,
+            rep.refuted_leaves_count
+        );
+        for ax in &rep.axioms {
+            println!(
+                "  AXIOM [{}] {} :: {}",
+                ax.foundation_kind.as_str(),
+                ax.lean_axiom_name,
+                ax.fact_display
+            );
+        }
+        for d in &rep.discrepancies {
+            println!(
+                "  DISCREPANCY [{}] {} ({}#{}) auditor={}: {}",
+                d.verdict.as_str(),
+                d.claim_id,
+                d.source_file,
+                d.source_anchor,
+                d.auditor_id,
+                d.note
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_formal_export_lean4(
+    config: NucleoConfig,
+    file: PathBuf,
+    out_lean: Option<PathBuf>,
+    out_yaml: Option<PathBuf>,
+    signer: Option<String>,
+    passphrase: Option<String>,
+    seed_hex: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let (net, _) = load_file_into_network(config, &file, false)?;
+    let ws_name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("abrial_kb");
+    let resolved_seed = if seed_hex.is_some() {
+        seed_hex
+    } else if let Some(pass) = passphrase {
+        let sid = signer.as_deref().unwrap_or("formal_auditor");
+        Some(Ed25519Keypair::from_passphrase(sid, &pass).seed_hex())
+    } else {
+        None
+    };
+    let bundle = net
+        .export_lean4_bundle(ws_name, 0, signer, resolved_seed.as_deref())
+        .map_err(|e| e.to_string())?;
+    if let Some(ref p) = out_lean {
+        fs::write(p, &bundle.lean_code)
+            .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+    }
+    if let Some(ref p) = out_yaml {
+        fs::write(p, &bundle.formalization_yaml)
+            .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+    }
+    if json {
+        println!("{}", lean4_export_bundle_to_json(&bundle));
+    } else if out_lean.is_none() && out_yaml.is_none() {
+        print!("{}", bundle.lean_code);
+    } else {
+        println!(
+            "Exported Lean 4 module '{}' (no_sorry={}, classes={}, links={}, facts={}, axioms={}, sha256={})",
+            bundle.module_name,
+            bundle.no_sorry,
+            bundle.classes_exported,
+            bundle.links_exported,
+            bundle.facts_exported,
+            bundle.megatheorem_axioms_count,
+            &bundle.lean_sha256[..16]
+        );
     }
     Ok(())
 }

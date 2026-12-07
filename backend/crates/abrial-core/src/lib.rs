@@ -11,6 +11,7 @@ pub mod ed25519;
 pub mod error;
 pub mod explain;
 pub mod explain_levels;
+pub mod formal_audit;
 pub mod graph;
 pub mod ids;
 pub mod json;
@@ -81,6 +82,11 @@ pub use explain_levels::{
     AuditorBundleCheck, AuditorProjection, EvidenceFactItem, EvidenceProjection,
     ExecutiveProjection, GovernanceLineage, ManagerProjection, ProvenanceLevelsReport,
     ProvenanceLevelsRequest,
+};
+pub use formal_audit::{
+    formal_audit_report_to_json, lean4_export_bundle_to_json, AxiomDependency, ClaimAuditItem,
+    DiscrepancyEntry, FaithfulnessReviewInput, FaithfulnessVerdict, FormalAuditReport,
+    LeafFoundationKind, Lean4ExportBundle,
 };
 pub use graph::{GraphEdge, GraphMode, GraphNode, GraphPayload, GraphQuery};
 pub use ids::{AspectType, Categ, FactId, LinkType, NucleoConfig, ObjectId, Value};

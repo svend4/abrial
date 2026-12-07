@@ -1711,7 +1711,73 @@ TestMsEndToEndTrace:TEST(
     )
     .expect("builtin microservice-api-kafka-audit");
 
-    vec![tech_spec, reg_comp, proj_cmp, ms_api_kafka]
+    let formal_paper = DomainCartridgePack::build(
+        "formal-paper-audit",
+        "Formal Papers & Lean 4 Axiom Footprint Audit (DeepMind PaperLib style)",
+        "1.0.0",
+        "formal_verification",
+        "Separates Axis 1 (Kernel Validity + @[megatheorem] axiom footprint via transitive PaperDependsOn VIRT) from Axis 2 (Independent Human Source Faithfulness + Discrepancy Notes enforced by RuleFormalIndepAuditor).",
+        "Abrial Core Team",
+        vec![
+            "formal-papers".into(),
+            "lean4".into(),
+            "megatheorem".into(),
+            "axiom-audit".into(),
+        ],
+        Some("PaperClaim".into()),
+        Some("PaperClaim".into()),
+        r#"
+PaperWork:CLASS()
+PaperClaim:CLASS()
+FormalClaim:CLASS()
+Paper_DM_Formal2026:PaperWork
+Lemma_Monotonicity:PaperClaim
+Lemma_SpectralBound:PaperClaim
+Theorem_MainConvergence:PaperClaim
+Corollary_DraftNote:PaperClaim
+Claim_SpectralBound:FormalClaim
+Claim_MainConvergence:FormalClaim
+PaperStates:LINK(Paper:{&PaperWork}, Claim:{&PaperClaim}, Section:[STR], Status:[STR])
+PaperDep:LINK(Claim:{&PaperClaim}, Uses:{&PaperClaim}, Kind:[STR], Status:[STR])
+PaperAnchor:LINK(Paper:{&PaperWork}, Claim:{&PaperClaim}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+PaperDependsOn:LINK(Claim(A):{&PaperClaim}, Base(B):{&PaperClaim})
+PaperDependsOn(A, B) :- PaperDep(A, B, K, S).
+PaperDependsOn(A, C) :- PaperDep(A, B, K, S), PaperDependsOn(B, C).
+FormalFaithfulness:LINK(Claim:{&FormalClaim}, File:[STR], Anchor:[STR], Author:[STR], Auditor:[STR], Verdict:[STR], Note:[STR])
+RuleFormalIndepAuditor:RULE(FormalFaithfulness(C, F, A, Auth, Aud, V, N) => NE(Auth, Aud))
+PaperStates(Paper_DM_Formal2026, Lemma_Monotonicity, "Sec 2.1", "human_verified")
+PaperStates(Paper_DM_Formal2026, Lemma_SpectralBound, "Sec 3.2", "megatheorem")
+PaperStates(Paper_DM_Formal2026, Theorem_MainConvergence, "Sec 4.1", "human_verified")
+PaperStates(Paper_DM_Formal2026, Corollary_DraftNote, "Sec 5.0", "mentioned")
+PaperDep(Theorem_MainConvergence, Lemma_Monotonicity, "lemma_proof", "human_verified")
+PaperDep(Theorem_MainConvergence, Lemma_SpectralBound, "megatheorem_axiom", "megatheorem")
+PaperDep(Corollary_DraftNote, Theorem_MainConvergence, "draft_cite", "mentioned")
+PaperAnchor(Paper_DM_Formal2026, Lemma_SpectralBound, "deepmind_paper.pdf", "thm-3.2-spectral", "v1", "b7e4c1a9")
+PaperAnchor(Paper_DM_Formal2026, Theorem_MainConvergence, "deepmind_paper.pdf", "thm-4.1-main", "v1", "c3d9f201")
+FormalFaithfulness(Claim_MainConvergence, "deepmind_paper.pdf", "thm-4.1-main", "ai_formalizer", "math_auditor_elena", "aligned_human_verified", "Formal statement matches Theorem 4.1 hypotheses verbatim.")
+FormalFaithfulness(Claim_SpectralBound, "deepmind_paper.pdf", "thm-3.2-spectral", "ai_formalizer", "math_auditor_elena", "dropped_condition", "Formalization specialized to finite-dimensional space; source paper states separable Banach space (translation discrepancy, not source paper error).")
+TestPaperTransitiveDep:TEST(
+  EXPECT(PaperDependsOn(Theorem_MainConvergence, Lemma_SpectralBound)),
+  EXPECT(PaperDependsOn(Corollary_DraftNote, Lemma_Monotonicity))
+)
+TestPaperIndepAuditor:TEST(
+  ASSERT(FormalFaithfulness(Claim_MainConvergence, "deepmind_paper.pdf", "thm-4.1", "ai_formalizer", "ai_formalizer", "aligned_human_verified", "Self-audit invalid")),
+  EXPECT_ROLLBACK
+)
+"#,
+        vec![
+            "PaperDependsOn(A, B)".into(),
+            "PaperDep(C, U, K, S)".into(),
+            "FormalFaithfulness(C, F, A, Auth, Aud, V, N)".into(),
+        ],
+        vec!["SAY Audit axiom footprint of Theorem_MainConvergence and review Lemma_SpectralBound translation discrepancy.".into()],
+        1_770_000_000,
+        Some("abrial_official".into()),
+        Some(&seed),
+    )
+    .expect("builtin formal-paper-audit");
+
+    vec![tech_spec, reg_comp, proj_cmp, ms_api_kafka, formal_paper]
 }
 
 /// Exposes default doc-ingest DDL schema string for diagnostics/documentation.

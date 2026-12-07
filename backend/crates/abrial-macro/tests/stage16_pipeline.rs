@@ -7,7 +7,7 @@ use abrial_macro::{
 #[test]
 fn stage16_all_three_builtin_4stage_pipelines_execute_roundtrip_and_render_abris_macros() {
     let presets = builtin_pipeline_presets();
-    assert_eq!(presets.len(), 3);
+    assert_eq!(presets.len(), 4);
 
     for preset in &presets {
         // 1. JSON roundtrip of portable `abrial-pipeline-v1` document
@@ -79,6 +79,25 @@ fn stage16_all_three_builtin_4stage_pipelines_execute_roundtrip_and_render_abris
             let mac = applied.macro_output.as_deref().unwrap();
             assert!(mac.contains("OrdersController"), "macro out: {mac}");
             assert!(mac.contains("Topic_orders_created"), "macro out: {mac}");
+        }
+
+        // 5. Stage 17 formal paper pipeline checks
+        if parsed.pipeline_id == "formal-paper-lean4-audit" {
+            let s2 = applied.steps.iter().find(|s| s.id == "s2").unwrap();
+            assert_eq!(
+                s2.metrics.get("kernel_status").map(String::as_str),
+                Some("KERNEL_VALID_WITH_AXIOMS")
+            );
+            assert_eq!(
+                s2.metrics.get("faithfulness_status").map(String::as_str),
+                Some("PARTIAL_OR_DISCREPANCY")
+            );
+            assert_eq!(
+                s2.metrics.get("lean4_no_sorry").map(String::as_str),
+                Some("true")
+            );
+            let mac = applied.macro_output.as_deref().unwrap();
+            assert!(mac.contains("Theorem_MainConvergence"), "macro out: {mac}");
         }
     }
 }

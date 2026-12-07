@@ -25,13 +25,14 @@ use abrial_core::json::{
 use abrial_core::{
     builtin_cartridge_catalog, code_grep_scope, code_grep_scope_report_to_json,
     code_scan_ingest_report_to_json, code_structural_match, document_ingest_report_to_json,
-    export_ddl, export_network_sql, export_ukif, handle_mcp_jsonrpc, import_ukif, load_ddl,
-    parse_code_files_json, parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph,
-    sql_export_report_to_json, structural_scan_report_to_json, verify_auditor_bundle_json,
-    verify_signature_hex, verify_trust_store, ActorKind, AudienceLevel, CodeScanIngestRequest,
-    CrdtOpKind, CrdtReplica, DocumentFormat, DocumentIngestRequest, DomainCartridgePack,
-    Ed25519Keypair, FactId, HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula,
-    MatrixGraphFilter, Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
+    export_ddl, export_network_sql, export_ukif, formal_audit_report_to_json, handle_mcp_jsonrpc,
+    import_ukif, lean4_export_bundle_to_json, load_ddl, parse_code_files_json,
+    parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph, sql_export_report_to_json,
+    structural_scan_report_to_json, verify_auditor_bundle_json, verify_signature_hex,
+    verify_trust_store, ActorKind, AudienceLevel, CodeScanIngestRequest, CrdtOpKind, CrdtReplica,
+    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId,
+    HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter,
+    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
     StructuralMatchOptions,
 };
 use abrial_macro::{
@@ -1670,6 +1671,69 @@ pub fn exec_json_str(input: &str) -> String {
                 json_str(&export_ddl(&net))
             )
         }
+        "formal_audit" => {
+            let expr = req
+                .get("expr")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let open_scan = req
+                .get("open_scan")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.audit_axiom_footprint(expr, open_scan) {
+                Ok(rep) => format!(
+                    "{{\"ok\":true,\"report\":{}}}",
+                    formal_audit_report_to_json(&rep)
+                ),
+                Err(e) => err_json("FORMAL_AUDIT_ERROR", &e.to_string()),
+            }
+        }
+        "export_lean4" => {
+            let ws_id = req
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("wasm_kb");
+            let signer_id = req
+                .get("signer_id")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let seed_hex = if let Some(s) = req
+                .get("signing_seed_hex")
+                .and_then(JsonValue::as_str)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(s)
+            } else if let Some(pass) = req
+                .get("signing_passphrase")
+                .and_then(JsonValue::as_str)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                let sid = signer_id.as_deref().unwrap_or("wasm_formal_auditor");
+                Some(Ed25519Keypair::from_passphrase(sid, &pass).seed_hex())
+            } else {
+                None
+            };
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.export_lean4_bundle(ws_id, 0, signer_id, seed_hex.as_deref()) {
+                Ok(bundle) => format!(
+                    "{{\"ok\":true,\"bundle\":{}}}",
+                    lean4_export_bundle_to_json(&bundle)
+                ),
+                Err(e) => err_json("LEAN4_EXPORT_ERROR", &e.to_string()),
+            }
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -1954,11 +2018,33 @@ mod tests {
 
         // 13. Stage 16 WASM ops: pipeline_presets & pipeline_run
         let pp = exec_json_str(r#"{"op":"pipeline_presets"}"#);
-        assert!(pp.contains("\"count\":3"), "pp: {pp}");
+        assert!(pp.contains("\"count\":4"), "pp: {pp}");
         let pr = exec_json_str(
             r#"{"op":"pipeline_run","pipeline_id":"ecom-4stage-rest-kafka","dry_run":false}"#,
         );
         assert!(pr.contains("\"all_ok\":true"), "pr: {pr}");
         assert!(pr.contains("E-com 4-Stage Pipeline"), "pr: {pr}");
+
+        // 14. Stage 17 WASM ops: formal_audit & export_lean4
+        let fa = exec_json_str(
+            r#"{
+              "op": "formal_audit",
+              "ddl": "Claim:CLASS()\nThm:Claim\nAx:Claim\nDep:LINK(A:{&Claim}, B:{&Claim}, Status:[STR])\nDep(Thm, Ax, \"megatheorem\")"
+            }"#,
+        );
+        assert!(fa.contains("KERNEL_VALID_WITH_AXIOMS"), "fa: {fa}");
+        assert!(fa.contains("UNALIGNED_NEEDS_HUMAN_REVIEW"), "fa: {fa}");
+        let l4 = exec_json_str(
+            r#"{
+              "op": "export_lean4",
+              "workspace_id": "wasm_paper",
+              "ddl": "Claim:CLASS()\nThm:Claim\nAx:Claim\nDep:LINK(A:{&Claim}, B:{&Claim}, Status:[STR])\nDep(Thm, Ax, \"megatheorem\")",
+              "signer_id": "wasm_auditor",
+              "signing_passphrase": "secret"
+            }"#,
+        );
+        assert!(l4.contains("\"no_sorry\":true"), "l4: {l4}");
+        assert!(l4.contains("axiom megatheorem_"), "l4: {l4}");
+        assert!(l4.contains("abrial-formalization-v1"), "l4: {l4}");
     }
 }

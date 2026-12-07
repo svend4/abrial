@@ -2164,6 +2164,61 @@ export const abrialApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  // Stage 17: Formal Verification Kernel Audit (`Axiom Footprint`), Source Faithfulness & Lean 4 Export
+  runFormalAudit(
+    kbId: string,
+    payload: { expr?: string; open_scan?: boolean } = {},
+  ): Promise<FormalAuditReport> {
+    return requestJson<FormalAuditReport>(`/kb/${encodeId(kbId)}/formal/audit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  recordFaithfulnessReview(
+    kbId: string,
+    payload: {
+      claim_id: string;
+      source_file: string;
+      source_anchor: string;
+      author_id: string;
+      auditor_id: string;
+      verdict:
+        | 'aligned_human_verified'
+        | 'oversimplified'
+        | 'dropped_condition'
+        | 'specialized_case'
+        | 'diverged_from_source'
+        | 'unaligned';
+      note: string;
+    },
+    expectedRevision?: number,
+  ): Promise<FaithfulnessReviewResponse> {
+    return requestJson<FaithfulnessReviewResponse>(`/kb/${encodeId(kbId)}/formal/faithfulness`, {
+      method: 'POST',
+      headers: revisionHeaders(expectedRevision),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  exportLean4Json(
+    kbId: string,
+    options: { signer_id?: string; signing_passphrase?: string } = {},
+  ): Promise<Lean4ExportBundle> {
+    const params = new URLSearchParams({ format: 'json' });
+    if (options.signer_id?.trim()) params.set('signer_id', options.signer_id.trim());
+    if (options.signing_passphrase?.trim()) {
+      params.set('signing_passphrase', options.signing_passphrase.trim());
+    }
+    return requestJson<Lean4ExportBundle>(
+      `/kb/${encodeId(kbId)}/formal/export-lean4?${params.toString()}`,
+    );
+  },
+
+  exportLean4Url(kbId: string, format: 'lean' | 'yaml' = 'lean'): string {
+    return `${API_BASE}/kb/${encodeId(kbId)}/formal/export-lean4?format=${format}`;
+  },
 };
 
 export interface ColumnViewSpec {
@@ -3504,4 +3559,107 @@ export interface PipelineRunResponse {
   revision: number;
   dry_run: boolean;
   report: PipelineRunReport;
+}
+
+// =============================================================================
+// Stage 17: Formal Papers & Lean 4 Axiom Footprint Audit Types
+// =============================================================================
+
+export interface AxiomDependency {
+  fact_id: number;
+  relation: string;
+  fact_display: string;
+  foundation_kind:
+    | 'kernel_proven'
+    | 'megatheorem_axiom'
+    | 'unverified_leaf'
+    | 'stale_leaf'
+    | 'refuted_leaf'
+    | string;
+  raw_status: string;
+  source_anchor: string | null;
+  lean_axiom_name: string;
+}
+
+export interface DiscrepancyEntry {
+  claim_id: string;
+  source_file: string;
+  source_anchor: string;
+  author_id: string;
+  auditor_id: string;
+  verdict: string;
+  note: string;
+  warning: string;
+}
+
+export interface ClaimAuditItem {
+  row_index: number;
+  bindings_summary: string;
+  leaf_fact_ids: number[];
+  proven_leaves: number;
+  axiom_leaves: number;
+  unverified_leaves: number;
+  stale_leaves: number;
+  refuted_leaves: number;
+  independent_of_axioms: boolean;
+}
+
+export interface FormalAuditReport {
+  scope_expr: string | null;
+  kernel_valid: boolean;
+  kernel_status:
+    | 'KERNEL_PROVEN_INDEPENDENT'
+    | 'KERNEL_VALID_WITH_AXIOMS'
+    | 'KERNEL_FAILED'
+    | string;
+  source_faithfulness_status:
+    | 'ALIGNED_HUMAN_VERIFIED'
+    | 'PARTIAL_OR_DISCREPANCY'
+    | 'UNALIGNED_NEEDS_HUMAN_REVIEW'
+    | string;
+  overall_verdict: string;
+  stratified: boolean;
+  tests_passed: number;
+  tests_total: number;
+  tests_failed: number;
+  total_facts_audited: number;
+  proven_facts_count: number;
+  megatheorem_axioms_count: number;
+  unverified_leaves_count: number;
+  stale_leaves_count: number;
+  refuted_leaves_count: number;
+  aligned_claims_count: number;
+  discrepancy_count: number;
+  audit_sha256: string;
+  axioms: AxiomDependency[];
+  discrepancies: DiscrepancyEntry[];
+  derived_claims: ClaimAuditItem[];
+  warnings: string[];
+}
+
+export interface FaithfulnessReviewResponse {
+  revision: number;
+  entry: DiscrepancyEntry;
+  audit: FormalAuditReport;
+}
+
+export interface Lean4ExportBundle {
+  workspace_id: string;
+  module_name: string;
+  revision: number;
+  lean_version: string;
+  no_sorry: boolean;
+  classes_exported: number;
+  links_exported: number;
+  facts_exported: number;
+  rules_exported: number;
+  megatheorem_axioms_count: number;
+  discrepancy_count: number;
+  lean_sha256: string;
+  yaml_sha256: string;
+  signer_id: string | null;
+  signer_pubkey_hex: string | null;
+  signature_hex: string | null;
+  lean_code: string;
+  formalization_yaml: string;
 }

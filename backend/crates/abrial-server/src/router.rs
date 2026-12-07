@@ -587,6 +587,17 @@ fn handle_api_v1(
             crate::stage16::handle_run_pipeline(req, id, state)
         }
 
+        // Stage 17: Formal Verification Kernel Audit (`Axiom Footprint`), Source Faithfulness & Lean 4 Export
+        ("POST", ["kb", id, "formal", "audit"]) => {
+            crate::stage17::handle_formal_audit(req, id, state)
+        }
+        ("POST", ["kb", id, "formal", "faithfulness"]) => {
+            crate::stage17::handle_record_faithfulness(req, id, state)
+        }
+        ("GET", ["kb", id, "formal", "export-lean4"]) => {
+            crate::stage17::handle_export_lean4(req, id, state)
+        }
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

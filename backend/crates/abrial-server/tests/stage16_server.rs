@@ -79,7 +79,7 @@ fn stage16_pipeline_presets_dry_run_apply_db_macro_and_rbac() {
     );
     assert_eq!(st, 200, "presets failed: {presets_raw}");
     let pj = parse_json(&presets_raw).unwrap();
-    assert_eq!(pj.get("count").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(pj.get("count").and_then(|v| v.as_u64()), Some(4));
 
     // 3. Create empty workspace (Admin)
     let (st, kb_raw) = send_http(

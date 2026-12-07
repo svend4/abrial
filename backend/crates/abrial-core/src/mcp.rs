@@ -20,6 +20,7 @@ use crate::code_scan::{
 use crate::ddl::export_ddl;
 use crate::ed25519::Ed25519Keypair;
 use crate::explain_levels::{AudienceLevel, ProvenanceLevelsRequest};
+use crate::formal_audit::{formal_audit_report_to_json, lean4_export_bundle_to_json};
 use crate::ids::{FactId, LinkType};
 use crate::json::{
     dataflow_graph_to_json, dialog4_state_to_json, draft_cell_to_json, governance_proposal_to_json,
@@ -269,6 +270,19 @@ pub fn mcp_tools_catalog_json() -> String {
         "version": { "type": "string", "default": "v1" },
         "actor_id": { "type": "string", "default": "mcp_code_agent" },
         "files": { "type": "array", "items": { "type": "object", "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "language": { "type": "string" } } } }
+      }
+    }
+  },
+  {
+    "name": "abrial_formal_audit",
+    "description": "Stage 17 DeepMind-style Dual-Axis Formal Audit (lake exe axioms footprint + independent human Source Faithfulness & Discrepancy Notes) with optional zero-sorry Lean 4 (.lean) + formalization.yaml export.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string" },
+        "expr": { "type": "string", "description": "Optional VIRT/REAL query expression to audit its transitive axiom footprint, e.g. PaperDependsOn(Theorem_MainConvergence, B)" },
+        "open_scan": { "type": "boolean", "default": true },
+        "include_lean4": { "type": "boolean", "default": false, "description": "When true, also includes zero-sorry Lean 4 (.lean) code and formalization.yaml manifest" }
       }
     }
   }
@@ -1206,6 +1220,56 @@ fn dispatch_tool_call(
                     }
                     Err(e) => (tool_err("CODE_SCAN_ERROR", &e.to_string()), false, None),
                 }
+            }
+        }
+
+        "abrial_formal_audit" => {
+            let expr = args
+                .get("expr")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let open_scan = args
+                .get("open_scan")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let include_lean4 = args
+                .get("include_lean4")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let ws_id = args
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("mcp-workspace");
+
+            match net.audit_axiom_footprint(expr, open_scan) {
+                Ok(rep) => {
+                    let audit_json = formal_audit_report_to_json(&rep);
+                    let sc = if include_lean4 {
+                        match net.export_lean4_bundle(ws_id, 0, None, None) {
+                            Ok(bundle) => format!(
+                                "{{\"audit\":{},\"lean4\":{}}}",
+                                audit_json,
+                                lean4_export_bundle_to_json(&bundle)
+                            ),
+                            Err(e) => return (tool_err("LEAN4_EXPORT_ERROR", &e.to_string()), false, None),
+                        }
+                    } else {
+                        audit_json
+                    };
+                    let text = format!(
+                        "Formal Audit Verdict: {} (proven={}, @[megatheorem]={}, unverified={}, stale={}, discrepancies={}).",
+                        rep.overall_verdict,
+                        rep.proven_facts_count,
+                        rep.megatheorem_axioms_count,
+                        rep.unverified_leaves_count,
+                        rep.stale_leaves_count,
+                        rep.discrepancy_count
+                    );
+                    (tool_ok(&text, Some(&sc)), false, None)
+                }
+                Err(e) => (tool_err("FORMAL_AUDIT_ERROR", &e.to_string()), false, None),
             }
         }
 

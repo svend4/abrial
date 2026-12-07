@@ -857,8 +857,9 @@ fn cli_stage16_pipeline_list_and_run() {
         .unwrap();
     assert!(lst.status.success());
     let lst_out = String::from_utf8(lst.stdout).unwrap();
-    assert!(lst_out.contains("\"count\":3"));
+    assert!(lst_out.contains("\"count\":4"));
     assert!(lst_out.contains("ecom-4stage-rest-kafka"));
+    assert!(lst_out.contains("formal-paper-lean4-audit"));
 
     let run = Command::new(abrial_bin())
         .args([
@@ -885,4 +886,92 @@ fn cli_stage16_pipeline_list_and_run() {
 
     let _ = std::fs::remove_file(&out_md);
     let _ = std::fs::remove_file(&out_html);
+}
+
+#[test]
+fn cli_stage17_formal_audit_and_lean4_export() {
+    let pid = std::process::id();
+    let paper_ab = std::env::temp_dir().join(format!("abrial_s17_{pid}.ab"));
+    let out_lean = std::env::temp_dir().join(format!("abrial_s17_{pid}.lean"));
+    let out_yaml = std::env::temp_dir().join(format!("abrial_s17_{pid}.yaml"));
+
+    std::fs::write(
+        &paper_ab,
+        r#"PaperClaim:CLASS()
+FormalClaim:CLASS()
+L_Base:PaperClaim
+L_Mega:PaperClaim
+Thm_Main:PaperClaim
+Claim_Mega:FormalClaim
+PaperDep:LINK(A:{&PaperClaim}, B:{&PaperClaim}, Status:[STR])
+PaperDependsOn:LINK(A(X):{&PaperClaim}, B(Y):{&PaperClaim})
+PaperDependsOn(X, Y) :- PaperDep(X, Y, S).
+PaperDependsOn(X, Z) :- PaperDep(X, Y, S), PaperDependsOn(Y, Z).
+FormalFaithfulness:LINK(C:{&FormalClaim}, F:[STR], A:[STR], Auth:[STR], Aud:[STR], V:[STR], N:[STR])
+PaperDep(Thm_Main, L_Base, "human_verified")
+PaperDep(Thm_Main, L_Mega, "megatheorem")
+FormalFaithfulness(Claim_Mega, "paper.pdf", "thm-2", "ai_bot", "prof_elena", "dropped_condition", "Omitted compactness hypothesis")
+"#,
+    )
+    .unwrap();
+
+    let aud = Command::new(abrial_bin())
+        .args([
+            "formal",
+            "audit",
+            paper_ab.to_str().unwrap(),
+            "--expr=PaperDependsOn(Thm_Main, B)",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        aud.status.success(),
+        "formal audit stderr: {}",
+        String::from_utf8_lossy(&aud.stderr)
+    );
+    let aud_out = String::from_utf8(aud.stdout).unwrap();
+    assert!(
+        aud_out.contains("KERNEL_VALID_WITH_AXIOMS"),
+        "aud_out: {aud_out}"
+    );
+    assert!(
+        aud_out.contains("PARTIAL_OR_DISCREPANCY"),
+        "aud_out: {aud_out}"
+    );
+
+    let exp = Command::new(abrial_bin())
+        .args([
+            "formal",
+            "export-lean4",
+            paper_ab.to_str().unwrap(),
+            &format!("--out-lean={}", out_lean.display()),
+            &format!("--out-yaml={}", out_yaml.display()),
+            "--signer=prof_elena",
+            "--passphrase=cli-lean-secret",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "export-lean4 stderr: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let exp_out = String::from_utf8(exp.stdout).unwrap();
+    assert!(exp_out.contains("\"no_sorry\":true"), "exp_out: {exp_out}");
+    assert!(exp_out.contains("\"signature_hex\":"), "exp_out: {exp_out}");
+
+    let lean_txt = std::fs::read_to_string(&out_lean).unwrap();
+    assert!(lean_txt.contains("theorem abrial_export_well_formed : True := trivial"));
+    assert!(lean_txt.contains("axiom megatheorem_"));
+    assert!(!lean_txt.contains("sorry"));
+
+    let yaml_txt = std::fs::read_to_string(&out_yaml).unwrap();
+    assert!(yaml_txt.contains("schema: abrial-formalization-v1"));
+    assert!(yaml_txt.contains("dropped_condition"));
+
+    let _ = std::fs::remove_file(&paper_ab);
+    let _ = std::fs::remove_file(&out_lean);
+    let _ = std::fs::remove_file(&out_yaml);
 }

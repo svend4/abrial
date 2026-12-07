@@ -18,10 +18,10 @@ use abrial_core::json::{
 use abrial_core::{
     builtin_cartridge_catalog, cartridge_install_report_to_json, code_grep_scope,
     code_grep_scope_report_to_json, code_scan_ingest_report_to_json, code_structural_match,
-    document_ingest_report_to_json, html_escape, parse_code_files_json, sha256_hex,
-    structural_scan_report_to_json, CodeFileInput, CodeLanguage, CodeScanIngestRequest,
-    DocumentFormat, DocumentIngestRequest, IngestMode, JsonValue, MatrixGraphFilter, Network,
-    QueryOptions, StructuralMatchOptions,
+    document_ingest_report_to_json, formal_audit_report_to_json, html_escape,
+    lean4_export_bundle_to_json, parse_code_files_json, sha256_hex, structural_scan_report_to_json,
+    CodeFileInput, CodeLanguage, CodeScanIngestRequest, DocumentFormat, DocumentIngestRequest,
+    IngestMode, JsonValue, MatrixGraphFilter, Network, QueryOptions, StructuralMatchOptions,
 };
 use std::collections::BTreeMap;
 
@@ -955,6 +955,126 @@ fn execute_step(
             }
         }
 
+        "formal_axiom_audit" => {
+            let expr = param_str(&step.params, "expr");
+            let open_scan = param_bool(&step.params, "open_scan", true);
+            let include_lean4 = param_bool(&step.params, "include_lean4", false);
+            match net.audit_axiom_footprint(expr, open_scan) {
+                Ok(rep) => {
+                    metrics.insert("kernel_status".into(), rep.kernel_status.clone());
+                    metrics.insert(
+                        "faithfulness_status".into(),
+                        rep.source_faithfulness_status.clone(),
+                    );
+                    metrics.insert("proven_facts".into(), rep.proven_facts_count.to_string());
+                    metrics.insert(
+                        "megatheorem_axioms".into(),
+                        rep.megatheorem_axioms_count.to_string(),
+                    );
+                    metrics.insert(
+                        "unverified_leaves".into(),
+                        rep.unverified_leaves_count.to_string(),
+                    );
+                    metrics.insert("discrepancies".into(), rep.discrepancy_count.to_string());
+
+                    let audit_json = formal_audit_report_to_json(&rep);
+                    let mut preview_lines = vec![
+                        format!("Axis 1 (Kernel):       {}", rep.kernel_status),
+                        format!("Axis 2 (Faithfulness): {}", rep.source_faithfulness_status),
+                        format!(
+                            "Tests: {}/{} | Proven: {} | @[megatheorem]: {} | Unverified: {} | Stale: {} | Discrepancies: {}",
+                            rep.tests_passed,
+                            rep.tests_total,
+                            rep.proven_facts_count,
+                            rep.megatheorem_axioms_count,
+                            rep.unverified_leaves_count,
+                            rep.stale_leaves_count,
+                            rep.discrepancy_count
+                        ),
+                    ];
+                    for ax in &rep.axioms {
+                        preview_lines.push(format!(
+                            "  AXIOM [{}] {} :: {}",
+                            ax.foundation_kind.as_str(),
+                            ax.lean_axiom_name,
+                            ax.fact_display
+                        ));
+                    }
+                    for d in &rep.discrepancies {
+                        preview_lines.push(format!(
+                            "  DISCREPANCY [{}] {} ({}#{}) by {}: {}",
+                            d.verdict.as_str(),
+                            d.claim_id,
+                            d.source_file,
+                            d.source_anchor,
+                            d.auditor_id,
+                            d.note
+                        ));
+                    }
+
+                    let out_json = if include_lean4 {
+                        match net.export_lean4_bundle("pipeline_formal_kb", 0, None, None) {
+                            Ok(b) => {
+                                metrics.insert("lean4_no_sorry".into(), b.no_sorry.to_string());
+                                metrics
+                                    .insert("lean4_sha256".into(), b.lean_sha256[..12].to_string());
+                                preview_lines.push(format!(
+                                    "  LEAN 4 EXPORT: module={} (no_sorry={}, classes={}, links={}, facts={}, axioms={})",
+                                    b.module_name,
+                                    b.no_sorry,
+                                    b.classes_exported,
+                                    b.links_exported,
+                                    b.facts_exported,
+                                    b.megatheorem_axioms_count
+                                ));
+                                format!(
+                                    "{{\"audit\":{},\"lean4\":{}}}",
+                                    audit_json,
+                                    lean4_export_bundle_to_json(&b)
+                                )
+                            }
+                            Err(e) => return step_error(step, &e.to_string()),
+                        }
+                    } else {
+                        audit_json
+                    };
+
+                    let status = if !rep.kernel_valid {
+                        "error"
+                    } else if rep.megatheorem_axioms_count > 0
+                        || rep.unverified_leaves_count > 0
+                        || rep.stale_leaves_count > 0
+                        || rep.discrepancy_count > 0
+                    {
+                        "warn"
+                    } else {
+                        "ok"
+                    };
+                    let summary = format!(
+                        "Формальный аудит (2 оси): {} | проверено={}, @[megatheorem]={}, неподтвержд.={}, расхождений перевода={}.",
+                        rep.overall_verdict,
+                        rep.proven_facts_count,
+                        rep.megatheorem_axioms_count,
+                        rep.unverified_leaves_count,
+                        rep.discrepancy_count
+                    );
+                    PipelineStepResult {
+                        id: step.id.clone(),
+                        stage_label: step.stage_label.clone(),
+                        title: step.title.clone(),
+                        op: step.op.clone(),
+                        status: status.to_string(),
+                        summary,
+                        mutated_kb: false,
+                        metrics,
+                        output_json: out_json,
+                        preview_text: Some(preview_lines.join("\n")),
+                    }
+                }
+                Err(e) => step_error(step, &e.to_string()),
+            }
+        }
+
         "eval_abris_macro" => {
             let raw_tpl = param_str(&step.params, "template").unwrap_or(
                 "<#MACRO PipelineSummary>Active classes: <#FORCLASSES><#NAME><#BREAK>, <#/><#/><#PipelineSummary>",
@@ -1491,5 +1611,73 @@ func StartConsumer(consumer Consumer) {
         ],
     };
 
-    vec![ecom, spec_pipe, reg_pipe]
+    // 4. Stage 17 Formal Papers & Lean 4 Axiom Footprint Audit Pipeline (DeepMind PaperLib style)
+    let formal_pipe = PipelineSpec {
+        pipeline_id: "formal-paper-lean4-audit".to_string(),
+        title: "Formal Papers & Lean 4: Картридж → Аудит аксиом (@[megatheorem]) → Матрица ↔ Граф → Abris Macro".to_string(),
+        description: "Демонстрирует разделение 2 осей верификации (Kernel Valid × Source Faithfulness): ставит картридж formal-paper-audit с RuleFormalIndepAuditor, запускает транзитивный аудит аксиом (аналог lake exe axioms) + экспорт в Lean 4 без sorry и formalization.yaml, проверяет 5 инвариантов Матрицы PaperClaim × PaperClaim и собирает паспорт Abris-макросом.".to_string(),
+        domain: "formal_verification".to_string(),
+        tags: vec![
+            "formal-papers".into(),
+            "lean4".into(),
+            "megatheorem".into(),
+            "axiom-audit".into(),
+            "macro".into(),
+        ],
+        files: vec![],
+        steps: vec![
+            step_def(
+                "s1",
+                "Стадия 1 · Картридж",
+                "Установка Ed25519-картриджа formal-paper-audit + :TEST (RuleFormalIndepAuditor)",
+                "install_cartridge",
+                vec![("cartridge_id", jstr("formal-paper-audit"))],
+            ),
+            step_def(
+                "s2",
+                "Стадия 2 · Axiom Audit",
+                "Аудит аксиом (lake exe axioms) + Source Faithfulness + экспорт Lean 4 (.lean / YAML)",
+                "formal_axiom_audit",
+                vec![
+                    ("expr", jstr("PaperDependsOn(A, B)")),
+                    ("open_scan", jbool(true)),
+                    ("include_lean4", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s3",
+                "Стадия 3 · Матрица",
+                "Обратимая Матрица зависимостей PaperClaim × PaperClaim (5 инвариантов)",
+                "matrix_project_verify",
+                vec![
+                    ("row_class", jstr("PaperClaim")),
+                    ("col_class", jstr("PaperClaim")),
+                    ("include_derived", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s4",
+                "Стадия 4 · Граф (VIRT)",
+                "Транзитивное дерево зависимостей PaperDependsOn(Claim, Base)",
+                "graph_query_trace",
+                vec![("expr", jstr("PaperDependsOn(Claim, Base)")), ("open_scan", jbool(true))],
+            ),
+            step_def(
+                "s5",
+                "Стадия 5 · Abris Macro",
+                "Сборка паспорта формальной верификации через Abris 1 Macro",
+                "eval_abris_macro",
+                vec![
+                    ("macro_name", jstr("FormalPaperAuditPassport")),
+                    ("save_to_db", jbool(true)),
+                    (
+                        "template",
+                        jstr("<#MACRO FormalDoc>=== Formal Paper & Lean 4 Verification Passport ===\nУтверждения/леммы в KB: <#FOREACH \"NAME\\ITEMS\" N=\"PaperClaim\" C=\"CLASS\"><#NAME><#BREAK>, <#/>\nСводка стадий:\n{{STAGE_SUMMARIES}}<#/><#FormalDoc>"),
+                    ),
+                ],
+            ),
+        ],
+    };
+
+    vec![ecom, spec_pipe, reg_pipe, formal_pipe]
 }

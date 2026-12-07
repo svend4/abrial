@@ -41,7 +41,7 @@ fn mcp_protocol_tools_resources_and_machine_canon_boundary() {
         .and_then(|r| r.get("tools"))
         .and_then(|t| t.as_array())
         .unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
 
     // 2. abrial_query + abrial_explain_levels + abrial_living_docs
     let q_req = parse_json(

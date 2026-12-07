@@ -445,4 +445,32 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  formalAudit(payload: { ddl: string; expr?: string; open_scan?: boolean }) {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "formal_audit",
+      ...payload,
+    });
+  }
+
+  exportLean4(payload: {
+    ddl: string;
+    workspace_id?: string;
+    signer_id?: string;
+    signing_passphrase?: string;
+    signing_seed_hex?: string;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      bundle?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "export_lean4",
+      ...payload,
+    });
+  }
 }

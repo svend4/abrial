@@ -7,6 +7,7 @@ import {
   DomainCartridgePack,
 } from '../api/client';
 import CodeScanPanel from './CodeScanPanel';
+import FormalAuditPanel from './FormalAuditPanel';
 import PipelineMacroPanel from './PipelineMacroPanel';
 
 interface CartridgeIngestWorkbenchProps {
@@ -56,9 +57,9 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
   refreshKey = 0,
   onWorkspaceMutated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'ingest' | 'codescan' | 'pipeline' | 'cartridges'>(
-    'ingest',
-  );
+  const [activeTab, setActiveTab] = useState<
+    'ingest' | 'codescan' | 'pipeline' | 'formal' | 'cartridges'
+  >('ingest');
 
   // --- Sub-tab 1: Document Ingest state ---
   const [filename, setFilename] = useState('architecture_spec.md');
@@ -328,6 +329,15 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
             onClick={() => setActiveTab('pipeline')}
           >
             Pipeline Macro (4 Stages)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'formal'}
+            className={activeTab === 'formal' ? '' : 'btn-secondary'}
+            onClick={() => setActiveTab('formal')}
+          >
+            Formal Audit & Lean 4
           </button>
           <button
             type="button"
@@ -645,6 +655,14 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
 
       {activeTab === 'pipeline' && (
         <PipelineMacroPanel
+          kbId={kbId}
+          revision={revision}
+          onWorkspaceMutated={onWorkspaceMutated}
+        />
+      )}
+
+      {activeTab === 'formal' && (
+        <FormalAuditPanel
           kbId={kbId}
           revision={revision}
           onWorkspaceMutated={onWorkspaceMutated}

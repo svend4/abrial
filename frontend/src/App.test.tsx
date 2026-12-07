@@ -3584,4 +3584,129 @@ describe('Abrial Frontend UI', () => {
     ).toBeGreaterThanOrEqual(1);
     expect(onMutated).toHaveBeenCalled();
   });
+
+  it('supports Stage 17 Formal Audit (Dual-Axis), Source Faithfulness review, and Lean 4 export', async () => {
+    const sampleAudit = {
+      scope_expr: null,
+      kernel_valid: true,
+      kernel_status: 'KERNEL_VALID_WITH_AXIOMS',
+      source_faithfulness_status: 'PARTIAL_OR_DISCREPANCY',
+      overall_verdict: 'KERNEL_VALID_WITH_AXIOMS | PARTIAL_OR_DISCREPANCY',
+      stratified: true,
+      tests_passed: 2,
+      tests_total: 2,
+      tests_failed: 0,
+      total_facts_audited: 5,
+      proven_facts_count: 3,
+      megatheorem_axioms_count: 1,
+      unverified_leaves_count: 1,
+      stale_leaves_count: 0,
+      refuted_leaves_count: 0,
+      aligned_claims_count: 1,
+      discrepancy_count: 1,
+      audit_sha256: 'a'.repeat(64),
+      axioms: [
+        {
+          fact_id: 42,
+          relation: 'PaperDep',
+          fact_display: 'PaperDep(Theorem_MainConvergence, Lemma_SpectralBound, "megatheorem")',
+          foundation_kind: 'megatheorem_axiom',
+          raw_status: 'megatheorem',
+          source_anchor: 'deepmind_paper.pdf#thm-3.2-spectral',
+          lean_axiom_name: 'megatheorem_PaperDep_42',
+        },
+      ],
+      discrepancies: [
+        {
+          claim_id: 'Claim_SpectralBound',
+          source_file: 'deepmind_paper.pdf',
+          source_anchor: 'thm-3.2-spectral',
+          author_id: 'ai_formalizer',
+          auditor_id: 'math_auditor_elena',
+          verdict: 'dropped_condition',
+          note: 'Specialized to finite-dimensional space',
+          warning: 'Translation discrepancy — not automatically a source paper error.',
+        },
+      ],
+      derived_claims: [],
+      warnings: ['Proof footprint depends on 1 @[megatheorem]/axiom assumption(s).'],
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/cartridges/catalog')) {
+        return jsonResponse({ count: 5, cartridges: [] });
+      }
+      if (url.includes('/formal/audit') && method === 'POST') {
+        return jsonResponse(sampleAudit);
+      }
+      if (url.includes('/formal/faithfulness') && method === 'POST') {
+        return jsonResponse(
+          {
+            revision: 11,
+            entry: {
+              claim_id: 'Claim_MainConvergence',
+              source_file: 'deepmind_paper.pdf',
+              source_anchor: 'thm-4.1-main',
+              author_id: 'ai_formalizer',
+              auditor_id: 'human_math_auditor',
+              verdict: 'dropped_condition',
+              note: 'Recorded note',
+              warning: 'Translation discrepancy recorded.',
+            },
+            audit: { ...sampleAudit, discrepancy_count: 2 },
+          },
+          201,
+        );
+      }
+      if (url.includes('/formal/export-lean4')) {
+        return jsonResponse({
+          workspace_id: 'spec-matrix-pilot',
+          module_name: 'Abrial_spec_matrix_pilot',
+          revision: 11,
+          lean_version: '4.14.0',
+          no_sorry: true,
+          classes_exported: 3,
+          links_exported: 4,
+          facts_exported: 6,
+          rules_exported: 2,
+          megatheorem_axioms_count: 1,
+          discrepancy_count: 2,
+          lean_sha256: 'b'.repeat(64),
+          yaml_sha256: 'c'.repeat(64),
+          signer_id: 'formal_auditor',
+          signer_pubkey_hex: 'd'.repeat(64),
+          signature_hex: 'e'.repeat(128),
+          lean_code: 'namespace Abrial_spec_matrix_pilot\ntheorem abrial_export_well_formed : True := trivial\nend Abrial_spec_matrix_pilot\n',
+          formalization_yaml: 'schema: abrial-formalization-v1\npaperlib_compatible: true\n',
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const onMutated = vi.fn();
+    render(
+      <CartridgeIngestWorkbench
+        kbId="spec-matrix-pilot"
+        workspaceName="Spec Matrix"
+        revision={10}
+        onWorkspaceMutated={onMutated}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Formal Audit & Lean 4/ }));
+    expect(await screen.findByText('KERNEL_VALID_WITH_AXIOMS')).toBeInTheDocument();
+    expect(screen.getByText('PARTIAL_OR_DISCREPANCY')).toBeInTheDocument();
+    expect(screen.getByText('megatheorem_PaperDep_42')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Записать проверку соответствия' }));
+    expect(await screen.findByText(/Записана проверка соответствия для Claim_MainConvergence/)).toBeInTheDocument();
+    expect(onMutated).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Сгенерировать Lean 4 + YAML' }));
+    expect(await screen.findByText(/abrial_export_well_formed : True := trivial/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'formalization.yaml' }));
+    expect(await screen.findByText(/schema: abrial-formalization-v1/)).toBeInTheDocument();
+  });
 });

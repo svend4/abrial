@@ -101,7 +101,7 @@ fn stage14c_document_ingest_drift_and_signed_cartridges_http_api() {
     );
     assert_eq!(st, 200, "catalog failed: {cat_raw}");
     let cat_j = parse_json(&cat_raw).unwrap();
-    assert_eq!(cat_j.get("count").and_then(|v| v.as_u64()), Some(4));
+    assert_eq!(cat_j.get("count").and_then(|v| v.as_u64()), Some(5));
     let first_pack = cat_j
         .get("cartridges")
         .and_then(|v| v.as_array())
