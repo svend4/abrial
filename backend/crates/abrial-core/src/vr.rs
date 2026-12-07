@@ -916,6 +916,10 @@ impl<'a> VrEvaluator<'a> {
                 let b_b = self.is_term_bound(&atom.args[1], frame);
                 return if a_b && b_b { 90 } else { 0 };
             }
+            // Pilot Stage 0: schedule `ACTOR` early so its "RULE bodies only" error surfaces at once.
+            if op == PrimitiveOp::Actor {
+                return 100;
+            }
             if atom.args.len() != 2 {
                 return 1;
             }
@@ -1734,6 +1738,14 @@ impl<'a> VrEvaluator<'a> {
         atom: &CondAtomAst,
         frame: &mut EvalFrame,
     ) -> AbrialResult<bool> {
+        // Pilot Stage 0: `ACTOR(X)` depends on the caller of a transaction. VR clauses and queries
+        // are cached and caller-independent, so the primitive is rejected here with a clear message.
+        if op == PrimitiveOp::Actor {
+            return Err(AbrialError::Query(format!(
+                "{}(...) is only available inside RULE bodies, not in VR clauses or queries",
+                atom.rel_name
+            )));
+        }
         if op == PrimitiveOp::Cosine {
             if atom.args.len() != 3 {
                 return Err(AbrialError::ArityMismatch {

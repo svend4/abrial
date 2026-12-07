@@ -1344,6 +1344,42 @@ impl RuleRunner {
             return Ok((ok, guards.clone(), Vec::new()));
         }
 
+        // Pilot Stage 0: `ACTOR(X)` reads the authenticated caller of the current transaction.
+        // Unbound `X` is bound to the actor name; bound `X` (or a literal) is compared with it.
+        // Without an actor context (CLI, WASM, boot replay, `TEST` runs) the primitive fails.
+        if op == PrimitiveOp::Actor {
+            if atom.args.len() != 1 {
+                return Err(AbrialError::ArityMismatch {
+                    relation: atom.rel_name.clone(),
+                    expected: 1,
+                    actual: atom.args.len(),
+                });
+            }
+            let Some(actor) = crate::actor_context::current_actor() else {
+                return Ok((false, guards.clone(), Vec::new()));
+            };
+            let term = &atom.args[0];
+            if let Some(vname) = term.simple_ident() {
+                if vname == "_" {
+                    return Ok((true, guards.clone(), Vec::new()));
+                }
+                if let Some(&existing_oid) = env.get(vname) {
+                    let ok = actor_matches_object(net, existing_oid, &actor);
+                    return Ok((ok, guards.clone(), Vec::new()));
+                }
+                let oid = net.create_value_object(Value::Str(actor));
+                env.insert(vname.to_string(), oid);
+                return Ok((true, guards.clone(), Vec::new()));
+            }
+            let (obj, val) = resolve_term_for_prim(net, term, env);
+            let ok = match (val, obj) {
+                (Some(v), _) => values_equal(&v, &Value::Str(actor)),
+                (None, Some(oid)) => actor_matches_object(net, oid, &actor),
+                (None, None) => false,
+            };
+            return Ok((ok, guards.clone(), Vec::new()));
+        }
+
         if atom.args.len() != 2 {
             return Err(AbrialError::ArityMismatch {
                 relation: atom.rel_name.clone(),
@@ -1539,6 +1575,21 @@ impl RuleRunner {
                 let a_b = Self::is_lhs_term_bound(&atom.args[0], env);
                 let b_b = Self::is_lhs_term_bound(&atom.args[1], env);
                 return if a_b && b_b { 90 } else { 0 };
+            }
+            // Pilot Stage 0: a bound `ACTOR(R)` is a cheap check; a negated `~ACTOR(R)` must wait until
+            // `R` is bound (otherwise it would bind `R` itself and the negation could never fire).
+            if op == PrimitiveOp::Actor {
+                let bound = atom
+                    .args
+                    .first()
+                    .is_some_and(|t| Self::is_lhs_term_bound(t, env));
+                return if bound {
+                    100
+                } else if atom.quantifier == Quantifier::Neg {
+                    0
+                } else {
+                    90
+                };
             }
             if atom.args.len() != 2 {
                 return 1;
@@ -2282,6 +2333,18 @@ fn unify_atom_with_fact(net: &Network, atom: &CondAtomAst, args: &[ObjectId]) ->
     Some(env)
 }
 
+/// Pilot Stage 0: compares an object bound in a rule with the current actor name — by scalar
+/// value for `[STR]` slots, by object name for named entities.
+fn actor_matches_object(net: &Network, oid: ObjectId, actor: &str) -> bool {
+    match net.object(oid) {
+        Some(o) => match o.value.as_ref() {
+            Some(v) => values_equal(v, &Value::Str(actor.to_string())),
+            None => net.display_object(oid) == actor,
+        },
+        None => false,
+    }
+}
+
 fn resolve_term_for_prim(
     net: &Network,
     term: &TermAst,
@@ -2954,6 +3017,9 @@ fn stamp_committed_provenance(
 }
 
 fn run_single_test_case(net: &Network, tc: &crate::ddl::ast::TestCaseAst) -> TestCaseReport {
+    // Pilot Stage 0: declarative tests are deterministic and never see the caller's identity,
+    // so `ACTOR(X)` fails inside a TEST no matter who runs `POST /tests/run`.
+    let _no_actor = crate::actor_context::enter_actor_scope(None);
     let mut clone = net.clone();
     let mut smap = HashMap::new();
     let mut total_steps = 0usize;

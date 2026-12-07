@@ -19,6 +19,7 @@ use crate::explain_levels::{
 use crate::graph::{GraphEdge, GraphNode, GraphPayload};
 use crate::ids::{FactId, Value};
 use crate::living_docs::LivingDocReport;
+use crate::matrix_graph::AnchorDriftReport;
 use crate::matrix_graph::{
     AnchorImpactReport, CoverageDenominator, MatrixGraphEdge, MatrixGraphProjection,
     MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport, SourceAnchor,
@@ -1719,6 +1720,39 @@ pub fn anchor_impact_report_to_json(r: &AnchorImpactReport) -> String {
         fids.join(","),
         nodes.join(","),
         r.marked_stale_count
+    )
+}
+
+/// Pilot Stage 0: JSON form of an anchor drift check (`POST /kb/{id}/matrix-graph/drift`).
+pub fn anchor_drift_report_to_json(r: &AnchorDriftReport) -> String {
+    let strs = |v: &[String]| v.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(",");
+    let changed: Vec<String> = r
+        .changed
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"anchor\":{},\"stored_hash\":{},\"current_hash\":{}}}",
+                json_str(&c.anchor),
+                json_str(&c.stored_hash),
+                json_str(&c.current_hash)
+            )
+        })
+        .collect();
+    let fids: Vec<String> = r.affected_fact_ids.iter().map(|n| n.to_string()).collect();
+    format!(
+        "{{\"file\":{},\"checked\":{},\"unchanged\":[{}],\"changed\":[{}],\"unknown_in_kb\":[{}],\"missing_in_request\":[{}],\"affected_direct_ids\":[{}],\"affected_derived_ids\":[{}],\"affected_fact_ids\":[{}],\"marked_stale_count\":{},\"unlinked\":[{}],\"rebaselined\":[{}]}}",
+        json_str(&r.file),
+        r.checked,
+        strs(&r.unchanged),
+        changed.join(","),
+        strs(&r.unknown_in_kb),
+        strs(&r.missing_in_request),
+        strs(&r.affected_direct_ids),
+        strs(&r.affected_derived_ids),
+        fids.join(","),
+        r.marked_stale_count,
+        strs(&r.unlinked),
+        strs(&r.rebaselined)
     )
 }
 

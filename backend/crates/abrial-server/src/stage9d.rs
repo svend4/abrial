@@ -987,6 +987,10 @@ pub(crate) fn handle_matrix2d_combine(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // Pilot Stage 0: no rule bypass in a rules-enforced workspace.
+    if let Some(resp) = crate::router::reject_rule_bypass(&mgr, id, run_rules) {
+        return resp;
+    }
     let Some((current_rev, mut staged)) = mgr
         .workspaces
         .get(id)
@@ -1080,6 +1084,10 @@ pub(crate) fn handle_crdt_sync(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // Pilot Stage 0: no rule bypass in a rules-enforced workspace.
+    if let Some(resp) = crate::router::reject_rule_bypass(&mgr, id, run_rules) {
+        return resp;
+    }
     let Some((current_rev, mut staged, mut crdt_copy)) = mgr
         .workspaces
         .get(id)

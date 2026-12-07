@@ -1,5 +1,5 @@
 use abrial_server::{
-    run_blocking, security::parse_api_keys, state::discover_roget_path, ServerConfig,
+    run_blocking, security::parse_api_keyring, state::discover_roget_path, ServerConfig,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -28,7 +28,9 @@ OPTIONS:
   --static-dir <PATH>     Optional directory for built frontend SPA files
   --roget-path <PATH>     Optional path to class1.AB for the roget preset
   --data-dir <PATH>       Optional directory for persistent workspace snapshots/WAL (env: DATA_DIR)
-  --api-keys <SPEC>       Optional RBAC keys 'tok1:admin,tok2:editor,tok3:viewer' (env: ABRIAL_API_KEYS)
+  --api-keys <SPEC>       Optional RBAC keys 'tok1:admin,tok2:editor,tok3:viewer' (env: ABRIAL_API_KEYS);
+                          an actor name marked with '@' may follow the role:
+                          'tok1:admin:@pilot_owner,tok2:editor:@claude_agent'
   --rate-limit-rps <N>    Optional per-IP rate limit in req/sec (env: ABRIAL_RATE_LIMIT_RPS)
   --access-log            Log each HTTP request to stderr (env: ABRIAL_ACCESS_LOG=1)
   --no-demos              Start with empty workspace registry
@@ -49,15 +51,16 @@ OPTIONS:
         return run_healthcheck(&addr);
     }
 
-    let auth_tokens = match env::var("ABRIAL_API_KEYS") {
-        Ok(spec) if !spec.trim().is_empty() => match parse_api_keys(&spec) {
-            Ok(m) => m,
+    // Pilot Stage 0: the keyring also carries actor names (`token:role:@name`).
+    let (auth_tokens, auth_actors) = match env::var("ABRIAL_API_KEYS") {
+        Ok(spec) if !spec.trim().is_empty() => match parse_api_keyring(&spec) {
+            Ok(ring) => (ring.roles, ring.actors),
             Err(e) => {
                 eprintln!("error: invalid ABRIAL_API_KEYS: {e}");
                 return ExitCode::FAILURE;
             }
         },
-        _ => BTreeMap::new(),
+        _ => (BTreeMap::new(), BTreeMap::new()),
     };
     let rate_limit_rps = env::var("ABRIAL_RATE_LIMIT_RPS")
         .ok()
@@ -93,6 +96,7 @@ OPTIONS:
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from),
         auth_tokens,
+        auth_actors,
         rate_limit_rps,
         rate_limit_burst,
         access_log,
@@ -132,8 +136,11 @@ OPTIONS:
                 i += 2;
             }
             "--api-keys" if i + 1 < args.len() => {
-                match parse_api_keys(&args[i + 1]) {
-                    Ok(m) => cfg.auth_tokens = m,
+                match parse_api_keyring(&args[i + 1]) {
+                    Ok(ring) => {
+                        cfg.auth_tokens = ring.roles;
+                        cfg.auth_actors = ring.actors;
+                    }
                     Err(e) => {
                         eprintln!("error: invalid --api-keys: {e}");
                         return ExitCode::FAILURE;

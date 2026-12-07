@@ -228,6 +228,46 @@ pub struct AnchorImpactReport {
     pub marked_stale_count: usize,
 }
 
+/// Pilot Stage 0: how a reported `file` / `anchor` pair is matched against stored source anchors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnchorMatch {
+    /// Case-insensitive substring match (historic behaviour of `analyze_anchor_impact`).
+    #[default]
+    Substring,
+    /// Exact match after trimming, so `line-1` no longer hits `line-12` or `line-15`.
+    Exact,
+}
+
+/// Pilot Stage 0: one anchor whose stored hash differs from the hash the client reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorDriftItem {
+    pub anchor: String,
+    pub stored_hash: String,
+    pub current_hash: String,
+}
+
+/// Pilot Stage 0: result of comparing client-reported line/section hashes of one file with the
+/// hashes stored in `*Anchor` facts. Only hashes travel; the document text never enters the KB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorDriftReport {
+    pub file: String,
+    pub checked: usize,
+    pub unchanged: Vec<String>,
+    pub changed: Vec<AnchorDriftItem>,
+    /// Anchors the client reported that no stored anchor of this file knows.
+    pub unknown_in_kb: Vec<String>,
+    /// Stored anchors of this file the client did not report (left unchecked).
+    pub missing_in_request: Vec<String>,
+    pub affected_direct_ids: Vec<String>,
+    pub affected_derived_ids: Vec<String>,
+    pub affected_fact_ids: Vec<u64>,
+    pub marked_stale_count: usize,
+    /// Changed anchors without any dependent edge in the chosen projection (left untouched).
+    pub unlinked: Vec<String>,
+    /// Changed anchors whose stored hash was replaced by the reported one (`update_hashes`).
+    pub rebaselined: Vec<String>,
+}
+
 /// Pairwise version/branch verdict for one `(row, col, relation)` cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairwiseVerdict {
@@ -947,6 +987,7 @@ impl Network {
     /// Computes reverse impact when a source code file or document quote anchor changes,
     /// tracing affected direct edges and transitive `Derived` paths. When `mark_stale == true`,
     /// updates affected `Status` aspect values to `"needs_reverification"` transactionally.
+    /// Matches `file` / `anchor` as case-insensitive substrings ([`AnchorMatch::Substring`]).
     pub fn analyze_anchor_impact(
         &mut self,
         filter: &MatrixGraphFilter,
@@ -955,11 +996,49 @@ impl Network {
         new_hash: Option<&str>,
         mark_stale: bool,
     ) -> AbrialResult<AnchorImpactReport> {
+        self.analyze_anchor_impact_with(
+            filter,
+            file,
+            anchor,
+            new_hash,
+            mark_stale,
+            AnchorMatch::Substring,
+        )
+    }
+
+    /// Pilot Stage 0: [`Network::analyze_anchor_impact`] with an explicit matching mode;
+    /// [`AnchorMatch::Exact`] keeps `line-1` from hitting `line-12`.
+    pub fn analyze_anchor_impact_with(
+        &mut self,
+        filter: &MatrixGraphFilter,
+        file: &str,
+        anchor: Option<&str>,
+        new_hash: Option<&str>,
+        mark_stale: bool,
+        mode: AnchorMatch,
+    ) -> AbrialResult<AnchorImpactReport> {
         let proj = self.project_matrix_graph(filter)?;
         let file_needle = file.trim().to_ascii_lowercase();
         let anchor_needle = anchor
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let file_exact = file.trim().to_string();
+        let anchor_exact = anchor
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let file_hits = |candidate: &str| match mode {
+            AnchorMatch::Substring => candidate.to_ascii_lowercase().contains(&file_needle),
+            AnchorMatch::Exact => candidate.trim() == file_exact,
+        };
+        let anchor_hits = |candidate: &str| match mode {
+            AnchorMatch::Substring => anchor_needle
+                .as_ref()
+                .is_none_or(|an| candidate.to_ascii_lowercase().contains(an)),
+            AnchorMatch::Exact => anchor_exact
+                .as_ref()
+                .is_none_or(|an| candidate.trim() == an),
+        };
 
         let mut affected_direct_set: BTreeSet<String> = BTreeSet::new();
         let mut affected_fact_ids: BTreeSet<u64> = BTreeSet::new();
@@ -969,14 +1048,10 @@ impl Network {
             if edge.kind != EdgeKind::Direct {
                 continue;
             }
-            let hit = edge.sources.iter().any(|s| {
-                let f_match = s.file.to_ascii_lowercase().contains(&file_needle);
-                let a_match = match &anchor_needle {
-                    Some(an) => s.anchor.to_ascii_lowercase().contains(an),
-                    None => true,
-                };
-                f_match && a_match
-            });
+            let hit = edge
+                .sources
+                .iter()
+                .any(|s| file_hits(&s.file) && anchor_hits(&s.anchor));
             if hit {
                 affected_direct_set.insert(edge.id.clone());
                 if let Some(fid) = edge.fact_id {
@@ -1040,7 +1115,11 @@ impl Network {
             if let Some(nh) = new_hash.filter(|s| !s.trim().is_empty()) {
                 let mut hash_oids_to_update: Vec<ObjectId> = Vec::new();
                 for ldef in self.links() {
-                    if !ldef.name.eq_ignore_ascii_case("SourceAnchor") {
+                    // Pilot Stage 0: every `*Anchor` link carries hashes, not only `SourceAnchor`.
+                    if ldef.is_nucleo
+                        || ldef.ltype != LinkType::Real
+                        || !is_anchor_link_name(&ldef.name)
+                    {
                         continue;
                     }
                     let file_slot = find_slot_by_names(ldef, &["file", "path", "doc"]);
@@ -1051,15 +1130,12 @@ impl Network {
                     };
                     for fid in self.facts_of_link(ldef.id) {
                         if let Some(f) = self.fact(fid) {
-                            let ftxt = self.value_or_display(f.args[fs]).to_ascii_lowercase();
+                            let ftxt = self.value_or_display(f.args[fs]);
                             let atxt = anc_slot
-                                .map(|i| self.value_or_display(f.args[i]).to_ascii_lowercase())
+                                .map(|i| self.value_or_display(f.args[i]))
                                 .unwrap_or_default();
-                            let f_ok = ftxt.contains(&file_needle);
-                            let a_ok = anchor_needle
-                                .as_ref()
-                                .map(|an| atxt.contains(an))
-                                .unwrap_or(true);
+                            let f_ok = file_hits(&ftxt);
+                            let a_ok = anchor_hits(&atxt);
                             if f_ok && a_ok {
                                 hash_oids_to_update.push(f.args[hs]);
                             }
@@ -1084,20 +1160,169 @@ impl Network {
         })
     }
 
+    /// Pilot Stage 0: drift check for one source file. `current` maps anchor → hash as computed by the
+    /// client from the current document (only hashes travel). Stored hashes come from the `Hash` slot of
+    /// every `*Anchor` fact whose `File` equals `file` exactly. Each changed anchor runs an exact-match
+    /// impact analysis in the given projection:
+    /// - no dependent edge found → the anchor is reported in `unlinked` and nothing changes for it;
+    /// - `mark_stale == true` → dependent `Status` values become `"needs_reverification"`;
+    /// - `update_hashes == true` (with `mark_stale`) → the stored hashes are replaced by the reported
+    ///   ones ("re-baseline", meant for a human after re-verification) and listed in `rebaselined`.
+    ///
+    /// Marking only downgrades evidence; re-baselining makes later checks report "unchanged", which is
+    /// why the server treats it as a separate, privileged operation.
+    pub fn check_anchor_drift(
+        &mut self,
+        filter: &MatrixGraphFilter,
+        file: &str,
+        current: &BTreeMap<String, String>,
+        mark_stale: bool,
+        update_hashes: bool,
+    ) -> AbrialResult<AnchorDriftReport> {
+        let file_key = file.trim().to_string();
+        if file_key.is_empty() {
+            return Err(AbrialError::Schema(
+                "drift check needs a non-empty file".to_string(),
+            ));
+        }
+        // An empty anchor would match every anchor of the file in exact mode.
+        if current.keys().any(|k| k.trim().is_empty()) {
+            return Err(AbrialError::Schema(
+                "drift check: anchor names must not be empty".to_string(),
+            ));
+        }
+
+        // 1. Stored `anchor -> [hash]` for this file across all anchor links.
+        let mut stored: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for ldef in self.links() {
+            if ldef.is_nucleo || ldef.ltype != LinkType::Real || !is_anchor_link_name(&ldef.name) {
+                continue;
+            }
+            let file_slot = find_slot_by_names(ldef, &["file", "path", "doc"]);
+            let anc_slot = find_slot_by_names(ldef, &["anchor", "quote", "fragment"]);
+            let hash_slot = find_slot_by_names(ldef, &["hash", "content_hash", "sha256"]);
+            let (Some(fs), Some(asl), Some(hs)) = (file_slot, anc_slot, hash_slot) else {
+                continue;
+            };
+            for fid in self.facts_of_link(ldef.id) {
+                let Some(f) = self.fact(fid) else { continue };
+                if self.value_or_display(f.args[fs]).trim() != file_key {
+                    continue;
+                }
+                stored
+                    .entry(self.value_or_display(f.args[asl]).trim().to_string())
+                    .or_default()
+                    .push(self.value_or_display(f.args[hs]).trim().to_string());
+            }
+        }
+
+        // 2. Compare with the reported hashes.
+        let mut unchanged = Vec::new();
+        let mut changed = Vec::new();
+        let mut unknown_in_kb = Vec::new();
+        for (anchor, current_hash) in current {
+            let key = anchor.trim();
+            match stored.get(key) {
+                None => unknown_in_kb.push(key.to_string()),
+                Some(hashes) => {
+                    match hashes
+                        .iter()
+                        .find(|h| !anchor_hashes_equal(h, current_hash))
+                    {
+                        None => unchanged.push(key.to_string()),
+                        Some(old) => changed.push(AnchorDriftItem {
+                            anchor: key.to_string(),
+                            stored_hash: old.clone(),
+                            current_hash: current_hash.trim().to_string(),
+                        }),
+                    }
+                }
+            }
+        }
+        let reported: BTreeSet<&str> = current.keys().map(|k| k.trim()).collect();
+        let missing_in_request: Vec<String> = stored
+            .keys()
+            .filter(|k| !reported.contains(k.as_str()))
+            .cloned()
+            .collect();
+
+        // 3. Exact-match impact for every changed anchor. A read-only pass first finds the dependent
+        // edges; an anchor without dependents in this projection is never marked or re-baselined, so a
+        // wrong (or deliberately narrow) projection cannot silently swallow a drift.
+        let mut direct: BTreeSet<String> = BTreeSet::new();
+        let mut derived: BTreeSet<String> = BTreeSet::new();
+        let mut fact_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut marked_stale_count = 0usize;
+        let mut unlinked = Vec::new();
+        let mut rebaselined = Vec::new();
+        for item in &changed {
+            let probe = self.analyze_anchor_impact_with(
+                filter,
+                &file_key,
+                Some(&item.anchor),
+                None,
+                false,
+                AnchorMatch::Exact,
+            )?;
+            if probe.affected_direct_ids.is_empty() {
+                unlinked.push(item.anchor.clone());
+                continue;
+            }
+            let rep = if mark_stale {
+                let new_hash = update_hashes.then_some(item.current_hash.as_str());
+                let rep = self.analyze_anchor_impact_with(
+                    filter,
+                    &file_key,
+                    Some(&item.anchor),
+                    new_hash,
+                    true,
+                    AnchorMatch::Exact,
+                )?;
+                if new_hash.is_some() {
+                    rebaselined.push(item.anchor.clone());
+                }
+                rep
+            } else {
+                probe
+            };
+            direct.extend(rep.affected_direct_ids);
+            derived.extend(rep.affected_derived_ids);
+            fact_ids.extend(rep.affected_fact_ids);
+            marked_stale_count += rep.marked_stale_count;
+        }
+
+        Ok(AnchorDriftReport {
+            file: file_key,
+            checked: current.len(),
+            unchanged,
+            changed,
+            unknown_in_kb,
+            missing_in_request,
+            affected_direct_ids: direct.into_iter().collect(),
+            affected_derived_ids: derived.into_iter().collect(),
+            affected_fact_ids: fact_ids.into_iter().collect(),
+            marked_stale_count,
+            unlinked,
+            rebaselined,
+        })
+    }
+
     fn collect_source_anchors_by_pair(&self) -> HashMap<(u64, u64), Vec<SourceAnchor>> {
         let mut map: HashMap<(u64, u64), Vec<SourceAnchor>> = HashMap::new();
         for ldef in self.links() {
             if ldef.is_nucleo || ldef.ltype != LinkType::Real {
                 continue;
             }
-            if !matches!(
-                ldef.name.to_ascii_lowercase().as_str(),
-                "sourceanchor" | "edgeanchor" | "citation"
-            ) {
+            // Pilot Stage 0: any `*Anchor` link (`SourceAnchor`, `SocAnchor`, `LawAnchor`, ...) or
+            // `Citation`; the historic names `sourceanchor` / `edgeanchor` / `citation` stay covered.
+            if !is_anchor_link_name(&ldef.name) {
                 continue;
             }
-            let from_slot = find_slot_by_names(ldef, &["from", "src", "source", "mat", "material"]);
-            let to_slot = find_slot_by_names(ldef, &["to", "dst", "target", "norm"]);
+            // Named `From`/`Mat`/... and `To`/`Norm`/... entity slots, else the first two entity slots
+            // (`SocAnchor(Case, Crit, ...)`, `LawAnchor(Matter, Clause, ...)`).
+            let pair_slots = anchor_pair_slots(self, ldef);
+            let from_slot = pair_slots.map(|(f, _)| f);
+            let to_slot = pair_slots.map(|(_, t)| t);
             let file_slot = find_slot_by_names(ldef, &["file", "path", "doc"]);
             let anc_slot = find_slot_by_names(ldef, &["anchor", "quote", "fragment"]);
             let ver_slot = find_slot_by_names(ldef, &["version", "ver"]);
@@ -1134,17 +1359,21 @@ impl Network {
             if ldef.is_nucleo || ldef.ltype != LinkType::Real {
                 continue;
             }
-            if !matches!(
-                ldef.name.to_ascii_lowercase().as_str(),
-                "nodeanchor" | "sourceanchor"
-            ) {
+            // Pilot Stage 0: any `*Anchor` link (historically only `NodeAnchor` / `SourceAnchor`).
+            if !ldef.name.to_ascii_lowercase().ends_with("anchor") {
                 continue;
             }
-            // Only match single-entity anchors (no `to` slot).
-            if find_slot_by_names(ldef, &["to", "dst", "target", "norm"]).is_some() {
+            // Only match single-entity anchors (no second entity slot); a string `Target:[STR]`
+            // such as in `MsCodeAnchor(Svc, Target, ...)` does not make it a pair anchor.
+            if anchor_pair_slots(self, ldef).is_some() {
                 continue;
             }
-            let node_slot = find_slot_by_names(ldef, &["node", "item", "obj", "mat", "material"]);
+            let node_slot = find_slot_by_names(ldef, &["node", "item", "obj", "mat", "material"])
+                .filter(|i| entity_slots(self, ldef).contains(i))
+                .or_else(|| match entity_slots(self, ldef).as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                });
             let file_slot = find_slot_by_names(ldef, &["file", "path", "doc"]);
             let anc_slot = find_slot_by_names(ldef, &["anchor", "quote", "fragment"]);
             let ver_slot = find_slot_by_names(ldef, &["version", "ver"]);
@@ -1376,6 +1605,58 @@ fn is_auxiliary_meta_link(name: &str) -> bool {
             | "specsignoff"
             | "reviewrecord"
     )
+        // Pilot Stage 0: every `*Anchor` link is evidence metadata, not a matrix edge of its own
+        // (before, `SocAnchor` / `LawAnchor` / ... facts were projected as extra edges).
+        || name.to_ascii_lowercase().ends_with("anchor")
+}
+
+/// Pilot Stage 0: a REAL link is a source-anchor link when its name ends with `Anchor`
+/// (`SourceAnchor`, `SocAnchor`, `LawAnchor`, `NormAnchor`, ...) or equals `Citation`.
+fn is_anchor_link_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with("anchor") || low == "citation"
+}
+
+/// Pilot Stage 0: positions of entity slots of a link, i.e. slots whose domain is a user class
+/// rather than a scalar `STR` / `INT` / `NUM`.
+fn entity_slots(net: &Network, ldef: &crate::schema::LinkDef) -> Vec<usize> {
+    let n = net.nucleo();
+    ldef.aspects
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            let d = a.form.domain_class;
+            d != n.str_cls && d != n.int && d != n.num
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Pilot Stage 0: `(from, to)` entity slots of a pair anchor — named `From`/`Mat`/... and
+/// `To`/`Norm`/... slots when they hold entities, otherwise the first two entity slots in
+/// declaration order. `None` for single-entity (node) anchors.
+fn anchor_pair_slots(net: &Network, ldef: &crate::schema::LinkDef) -> Option<(usize, usize)> {
+    let ents = entity_slots(net, ldef);
+    let named_from = find_slot_by_names(ldef, &["from", "src", "source", "mat", "material"])
+        .filter(|i| ents.contains(i));
+    let named_to =
+        find_slot_by_names(ldef, &["to", "dst", "target", "norm"]).filter(|i| ents.contains(i));
+    let from = named_from.or_else(|| ents.iter().copied().find(|&i| Some(i) != named_to))?;
+    let to = named_to.or_else(|| ents.iter().copied().find(|&i| i != from))?;
+    (from != to).then_some((from, to))
+}
+
+/// Pilot Stage 0: compares two content hashes ignoring case, whitespace and a `sha256:` prefix.
+fn anchor_hashes_equal(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        // `get(..7)` is `None` when byte 7 is not a char boundary, so slicing stays panic-free.
+        match t.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("sha256:") => t[7..].trim(),
+            _ => t,
+        }
+    }
+    norm(a).eq_ignore_ascii_case(norm(b))
 }
 
 fn find_slot_by_names(ldef: &crate::schema::LinkDef, names: &[&str]) -> Option<usize> {

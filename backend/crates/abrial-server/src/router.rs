@@ -98,6 +98,12 @@ fn handle_api_v1(
         // GET /api/v1/docs
         ("GET", ["docs"]) => HttpResponse::html(200, "OK", DOCS_HTML.to_string()),
 
+        // Pilot Stage 0: GET /api/v1/auth/whoami — who the server thinks the caller is.
+        ("GET", ["auth", "whoami"]) => handle_whoami(),
+
+        // Pilot Stage 0: POST /api/v1/kb/{id}/policy — rules-enforced workspace policy (Admin).
+        ("POST", ["kb", id, "policy"]) => handle_set_policy(req, id, state),
+
         // GET /api/v1/health
         ("GET", ["health"]) => {
             let ts = SystemTime::now()
@@ -462,6 +468,10 @@ fn handle_api_v1(
         ("POST", ["kb", id, "matrix-graph", "impact"]) => {
             crate::stage10::handle_matrix_graph_impact(req, id, state)
         }
+        // Pilot Stage 0: hash-based drift check over any `*Anchor` link.
+        ("POST", ["kb", id, "matrix-graph", "drift"]) => {
+            crate::stage10::handle_matrix_graph_drift(req, id, state)
+        }
         ("POST", ["kb", id, "matrix-graph", "compare"]) => {
             crate::stage10::handle_matrix_graph_compare(req, id, state)
         }
@@ -654,7 +664,7 @@ pub(crate) fn kb_not_found(id: &str) -> HttpResponse {
 
 fn workspace_summary_json(ws: &Workspace) -> String {
     format!(
-        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"active_branch\":{},\"branches_count\":{},\"tests_count\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{}}}",
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"active_branch\":{},\"branches_count\":{},\"tests_count\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"stats\":{},\"rules_enforced\":{}}}",
         json_str(&ws.id),
         json_str(&ws.name),
         json_str(&ws.description),
@@ -669,8 +679,87 @@ fn workspace_summary_json(ws: &Workspace) -> String {
         !ws.redo_stack.is_empty(),
         json_opt_str(ws.undo_label()),
         json_opt_str(ws.redo_label()),
-        stats_to_json(&ws.network.stats())
+        stats_to_json(&ws.network.stats()),
+        ws.rules_enforced
     )
+}
+
+/// Pilot Stage 0: refuses `run_rules=false` for a rules-enforced workspace (HTTP 409 `RULES_ENFORCED`).
+pub(crate) fn reject_rule_bypass(
+    mgr: &WorkspaceManager,
+    id: &str,
+    run_rules: bool,
+) -> Option<HttpResponse> {
+    if run_rules || !mgr.workspaces.get(id).is_some_and(|ws| ws.rules_enforced) {
+        return None;
+    }
+    Some(HttpResponse::error_json(
+        409,
+        "Conflict",
+        "RULES_ENFORCED",
+        "Workspace enforces rules: run_rules=false is not allowed",
+    ))
+}
+
+/// Pilot Stage 0: `POST /api/v1/kb/{id}/policy` with `{"rules_enforced": bool}`. Admin only (RBAC),
+/// and the caller must be authenticated even when it reaches this handler.
+fn handle_set_policy(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(enforced) = body.get("rules_enforced").and_then(|v| v.as_bool()) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_RULES_ENFORCED",
+            "Field 'rules_enforced' (boolean) is required",
+        );
+    };
+    match crate::security::current_auth() {
+        Some(auth) if auth.role >= crate::security::Role::Admin => {}
+        Some(_) => {
+            return HttpResponse::error_json(
+                403,
+                "Forbidden",
+                "FORBIDDEN",
+                "Changing the workspace policy needs the admin role",
+            );
+        }
+        None => {
+            return HttpResponse::error_json(
+                401,
+                "Unauthorized",
+                "ACTOR_REQUIRED",
+                "Changing the workspace policy needs an authenticated admin API key",
+            );
+        }
+    }
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    match mgr.workspaces.get(id) {
+        Some(ws) => {
+            if let Some(resp) = check_if_match(req, ws.revision) {
+                return resp;
+            }
+        }
+        None => return kb_not_found(id),
+    }
+    match mgr.set_rules_enforced(id, enforced) {
+        Ok(rev) => HttpResponse::ok_json(format!(
+            "{{\"ok\":true,\"revision\":{},\"workspace\":{}}}",
+            rev,
+            workspace_summary_json(&mgr.workspaces[id])
+        ))
+        .with_revision_etag(rev),
+        Err(e) => map_abrial_error(e),
+    }
 }
 
 pub(crate) fn check_if_match(req: &HttpRequest, current_rev: u64) -> Option<HttpResponse> {
@@ -735,6 +824,21 @@ fn handle_create_kb(req: &HttpRequest, state: &Arc<RwLock<WorkspaceManager>>) ->
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let initial_ddl = body.get("ddl").and_then(|v| v.as_str());
+    // Pilot Stage 0: optional rules-enforced policy at creation (needs an authenticated admin).
+    let rules_enforced = body
+        .get("rules_enforced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if rules_enforced
+        && !crate::security::current_auth().is_some_and(|a| a.role >= crate::security::Role::Admin)
+    {
+        return HttpResponse::error_json(
+            401,
+            "Unauthorized",
+            "ACTOR_REQUIRED",
+            "Creating a rules-enforced workspace needs an authenticated admin API key",
+        );
+    }
 
     let mut mgr = match write_state(state) {
         Ok(g) => g,
@@ -748,6 +852,15 @@ fn handle_create_kb(req: &HttpRequest, state: &Arc<RwLock<WorkspaceManager>>) ->
         initial_ddl,
     ) {
         Ok(ws) => {
+            if rules_enforced {
+                let new_id = ws.id.clone();
+                if let Err(e) = mgr.set_rules_enforced(&new_id, true) {
+                    return map_abrial_error(e);
+                }
+                let ws = &mgr.workspaces[&new_id];
+                return HttpResponse::created_json(workspace_summary_json(ws))
+                    .with_revision_etag(ws.revision);
+            }
             HttpResponse::created_json(workspace_summary_json(ws)).with_revision_etag(ws.revision)
         }
         Err(e) => map_abrial_error(e),
@@ -799,7 +912,7 @@ fn handle_inspect_kb(
         .collect();
 
     HttpResponse::ok_json(format!(
-        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"revisions\":[{}],\"metadata\":[{}],\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}]}}",
+        "{{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"can_undo\":{},\"can_redo\":{},\"undo_label\":{},\"redo_label\":{},\"revisions\":[{}],\"metadata\":[{}],\"stats\":{},\"classes\":[{}],\"links\":[{}],\"associations\":[{}],\"rules\":[{}],\"rules_enforced\":{}}}",
         json_str(&ws.id),
         json_str(&ws.name),
         json_str(&ws.description),
@@ -817,7 +930,8 @@ fn handle_inspect_kb(
         classes.join(","),
         links.join(","),
         associations.join(","),
-        rules.join(",")
+        rules.join(","),
+        ws.rules_enforced
     ))
     .with_revision_etag(ws.revision)
 }
@@ -1146,6 +1260,30 @@ fn handle_load_ddl(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // Pilot Stage 0: a rules-enforced workspace never loads facts with rules switched off.
+    if let Some(resp) = reject_rule_bypass(&mgr, id, run_rules) {
+        return resp;
+    }
+    // Pilot Stage 0: fact annotations (valid time, TTL, on-expire events, confidence) are written
+    // after the rule transaction, even onto facts that already exist, so in a rules-enforced
+    // workspace only an Admin may send them.
+    if mgr.workspaces.get(id).is_some_and(|ws| ws.rules_enforced)
+        && !crate::security::current_auth().is_some_and(|a| a.role >= crate::security::Role::Admin)
+    {
+        if let Ok(stmts) = parse_ddl(ddl) {
+            if stmts
+                .iter()
+                .any(|s| matches!(s, Statement::Fact(f) if f.meta.is_some()))
+            {
+                return HttpResponse::error_json(
+                    403,
+                    "Forbidden",
+                    "FACT_METADATA_REQUIRES_ADMIN",
+                    "Workspace enforces rules: fact annotations (valid time, TTL, on-expire events, confidence) need the admin role",
+                );
+            }
+        }
+    }
     // Validate If-Match BEFORE cloning the workspace network.
     let mut staged = match mgr.workspaces.get(id) {
         Some(ws) => {
@@ -2338,6 +2476,9 @@ pub(crate) fn map_abrial_error(err: AbrialError) -> HttpResponse {
                 | "INVALID_SIGNING_SEED"
                 | "EMPTY_PROPOSAL_DDL"
                 | "EMPTY_APPEAL_RATIONALE" => (400, "Bad Request"),
+                // Pilot Stage 0: rules-enforced workspace policy.
+                "ACTOR_REQUIRED" => (401, "Unauthorized"),
+                "RULES_ENFORCED" => (409, "Conflict"),
                 _ => (403, "Forbidden"),
             };
             HttpResponse::error_json(status, reason, &code, &message)
@@ -2857,6 +2998,21 @@ fn branch_record_to_json(b: &BranchRecord, is_active: bool) -> String {
         b.updated_at,
         is_active
     )
+}
+
+/// Pilot Stage 0: `GET /api/v1/auth/whoami`. With auth enabled the request only gets here with a
+/// valid key; with auth disabled the answer is `authenticated: false`.
+fn handle_whoami() -> HttpResponse {
+    match crate::security::current_auth() {
+        Some(auth) => HttpResponse::ok_json(format!(
+            "{{\"authenticated\":true,\"actor\":{},\"role\":{}}}",
+            json_str(&auth.actor),
+            json_str(auth.role.as_str())
+        )),
+        None => HttpResponse::ok_json(
+            "{\"authenticated\":false,\"actor\":null,\"role\":null}".to_string(),
+        ),
+    }
 }
 
 fn handle_patch_rule(
@@ -3694,6 +3850,10 @@ fn handle_import_ukif(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // Pilot Stage 0: UKIF defaults to `run_rules=false`; a rules-enforced workspace needs `true`.
+    if let Some(resp) = reject_rule_bypass(&mgr, id, run_rules) {
+        return resp;
+    }
     let Some((current_rev, existing_cfg, existing_net)) = mgr
         .workspaces
         .get(id)

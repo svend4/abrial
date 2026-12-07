@@ -1,0 +1,64 @@
+# Пилот, этап 0 (docs/pilot/STAGE0.ru.md): вариант nginx.conf, который сам подставляет ключ API
+# в запросы интерфейса. Подключается только через docker-compose.pilot.yml; обычный nginx.conf
+# не меняется. Официальный образ nginx обрабатывает этот шаблон через envsubst при старте и
+# подставляет только объявленные переменные окружения (ABRIAL_UI_API_KEY, ABRIAL_UI_PORT);
+# переменные самого nginx вида $host остаются как есть.
+
+# Ключ владельца подставляется только в запросы самой страницы интерфейса. Браузеры помечают
+# их заголовком Sec-Fetch-Site: same-origin (запросы страницы) или none (адрес набран вручную).
+# Запросы со страниц других сайтов (cross-site, same-site — защита от CSRF) и запросы без этого
+# заголовка (curl, скрипты и агент на этом же компьютере) получают 403: им нужен свой ключ на
+# порту API. Подделать заголовок программа может — это защита от ошибок, а не от умысла.
+map $http_sec_fetch_site $abrial_foreign_site {
+    default       1;
+    "same-origin" 0;
+    "none"        0;
+}
+
+# Если Origin есть, он должен быть самим интерфейсом.
+map $http_origin $abrial_foreign_origin {
+    default                              1;
+    ""                                   0;
+    "http://localhost:${ABRIAL_UI_PORT}" 0;
+    "http://127.0.0.1:${ABRIAL_UI_PORT}" 0;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Защита от DNS-rebinding: интерфейс открывают только как localhost или 127.0.0.1.
+    if ($host !~* "^(localhost|127\.0\.0\.1)$") {
+        return 403;
+    }
+
+    location /api/ {
+        if ($abrial_foreign_site) {
+            return 403;
+        }
+        if ($abrial_foreign_origin) {
+            return 403;
+        }
+
+        proxy_pass http://backend:8000;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Все запросы интерфейса идут от имени владельца ключа ABRIAL_UI_API_KEY.
+        # Ключи, присланные браузером, отбрасываются.
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "${ABRIAL_UI_API_KEY}";
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

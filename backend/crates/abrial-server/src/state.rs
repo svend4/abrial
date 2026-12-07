@@ -178,6 +178,92 @@ ServiceDescribedIn(Svc_PersonalBudget, Doc_BudgetGuide, "human_verified")
 ServiceNormChain(S, N) :- ServiceDescribedIn(S, M, St), MentionsNorm(M, N, Obs, V, Ms).
 "#;
 
+/// Pilot Stage 0: attributes a journal entry to the authenticated caller of the current HTTP
+/// request (API key actor name + role, covered by the entry hash). Unchanged outside requests
+/// and when auth is disabled.
+fn attribute_to_caller(entry: JournalEntry) -> JournalEntry {
+    match crate::security::current_auth() {
+        Some(auth) => entry.with_auth_actor(&auth.actor, auth.role.as_str()),
+        None => entry,
+    }
+}
+
+/// Pilot Stage 0: operations an Editor may still perform in a rules-enforced workspace. Each of
+/// them runs through the rule engine (assert / retract / DDL loads with rules forced on) or only
+/// downgrades evidence to `needs_reverification` (anchor impact and drift without hash
+/// replacement). Every other operation — including UKIF import (it can replace the whole network
+/// and carries provenance/trust metadata), hash re-baselining (`matrix_anchor_rebaseline`) and any
+/// future operation — needs an Admin there (fail-closed).
+pub const RULE_CHECKED_OPS: &[&str] = &[
+    "assert_fact",
+    "assert_event",
+    "retract_fact",
+    "load_ddl",
+    "matrix_anchor_impact",
+    "matrix_anchor_drift",
+];
+
+/// Pilot Stage 0: true when rules (body, `ENABLED`, `PRIORITY`), VR associations or custom
+/// primitives differ between two networks.
+pub fn rule_set_changed(current: &Network, staged: &Network) -> bool {
+    let rules = |n: &Network| {
+        n.rules()
+            .map(|r| (r.name.clone(), r.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let assocs = |n: &Network| {
+        n.associations()
+            .map(|a| (a.link_name.clone(), a.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let prims = |n: &Network| {
+        n.custom_primitives()
+            .map(|p| (p.name.clone(), p.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    rules(current) != rules(staged)
+        || assocs(current) != assocs(staged)
+        || prims(current) != prims(staged)
+}
+
+/// Pilot Stage 0: policy of a rules-enforced workspace for one mutation `op`:
+/// an authenticated actor is required; an Admin may do anything; an Editor only
+/// [`RULE_CHECKED_OPS`] that leave the rule set unchanged.
+pub fn enforce_rules_policy(current: &Network, staged: &Network, op: &str) -> AbrialResult<()> {
+    let Some(auth) = crate::security::current_auth() else {
+        return Err(AbrialError::TrustViolation {
+            code: "ACTOR_REQUIRED".to_string(),
+            message: format!(
+                "workspace enforces rules: operation '{op}' needs an authenticated API key"
+            ),
+        });
+    };
+    if auth.role >= crate::security::Role::Admin {
+        return Ok(());
+    }
+    if !RULE_CHECKED_OPS.contains(&op) {
+        return Err(AbrialError::TrustViolation {
+            code: "OP_REQUIRES_ADMIN".to_string(),
+            message: format!(
+                "workspace enforces rules: operation '{op}' can bypass the rule engine and needs the admin role (caller '{}' is {})",
+                auth.actor,
+                auth.role.as_str()
+            ),
+        });
+    }
+    if rule_set_changed(current, staged) {
+        return Err(AbrialError::TrustViolation {
+            code: "RULE_CHANGE_REQUIRES_ADMIN".to_string(),
+            message: format!(
+                "workspace enforces rules: changing rules, VR associations or custom primitives needs the admin role (caller '{}' is {})",
+                auth.actor,
+                auth.role.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Session undo/redo entry storing the network state and human-readable label.
 #[derive(Debug, Clone)]
 pub struct HistorySnapshot {
@@ -214,6 +300,9 @@ pub struct Workspace {
     pub active_branch: String,
     pub branches: BTreeMap<String, BranchRecord>,
     pub crdt: CrdtReplica,
+    /// Pilot Stage 0: when `true`, writes need an authenticated actor, `run_rules=false` is refused,
+    /// and only an Admin may change the rule set or use operations that bypass the rule engine.
+    pub rules_enforced: bool,
 }
 
 impl Workspace {
@@ -226,6 +315,7 @@ impl Workspace {
             strict_v16: self.network.config().strict_v16,
             revision: self.revision,
             updated_at: self.updated_at,
+            rules_enforced: self.rules_enforced,
         }
     }
 
@@ -505,6 +595,7 @@ impl WorkspaceManager {
                             active_branch,
                             branches,
                             crdt: CrdtReplica::new(peer_id),
+                            rules_enforced: meta.rules_enforced,
                         },
                     );
                 }
@@ -607,6 +698,7 @@ impl WorkspaceManager {
             &initial_snap,
             "",
         );
+        let entry = attribute_to_caller(entry);
         let new_meta = WorkspaceMeta {
             id: id.to_string(),
             name: name.to_string(),
@@ -615,6 +707,7 @@ impl WorkspaceManager {
             strict_v16: net.config().strict_v16,
             revision: 1,
             updated_at: now,
+            rules_enforced: false,
         };
         let mut metas: Vec<WorkspaceMeta> = self.workspaces.values().map(Workspace::meta).collect();
         metas.push(new_meta);
@@ -669,6 +762,7 @@ impl WorkspaceManager {
             active_branch: "main".to_string(),
             branches,
             crdt: CrdtReplica::new(format!("server-{id}")),
+            rules_enforced: false,
         };
         self.workspaces.insert(id.to_string(), ws);
         Ok(self.workspaces.get(id).unwrap())
@@ -685,6 +779,12 @@ impl WorkspaceManager {
         steps: usize,
         events_count: usize,
     ) -> AbrialResult<u64> {
+        // Pilot Stage 0: one choke point for every regular mutation path of a rules-enforced workspace.
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &staged_network, op)?;
+            }
+        }
         let summary_str = summary.into();
         let now = now_unix_secs();
         let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
@@ -711,6 +811,7 @@ impl WorkspaceManager {
                 &snap,
                 prev_hash,
             );
+            let entry = attribute_to_caller(entry);
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -808,6 +909,37 @@ impl WorkspaceManager {
         Ok(rev)
     }
 
+    /// Pilot Stage 0: switches the rules-enforced policy of workspace `id` and journals the change as
+    /// a new revision with an unchanged network (op `policy_update`, attributed to the caller).
+    /// The HTTP layer lets only an authenticated Admin call this. Note: undoing that revision does
+    /// not flip the flag back — the flag lives in the workspace manifest, not in the network.
+    pub fn set_rules_enforced(&mut self, id: &str, enforced: bool) -> AbrialResult<u64> {
+        let (previous, staged) = {
+            let ws = self
+                .workspaces
+                .get(id)
+                .ok_or_else(|| AbrialError::Schema(format!("workspace '{id}' not found")))?;
+            (ws.rules_enforced, ws.network.clone())
+        };
+        if let Some(ws) = self.workspaces.get_mut(id) {
+            ws.rules_enforced = enforced;
+        }
+        let res = self.commit_staged_mutation(
+            id,
+            staged,
+            "policy_update",
+            format!("Policy: rules_enforced={enforced}"),
+            0,
+            0,
+        );
+        if res.is_err() {
+            if let Some(ws) = self.workspaces.get_mut(id) {
+                ws.rules_enforced = previous;
+            }
+        }
+        res
+    }
+
     /// Records an already-applied mutation into session undo history, audit journal, and disk snapshot.
     /// If disk persistence fails, restores `before_network` in RAM so memory and disk never diverge.
     pub fn record_mutation(
@@ -831,6 +963,12 @@ impl WorkspaceManager {
 
     /// Undoes the most recent committed mutation on workspace `id`.
     pub fn undo(&mut self, id: &str) -> AbrialResult<&Workspace> {
+        // Pilot Stage 0: undo restores an older network (possibly an older rule set) without rules.
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &ws.network, "undo")?;
+            }
+        }
         let now = now_unix_secs();
         let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
             let ws = self
@@ -859,6 +997,7 @@ impl WorkspaceManager {
                 &snap,
                 prev_hash,
             );
+            let entry = attribute_to_caller(entry);
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -926,6 +1065,12 @@ impl WorkspaceManager {
 
     /// Re-applies the most recently undone mutation on workspace `id`.
     pub fn redo(&mut self, id: &str) -> AbrialResult<&Workspace> {
+        // Pilot Stage 0: redo re-applies a network snapshot without rules.
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &ws.network, "redo")?;
+            }
+        }
         let now = now_unix_secs();
         let (new_rev, entry, snap, compact_entries, metas, active_branch) = {
             let ws = self
@@ -954,6 +1099,7 @@ impl WorkspaceManager {
                 &snap,
                 prev_hash,
             );
+            let entry = attribute_to_caller(entry);
             let compact_entries = if ws.journal.len() + 1 > JOURNAL_COMPACT_THRESHOLD {
                 let mut combined = ws.journal.clone();
                 combined.push(entry.clone());
@@ -1140,6 +1286,13 @@ impl WorkspaceManager {
     /// Switches the workspace's active branch to `name`, loading its semantic network snapshot.
     pub fn checkout_branch(&mut self, id: &str, name: &str) -> AbrialResult<&Workspace> {
         validate_branch_name(name)?;
+        // Pilot Stage 0: switching branches swaps the whole network without running rules, so a
+        // rules-enforced workspace allows it to an authenticated Admin only.
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &ws.network, "branch_checkout")?;
+            }
+        }
         let now = now_unix_secs();
         let (target_net, target_ddl, new_rev, entry, metas, old_active_name, old_active_ddl, bf) = {
             let ws = self
@@ -1174,6 +1327,7 @@ impl WorkspaceManager {
                 &target.head_ddl,
                 prev_hash,
             );
+            let entry = attribute_to_caller(entry);
             let old_ddl = export_ddl(&ws.network);
             let mut bf = ws.persisted_branches_file();
             bf.active_branch = name.to_string();
@@ -1309,6 +1463,13 @@ impl WorkspaceManager {
                 "cannot delete default branch 'main'".to_string(),
             ));
         }
+        // Pilot Stage 0: deleting a branch removes its files and is not journaled, so a
+        // rules-enforced workspace leaves it to an authenticated Admin.
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &ws.network, "branch_delete")?;
+            }
+        }
         let bf = {
             let ws = self
                 .workspaces
@@ -1340,6 +1501,13 @@ impl WorkspaceManager {
     pub fn delete(&mut self, id: &str) -> AbrialResult<bool> {
         if !self.workspaces.contains_key(id) {
             return Ok(false);
+        }
+        // Pilot Stage 0: a rules-enforced workspace is deleted by an authenticated Admin only
+        // (without keys the server would otherwise let anyone remove it).
+        if let Some(ws) = self.workspaces.get(id) {
+            if ws.rules_enforced {
+                enforce_rules_policy(&ws.network, &ws.network, "delete_workspace")?;
+            }
         }
         if let Some(ref disk) = self.store {
             let metas: Vec<WorkspaceMeta> = self
