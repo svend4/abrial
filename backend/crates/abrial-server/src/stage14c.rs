@@ -371,6 +371,11 @@ pub(crate) fn handle_install_cartridge(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // Pilot Stage 0: no rule bypass in a rules-enforced workspace (installing a cartridge also adds
+    // rules, which the central policy leaves to an Admin).
+    if let Some(resp) = crate::router::reject_rule_bypass(&mgr, id, run_rules) {
+        return resp;
+    }
     let (current_rev, mut staged) = match mgr.workspaces.get(id) {
         Some(ws) => (ws.revision, ws.network.clone()),
         None => return kb_not_found(id),

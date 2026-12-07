@@ -1,0 +1,26 @@
+# Пилот «Ночная поддержка» (соцработа), этап 0.
+# Дополняет docker-compose.yml, ничего в нём не меняя:
+#   - порты слушают только 127.0.0.1 (из локальной сети стек не виден);
+#   - вход по ключам ABRIAL_API_KEYS (формат ключ:роль:имя);
+#   - CORS только для интерфейса;
+#   - ключ интерфейса подставляет nginx (браузер его не видит).
+#
+# Запуск из корня репозитория (сначала остановите старый стек с теми же именами контейнеров):
+#   docker compose -f docker-compose.yml -f docker-compose.pilot.yml --env-file .env.pilot up -d --build
+# Нужен Docker Compose 2.24+ (тег !override). Подробности: docs/pilot/STAGE0.ru.md
+services:
+  backend:
+    ports: !override
+      - "127.0.0.1:${ABRIAL_API_PORT:-8000}:8000"
+    environment:
+      ABRIAL_API_KEYS: "${ABRIAL_API_KEYS:?ABRIAL_API_KEYS must be set in .env.pilot}"
+      CORS_ALLOW_ORIGIN: "http://localhost:${ABRIAL_UI_PORT:-3000}"
+
+  frontend:
+    ports: !override
+      - "127.0.0.1:${ABRIAL_UI_PORT:-3000}:80"
+    environment:
+      ABRIAL_UI_API_KEY: "${ABRIAL_UI_API_KEY:?ABRIAL_UI_API_KEY must be set in .env.pilot}"
+      ABRIAL_UI_PORT: "${ABRIAL_UI_PORT:-3000}"
+    volumes:
+      - ./frontend/nginx.auth.conf.template:/etc/nginx/templates/default.conf.template:ro

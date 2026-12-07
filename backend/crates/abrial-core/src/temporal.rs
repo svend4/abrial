@@ -195,6 +195,10 @@ impl Network {
         };
 
         for (fid, ev_expr) in expired {
+            // Pilot Stage 0: an expiry was scheduled by whoever wrote the TTL, not by the user who
+            // runs the sweep, so its on-expire event and retraction run without an actor
+            // (`ACTOR(X)` fails for them instead of borrowing the sweeper's identity).
+            let _no_actor = crate::actor_context::enter_actor_scope(None);
             if self.fact(fid).is_none() {
                 continue;
             }

@@ -31,3 +31,6 @@ data_local/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Pilot Stage 0: real API keys live here, never in git (template: .env.pilot.example)
+.env.pilot

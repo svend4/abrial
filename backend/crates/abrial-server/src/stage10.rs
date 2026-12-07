@@ -3,12 +3,14 @@
 //! - `POST /api/v1/kb/{id}/matrix-graph/verify`
 //! - `POST /api/v1/kb/{id}/matrix-graph/impact`
 //! - `POST /api/v1/kb/{id}/matrix-graph/compare`
+//! - `POST /api/v1/kb/{id}/matrix-graph/drift` (pilot Stage 0: hash-based drift check)
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::router::{
     check_if_match, kb_not_found, map_abrial_error, parse_json_body, read_state, write_state,
 };
 use crate::state::WorkspaceManager;
+use abrial_core::json::anchor_drift_report_to_json;
 use abrial_core::json::{
     anchor_impact_report_to_json, matrix_graph_projection_to_json, matrix_verify_report_to_json,
     pairwise_compare_report_to_json,
@@ -16,6 +18,7 @@ use abrial_core::json::{
 use abrial_core::{
     compare_matrix_graphs, load_ddl, EpistemicStatus, JsonValue, MatrixGraphFilter, Network,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 fn parse_matrix_filter(net: &Network, body: &JsonValue) -> Result<MatrixGraphFilter, HttpResponse> {
@@ -275,11 +278,19 @@ pub(crate) fn handle_matrix_graph_impact(
         Ok(r) => r,
         Err(e) => return map_abrial_error(e),
     };
+    // Pilot Stage 0: replacing stored hashes ("re-baseline") makes later drift checks report
+    // "unchanged", so it is journaled as its own operation; a rules-enforced workspace leaves it
+    // to an Admin, while plain stale marking stays open to Editors.
+    let op = if new_hash.is_some() {
+        "matrix_anchor_rebaseline"
+    } else {
+        "matrix_anchor_impact"
+    };
     let rev = if rep.marked_stale_count > 0 || new_hash.is_some() {
         match mgr.commit_staged_mutation(
             id,
             staged,
-            "matrix_anchor_impact",
+            op,
             format!(
                 "Anchor change '{file}' marked {} edge(s) needs_reverification",
                 rep.marked_stale_count
@@ -392,4 +403,155 @@ pub(crate) fn handle_matrix_graph_compare(
 
     let report = compare_matrix_graphs(&left_label, &left_proj, &right_label, &right_proj);
     HttpResponse::ok_json(pairwise_compare_report_to_json(&report)).with_revision_etag(ws.revision)
+}
+
+/// Pilot Stage 0: `POST /api/v1/kb/{id}/matrix-graph/drift`.
+///
+/// Body: `{"row_class", "col_class", "file", "anchors": {"<anchor>": "<sha256>"}, "mark_stale",
+/// "update_hashes"}`. The client hashes the current document locally and sends only
+/// `anchor -> hash`; the server compares them with the `Hash` slot of every `*Anchor` fact for that
+/// exact `file`. Without `mark_stale` the check is read-only. With `mark_stale: true` dependent edges
+/// become `needs_reverification` (op `matrix_anchor_drift`). With `update_hashes: true` as well, the
+/// stored hashes are replaced (op `matrix_anchor_rebaseline`, Admin-only in rules-enforced
+/// workspaces). Changed anchors without dependent edges in the projection are reported in
+/// `unlinked` and left untouched.
+pub fn handle_matrix_graph_drift(
+    req: &HttpRequest,
+    id: &str,
+    state: &Arc<RwLock<WorkspaceManager>>,
+) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(file) = body
+        .get("file")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_FILE",
+            "Field 'file' is required for a drift check",
+        );
+    };
+    let Some(anchor_map) = body.get("anchors").and_then(JsonValue::as_object) else {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "MISSING_ANCHORS",
+            "Field 'anchors' must be an object {\"<anchor>\": \"<hash>\"}",
+        );
+    };
+    let mut current: BTreeMap<String, String> = BTreeMap::new();
+    for (anchor, hash) in anchor_map {
+        let Some(h) = hash.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return HttpResponse::error_json(
+                400,
+                "Bad Request",
+                "INVALID_ANCHOR_HASH",
+                &format!("Hash for anchor '{anchor}' must be a non-empty string"),
+            );
+        };
+        current.insert(anchor.clone(), h.to_string());
+    }
+    if current.is_empty() {
+        return HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "EMPTY_ANCHORS",
+            "Field 'anchors' must contain at least one anchor",
+        );
+    }
+    let mark_stale = body
+        .get("mark_stale")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    // Re-baselining (replacing stored hashes) only together with stale marking.
+    let update_hashes = mark_stale
+        && body
+            .get("update_hashes")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+    if !mark_stale {
+        let mgr = match read_state(state) {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
+        let Some(ws) = mgr.workspaces.get(id) else {
+            return kb_not_found(id);
+        };
+        let filter = match parse_matrix_filter(&ws.network, &body) {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let mut clone = ws.network.clone();
+        return match clone.check_anchor_drift(&filter, file, &current, false, false) {
+            Ok(rep) => HttpResponse::ok_json(format!(
+                "{{\"revision\":{},\"report\":{}}}",
+                ws.revision,
+                anchor_drift_report_to_json(&rep)
+            ))
+            .with_revision_etag(ws.revision),
+            Err(e) => map_abrial_error(e),
+        };
+    }
+
+    let mut mgr = match write_state(state) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some((current_rev, mut staged)) = mgr
+        .workspaces
+        .get(id)
+        .map(|ws| (ws.revision, ws.network.clone()))
+    else {
+        return kb_not_found(id);
+    };
+    if let Some(conflict) = check_if_match(req, current_rev) {
+        return conflict;
+    }
+    let filter = match parse_matrix_filter(&staged, &body) {
+        Ok(f) => f,
+        Err(resp) => return resp,
+    };
+    let rep = match staged.check_anchor_drift(&filter, file, &current, true, update_hashes) {
+        Ok(r) => r,
+        Err(e) => return map_abrial_error(e),
+    };
+    // Pilot Stage 0: re-baselining is its own (privileged in enforced workspaces) operation.
+    let op = if update_hashes {
+        "matrix_anchor_rebaseline"
+    } else {
+        "matrix_anchor_drift"
+    };
+    let rev = if rep.marked_stale_count == 0 && rep.rebaselined.is_empty() {
+        current_rev
+    } else {
+        match mgr.commit_staged_mutation(
+            id,
+            staged,
+            op,
+            format!(
+                "Anchor drift '{file}': {} changed anchor(s), {} value(s) marked needs_reverification, {} re-baselined",
+                rep.changed.len(),
+                rep.marked_stale_count,
+                rep.rebaselined.len()
+            ),
+            rep.marked_stale_count,
+            0,
+        ) {
+            Ok(r) => r,
+            Err(e) => return map_abrial_error(e),
+        }
+    };
+    HttpResponse::ok_json(format!(
+        "{{\"revision\":{},\"report\":{}}}",
+        rev,
+        anchor_drift_report_to_json(&rep)
+    ))
+    .with_revision_etag(rev)
 }

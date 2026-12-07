@@ -24,7 +24,7 @@ pub mod wal_storage;
 use crate::http::{read_http_request, HttpResponse};
 use crate::metrics::ServerMetrics;
 use crate::router::handle_request_with_metrics;
-use crate::security::{check_auth, RateLimiter, Role};
+use crate::security::{check_auth_context, enter_request_auth, RateLimiter, Role};
 use crate::state::WorkspaceManager;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -51,6 +51,9 @@ pub struct ServerConfig {
     pub data_dir: Option<PathBuf>,
     /// Optional API tokens -> RBAC Role map. Empty = auth disabled (opt-in).
     pub auth_tokens: BTreeMap<String, Role>,
+    /// Pilot Stage 0: optional API token -> actor name map (`token:role:@name` in `ABRIAL_API_KEYS`).
+    /// Tokens missing here get the non-secret name `key-<sha256 prefix>`.
+    pub auth_actors: BTreeMap<String, String>,
     /// Optional per-IP rate limit in requests/sec (`None` = disabled).
     pub rate_limit_rps: Option<u32>,
     /// Burst size for token-bucket rate limiter (defaults to `max(rps, 10)`).
@@ -70,6 +73,7 @@ impl Default for ServerConfig {
             roget_path: state::discover_roget_path(),
             data_dir: None,
             auth_tokens: BTreeMap::new(),
+            auth_actors: BTreeMap::new(),
             rate_limit_rps: None,
             rate_limit_burst: 20,
             access_log: false,
@@ -172,6 +176,7 @@ struct ServerRuntime {
     cors: String,
     static_dir: Option<PathBuf>,
     auth_tokens: BTreeMap<String, Role>,
+    auth_actors: BTreeMap<String, String>,
     rate_limiter: Option<RateLimiter>,
     metrics: Arc<ServerMetrics>,
     access_log: bool,
@@ -187,6 +192,7 @@ impl ServerRuntime {
             cors: cfg.cors_origin.clone(),
             static_dir: cfg.static_dir.clone(),
             auth_tokens: cfg.auth_tokens.clone(),
+            auth_actors: cfg.auth_actors.clone(),
             rate_limiter,
             metrics: Arc::new(ServerMetrics::new()),
             access_log: cfg.access_log,
@@ -307,23 +313,30 @@ fn handle_connection(mut job: ConnectionJob) {
                 }
             }
 
-            // 2. Optional Auth & RBAC
-            if let Err((status, reason, code, msg)) = check_auth(
+            // 2. Optional Auth & RBAC (pilot Stage 0: also resolves the caller's actor name)
+            let auth_ctx = match check_auth_context(
                 &job.runtime.auth_tokens,
+                &job.runtime.auth_actors,
                 &req.method,
                 &req.path,
                 &req.headers,
             ) {
-                job.runtime.metrics.inc_auth_rejected();
-                let mut resp = HttpResponse::error_json(status, reason, code, msg);
-                if status == 401 {
-                    resp = resp.with_header("WWW-Authenticate", "Bearer");
+                Ok(ctx) => ctx,
+                Err((status, reason, code, msg)) => {
+                    job.runtime.metrics.inc_auth_rejected();
+                    let mut resp = HttpResponse::error_json(status, reason, code, msg);
+                    if status == 401 {
+                        resp = resp.with_header("WWW-Authenticate", "Bearer");
+                    }
+                    let dur = started.elapsed().as_millis() as u64;
+                    job.runtime.metrics.record_request(resp.status, dur);
+                    let _ = resp.write_to(&mut job.stream, &job.runtime.cors);
+                    return;
                 }
-                let dur = started.elapsed().as_millis() as u64;
-                job.runtime.metrics.record_request(resp.status, dur);
-                let _ = resp.write_to(&mut job.stream, &job.runtime.cors);
-                return;
-            }
+            };
+            // Role + actor stay visible to handlers (`security::current_auth`) and to the rule
+            // engine (`ACTOR(X)`) until this request's response has been produced.
+            let _auth_scope = enter_request_auth(auth_ctx);
 
             // 3. Dedicated Server-Sent Events (SSE) live push stream (`GET /api/v1/kb/{id}/events/stream`)
             if req.method == "GET" {

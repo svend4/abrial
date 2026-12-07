@@ -1,4 +1,5 @@
 pub mod a2ui;
+pub mod actor_context;
 pub mod ai2dtab;
 pub mod analysis;
 pub mod cartridge;
@@ -106,6 +107,7 @@ pub use matrix_graph::{
     MatrixGraphProjection, MatrixVerifyReport, PairwiseCellDiff, PairwiseCompareReport,
     PairwiseVerdict, SourceAnchor,
 };
+pub use matrix_graph::{AnchorDriftItem, AnchorDriftReport, AnchorMatch};
 pub use mcp::{
     build_llm_distill_prompt, handle_mcp_jsonrpc, mcp_resources_catalog_json,
     mcp_tools_catalog_json, McpDispatchResult, MCP_PROTOCOL_VERSION,

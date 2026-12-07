@@ -19,6 +19,41 @@ use crate::tx::{Savepoint, UndoEntry, UndoLog};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+/// Pilot Stage 0: refuses `ACTOR(V)` where `V` is a plain variable used nowhere else in the rule.
+/// Such a variable binds to whoever is calling, so `ACTOR(owner)` would silently match any caller;
+/// a fixed name must be written as a string (`ACTOR("owner")`).
+fn check_actor_singletons(ast: &RuleAst) -> AbrialResult<()> {
+    let atoms = || {
+        ast.lhs
+            .iter()
+            .chain(ast.require.iter())
+            .chain(ast.ensure.iter())
+            .chain(ast.alternatives.iter().flatten())
+    };
+    for atom in atoms() {
+        if atom.rel_name != "ACTOR" || atom.args.len() != 1 {
+            continue;
+        }
+        let Some(var) = atom.args[0].simple_ident() else {
+            continue;
+        };
+        if var == "_" {
+            continue;
+        }
+        let uses = atoms()
+            .flat_map(|a| a.args.iter())
+            .filter(|t| t.simple_ident() == Some(var))
+            .count();
+        if uses < 2 {
+            return Err(AbrialError::Schema(format!(
+                "rule '{}': ACTOR({var}) uses '{var}' only once, so it matches any authenticated caller; write ACTOR(\"{var}\") to require that name, or reuse the variable (e.g. NE({var}, R))",
+                ast.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Typed comparison atom for deterministic `SET` aspect ordering (`ddl.htm:478-481`),
 /// ensuring numeric values sort numerically (`-5 < 2 < 2.5 < 10`) rather than lexicographically.
 #[derive(Debug, Clone)]
@@ -1209,6 +1244,11 @@ impl Network {
                 "RULE '{}' uses v3.5 directives (PRIORITY/ENABLED/REQUIRE/ENSURE), which are disabled in strict_v16 mode",
                 ast.name
             )));
+        }
+        // Pilot Stage 0: `ACTOR(owner)` with a plain name is a fresh variable that matches any caller
+        // (the same trap as plain object names in rule bodies), so such rules are refused.
+        if !self.config.strict_v16 {
+            check_actor_singletons(&ast)?;
         }
 
         // Normalize named-role arguments across LHS, REQUIRE, ENSURE, and RHS alternatives.

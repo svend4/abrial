@@ -30,6 +30,9 @@ pub enum PrimitiveOp {
     Set,
     /// Neuro-symbolic 3-ary cosine similarity primitive `COSINE(A, B, Sim)` (Stage 9D, disabled in `strict_v16`).
     Cosine,
+    /// Pilot Stage 0: 1-ary `ACTOR(X)` binds `X` to the authenticated caller's actor name (or compares a
+    /// bound `X` with it); fails when no actor is set. Only valid inside `RULE` bodies; disabled in `strict_v16`.
+    Actor,
 }
 
 impl PrimitiveOp {
@@ -58,6 +61,7 @@ impl PrimitiveOp {
             "LET" => Some(Self::Let),
             "SET" => Some(Self::Set),
             "COSINE" => Some(Self::Cosine),
+            "ACTOR" => Some(Self::Actor),
             _ => None,
         }
     }
@@ -84,6 +88,12 @@ impl PrimitiveOp {
             return None;
         }
         if op == Self::Cosine && arity != 3 {
+            return None;
+        }
+        // Pilot Stage 0: `ACTOR` is an extension beyond the 2006 primitive set (strict v1.6 keeps it off).
+        // A wrong arity is reported as `ArityMismatch` at evaluation time instead of silently turning
+        // `ACTOR(...)` into an implicit Event relation.
+        if op == Self::Actor && strict_v16 {
             return None;
         }
         Some(op)

@@ -38,6 +38,8 @@ pub struct WorkspaceMeta {
     pub strict_v16: bool,
     pub revision: u64,
     pub updated_at: u64,
+    /// Pilot Stage 0: rules-enforced policy (missing in older manifests = `false`).
+    pub rules_enforced: bool,
 }
 
 /// Single append-only cryptographic audit entry stored in `<data_dir>/<kb_id>/journal.jsonl`.
@@ -57,6 +59,10 @@ pub struct JournalEntry {
     pub actor_kind: Option<String>,
     pub public_key_hex: Option<String>,
     pub signature_hex: Option<String>,
+    /// Pilot Stage 0: actor name of the authenticated API key behind this entry (hash-covered when present).
+    pub auth_actor: Option<String>,
+    /// Pilot Stage 0: RBAC role of that API key (hash-covered when present).
+    pub auth_role: Option<String>,
 }
 
 impl JournalEntry {
@@ -87,9 +93,28 @@ impl JournalEntry {
             actor_kind: None,
             public_key_hex: None,
             signature_hex: None,
+            auth_actor: None,
+            auth_role: None,
         };
         entry.entry_hash = entry.compute_entry_hash();
         entry
+    }
+
+    /// Pilot Stage 0: records the authenticated caller (API key actor + role) and re-computes
+    /// `entry_hash`, so the attribution is covered by the hash chain. Entries without it hash
+    /// exactly as before. `actor_id` / `actor_kind` are filled for display when still empty
+    /// (trust mutations later overwrite them with the signing actor).
+    pub fn with_auth_actor(mut self, actor: &str, role: &str) -> Self {
+        self.auth_actor = Some(actor.to_string());
+        self.auth_role = Some(role.to_string());
+        if self.actor_id.is_none() {
+            self.actor_id = Some(actor.to_string());
+        }
+        if self.actor_kind.is_none() {
+            self.actor_kind = Some(format!("api_key:{role}"));
+        }
+        self.entry_hash = self.compute_entry_hash();
+        self
     }
 
     pub fn with_actor(
@@ -107,7 +132,7 @@ impl JournalEntry {
     }
 
     pub fn compute_entry_hash(&self) -> String {
-        let payload = format!(
+        let mut payload = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             self.seq,
             self.revision,
@@ -117,12 +142,21 @@ impl JournalEntry {
             self.ddl_hash,
             self.prev_hash
         );
+        // Pilot Stage 0: authenticated attribution joins the hash only when present, so all
+        // earlier entries (and trust entries whose `actor_id` is set after hashing) verify as before.
+        if self.auth_actor.is_some() || self.auth_role.is_some() {
+            payload.push_str(&format!(
+                "|auth_actor={}|auth_role={}",
+                self.auth_actor.as_deref().unwrap_or(""),
+                self.auth_role.as_deref().unwrap_or("")
+            ));
+        }
         sha256_hex(payload.as_bytes())
     }
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{},\"ddl_hash\":{},\"prev_hash\":{},\"entry_hash\":{},\"actor_id\":{},\"actor_kind\":{},\"public_key_hex\":{},\"signature_hex\":{}}}",
+            "{{\"seq\":{},\"revision\":{},\"timestamp\":{},\"op\":{},\"summary\":{},\"steps\":{},\"events_count\":{},\"ddl_hash\":{},\"prev_hash\":{},\"entry_hash\":{},\"actor_id\":{},\"actor_kind\":{},\"public_key_hex\":{},\"signature_hex\":{},\"auth_actor\":{},\"auth_role\":{}}}",
             self.seq,
             self.revision,
             self.timestamp,
@@ -136,7 +170,9 @@ impl JournalEntry {
             json_opt_str(self.actor_id.as_deref()),
             json_opt_str(self.actor_kind.as_deref()),
             json_opt_str(self.public_key_hex.as_deref()),
-            json_opt_str(self.signature_hex.as_deref())
+            json_opt_str(self.signature_hex.as_deref()),
+            json_opt_str(self.auth_actor.as_deref()),
+            json_opt_str(self.auth_role.as_deref())
         )
     }
 
@@ -178,6 +214,14 @@ impl JournalEntry {
                 .map(String::from),
             signature_hex: v
                 .get("signature_hex")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            auth_actor: v
+                .get("auth_actor")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            auth_role: v
+                .get("auth_role")
                 .and_then(|x| x.as_str())
                 .map(String::from),
         })
@@ -414,6 +458,10 @@ impl DiskStore {
                 .get("updated_at")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0) as u64;
+            let rules_enforced = item
+                .get("rules_enforced")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             metas.push(WorkspaceMeta {
                 id: id.to_string(),
                 name,
@@ -422,6 +470,7 @@ impl DiskStore {
                 strict_v16,
                 revision,
                 updated_at,
+                rules_enforced,
             });
         }
         Ok(metas)
@@ -432,14 +481,15 @@ impl DiskStore {
             .iter()
             .map(|m| {
                 format!(
-                    "    {{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{}}}",
+                    "    {{\"id\":{},\"name\":{},\"description\":{},\"preset\":{},\"strict_v16\":{},\"revision\":{},\"updated_at\":{},\"rules_enforced\":{}}}",
                     json_str(&m.id),
                     json_str(&m.name),
                     json_str(&m.description),
                     json_str(&m.preset),
                     m.strict_v16,
                     m.revision,
-                    m.updated_at
+                    m.updated_at,
+                    m.rules_enforced
                 )
             })
             .collect();
