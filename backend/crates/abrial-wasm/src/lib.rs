@@ -2110,7 +2110,7 @@ mod tests {
 
         // 13. Stage 16 WASM ops: pipeline_presets & pipeline_run
         let pp = exec_json_str(r#"{"op":"pipeline_presets"}"#);
-        assert!(pp.contains("\"count\":4"), "pp: {pp}");
+        assert!(pp.contains("\"count\":7"), "pp: {pp}");
         let pr = exec_json_str(
             r#"{"op":"pipeline_run","pipeline_id":"ecom-4stage-rest-kafka","dry_run":false}"#,
         );

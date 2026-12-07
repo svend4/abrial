@@ -7,7 +7,7 @@ use abrial_macro::{
 #[test]
 fn stage16_all_three_builtin_4stage_pipelines_execute_roundtrip_and_render_abris_macros() {
     let presets = builtin_pipeline_presets();
-    assert_eq!(presets.len(), 4);
+    assert_eq!(presets.len(), 7);
 
     for preset in &presets {
         // 1. JSON roundtrip of portable `abrial-pipeline-v1` document

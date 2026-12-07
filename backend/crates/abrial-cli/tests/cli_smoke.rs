@@ -857,9 +857,10 @@ fn cli_stage16_pipeline_list_and_run() {
         .unwrap();
     assert!(lst.status.success());
     let lst_out = String::from_utf8(lst.stdout).unwrap();
-    assert!(lst_out.contains("\"count\":4"));
+    assert!(lst_out.contains("\"count\":7"));
     assert!(lst_out.contains("ecom-4stage-rest-kafka"));
     assert!(lst_out.contains("formal-paper-lean4-audit"));
+    assert!(lst_out.contains("clinical-medicine-4stage-audit"));
 
     let run = Command::new(abrial_bin())
         .args([

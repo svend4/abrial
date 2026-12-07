@@ -1679,5 +1679,199 @@ func StartConsumer(consumer Consumer) {
         ],
     };
 
-    vec![ecom, spec_pipe, reg_pipe, formal_pipe]
+    // 5. Stage 19 Legal Advocacy 4-Stage Pipeline
+    let legal_pipe = PipelineSpec {
+        pipeline_id: "legal-advocacy-4stage-audit".to_string(),
+        title: "Адвокатская работа: Контрактные коллизии → Аудит прецедентов (@[megatheorem]/stale) → Матрица ↔ Граф → Abris Macro".to_string(),
+        description: "Устанавливает Ed25519-картридж legal-advocacy-audit (RuleLawIndepCounsel), проверяет аксиомы и устаревшие прецеденты (stale) + экспортирует в Lean 4, строит Матрицу LawClause × LawClause, выявляет коллизию LawConflictPair и собирает юридический паспорт проверки Abris-макросом.".to_string(),
+        domain: "legal_advocacy".to_string(),
+        tags: vec!["legal-advocacy".into(), "contracts".into(), "lean4".into(), "macro".into()],
+        files: vec![],
+        steps: vec![
+            step_def(
+                "s1",
+                "Стадия 1 · Картридж",
+                "Установка Ed25519-картриджа legal-advocacy-audit + :TEST (RuleLawIndepCounsel)",
+                "install_cartridge",
+                vec![("cartridge_id", jstr("legal-advocacy-audit"))],
+            ),
+            step_def(
+                "s2",
+                "Стадия 2 · Axiom Audit",
+                "Аудит правовых аксиом (LawLegalChain, @[megatheorem] и stale-прецеденты) + Lean 4",
+                "formal_axiom_audit",
+                vec![
+                    ("expr", jstr("LawLegalChain(A, B)")),
+                    ("open_scan", jbool(true)),
+                    ("include_lean4", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s3",
+                "Стадия 3 · Матрица",
+                "Обратимая Матрица пунктов договора LawClause × LawClause (5 инвариантов)",
+                "matrix_project_verify",
+                vec![
+                    ("row_class", jstr("LawClause")),
+                    ("col_class", jstr("LawClause")),
+                    ("include_derived", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s4",
+                "Стадия 4 · Граф коллизий",
+                "Выявление противоречий пунктов LawConflictPair(A, B)",
+                "graph_query_trace",
+                vec![("expr", jstr("LawConflictPair(A, B)")), ("open_scan", jbool(true))],
+            ),
+            step_def(
+                "s5",
+                "Стадия 5 · Abris Macro",
+                "Сборка адвокатского паспорта аудита через Abris 1 Macro",
+                "eval_abris_macro",
+                vec![
+                    ("macro_name", jstr("LegalAdvocacyPassport")),
+                    ("save_to_db", jbool(true)),
+                    (
+                        "template",
+                        jstr("<#MACRO LegalDoc>=== Legal Advocacy Audit Passport (ENTWURF / Advisory) ===\nПункты договора: <#FOREACH \"NAME\\ITEMS\" N=\"LawClause\" C=\"CLASS\"><#NAME><#BREAK>, <#/>\nСводка стадий:\n{{STAGE_SUMMARIES}}<#/><#LegalDoc>"),
+                    ),
+                ],
+            ),
+        ],
+    };
+
+    // 6. Stage 19 Social Protection & Social Work 4-Stage Pipeline
+    let social_pipe = PipelineSpec {
+        pipeline_id: "social-work-4stage-audit".to_string(),
+        title: "Социальная работа и защита: Протокол оценки рисков → Цепочка решений → Lean 4 → Abris Macro".to_string(),
+        description: "Устанавливает Ed25519-картридж social-work-audit (синтетический кейс без PII, RuleSocIndepCaseReview), проводит аудит аксиом SocDecisionChain + экспорт Lean 4, проверяет обратимую Матрицу критериев SocCriterion × SocCriterion и рендерит паспорт соцзащиты Abris-макросом.".to_string(),
+        domain: "social_work".to_string(),
+        tags: vec!["social-work".into(), "policy-compliance".into(), "lean4".into(), "macro".into()],
+        files: vec![],
+        steps: vec![
+            step_def(
+                "s1",
+                "Стадия 1 · Картридж",
+                "Установка Ed25519-картриджа social-work-audit + :TEST (RuleSocIndepCaseReview)",
+                "install_cartridge",
+                vec![("cartridge_id", jstr("social-work-audit"))],
+            ),
+            step_def(
+                "s2",
+                "Стадия 2 · Axiom Audit",
+                "Аудит цепочки соцзащиты SocDecisionChain (Mentioned != Applicable, @[megatheorem]) + Lean 4",
+                "formal_axiom_audit",
+                vec![
+                    ("expr", jstr("SocDecisionChain(A, B)")),
+                    ("open_scan", jbool(true)),
+                    ("include_lean4", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s3",
+                "Стадия 3 · Матрица",
+                "Обратимая Матрица критериев SocCriterion × SocCriterion (5 инвариантов)",
+                "matrix_project_verify",
+                vec![
+                    ("row_class", jstr("SocCriterion")),
+                    ("col_class", jstr("SocCriterion")),
+                    ("include_derived", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s4",
+                "Стадия 4 · Граф решений",
+                "Трассировка цепочки критериев SocDecisionChain(Step, Requires)",
+                "graph_query_trace",
+                vec![("expr", jstr("SocDecisionChain(Step, Requires)")), ("open_scan", jbool(true))],
+            ),
+            step_def(
+                "s5",
+                "Стадия 5 · Abris Macro",
+                "Сборка паспорта протокола социальной защиты через Abris 1 Macro",
+                "eval_abris_macro",
+                vec![
+                    ("macro_name", jstr("SocialWorkAuditPassport")),
+                    ("save_to_db", jbool(true)),
+                    (
+                        "template",
+                        jstr("<#MACRO SocDoc>=== Social Protection Decision-Chain Passport (Zero-PII Draft) ===\nКритерии поддержки: <#FOREACH \"NAME\\ITEMS\" N=\"SocCriterion\" C=\"CLASS\"><#NAME><#BREAK>, <#/>\nСводка стадий:\n{{STAGE_SUMMARIES}}<#/><#SocDoc>"),
+                    ),
+                ],
+            ),
+        ],
+    };
+
+    // 7. Stage 19 Clinical Medicine & Evidence-Based Protocols 4-Stage Pipeline
+    let med_pipe = PipelineSpec {
+        pipeline_id: "clinical-medicine-4stage-audit".to_string(),
+        title: "Клиническая медицина: Контроль противопоказаний → Доказательные протоколы (Lean 4) → Матрица ↔ Граф → Abris Macro".to_string(),
+        description: "Устанавливает Ed25519-картридж clinical-medicine-audit (RuleMedNoContraindicatedRx + RuleMedIndepClinician, синтетический профиль без PII), проводит аудит доказательной базы MedEvidenceLink + экспорт Lean 4, проверяет Матрицу MedIntervention × MedFinding и собирает клинический паспорт Abris-макросом.".to_string(),
+        domain: "clinical_medicine".to_string(),
+        tags: vec!["clinical-medicine".into(), "contraindications".into(), "lean4".into(), "macro".into()],
+        files: vec![],
+        steps: vec![
+            step_def(
+                "s1",
+                "Стадия 1 · Картридж",
+                "Установка Ed25519-картриджа clinical-medicine-audit + 3 :TEST (откат противопоказания)",
+                "install_cartridge",
+                vec![("cartridge_id", jstr("clinical-medicine-audit"))],
+            ),
+            step_def(
+                "s2",
+                "Стадия 2 · Axiom Audit",
+                "Аудит доказательной опоры MedEvidenceLink (measured_pass vs @[megatheorem]) + Lean 4",
+                "formal_axiom_audit",
+                vec![
+                    ("expr", jstr("MedEvidenceLink(I, F)")),
+                    ("open_scan", jbool(true)),
+                    ("include_lean4", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s3",
+                "Стадия 3 · Матрица",
+                "Обратимая Матрица назначений и симптомов MedIntervention × MedFinding",
+                "matrix_project_verify",
+                vec![
+                    ("row_class", jstr("MedIntervention")),
+                    ("col_class", jstr("MedFinding")),
+                    ("include_derived", jbool(true)),
+                ],
+            ),
+            step_def(
+                "s4",
+                "Стадия 4 · Граф протокола",
+                "Трассировка обоснований назначений MedEvidenceLink(I, F)",
+                "graph_query_trace",
+                vec![("expr", jstr("MedEvidenceLink(I, F)")), ("open_scan", jbool(true))],
+            ),
+            step_def(
+                "s5",
+                "Стадия 5 · Abris Macro",
+                "Сборка паспорта клинической верификации через Abris 1 Macro",
+                "eval_abris_macro",
+                vec![
+                    ("macro_name", jstr("ClinicalProtocolPassport")),
+                    ("save_to_db", jbool(true)),
+                    (
+                        "template",
+                        jstr("<#MACRO MedDoc>=== Clinical Evidence Protocol Passport (Decision Support Only) ===\nНазначения/протоколы: <#FOREACH \"NAME\\ITEMS\" N=\"MedIntervention\" C=\"CLASS\"><#NAME><#BREAK>, <#/>\nСводка стадий:\n{{STAGE_SUMMARIES}}<#/><#MedDoc>"),
+                    ),
+                ],
+            ),
+        ],
+    };
+
+    vec![
+        ecom,
+        spec_pipe,
+        reg_pipe,
+        formal_pipe,
+        legal_pipe,
+        social_pipe,
+        med_pipe,
+    ]
 }

@@ -1777,7 +1777,233 @@ TestPaperIndepAuditor:TEST(
     )
     .expect("builtin formal-paper-audit");
 
-    vec![tech_spec, reg_comp, proj_cmp, ms_api_kafka, formal_paper]
+    let legal_advocacy = DomainCartridgePack::build(
+        "legal-advocacy-audit",
+        "Legal Advocacy: Contract Collisions & Precedent Applicability Audit",
+        "1.0.0",
+        "legal_advocacy",
+        "Formalizes statutes, precedents (@[megatheorem] vs stale/overruled), contract clause dependency chains (LawLegalChain VIRT), conflict detection (LawConflictPair VIRT), independent counsel verification (RuleLawIndepCounsel), and Lean 4 export. Advisory draft support only (not legal advice).",
+        "Abrial Core Team",
+        vec![
+            "legal-advocacy".into(),
+            "contracts".into(),
+            "precedents".into(),
+            "lean4".into(),
+        ],
+        Some("LawClause".into()),
+        Some("LawClause".into()),
+        r#"
+LawMatter:CLASS()
+LawNorm:CLASS()
+LawClause:CLASS()
+LawClaim:CLASS()
+Matter_SupplyDispute_2026:LawMatter
+Statute_CivilCode_Liability:LawNorm
+Precedent_HighCourt_2024:LawNorm
+Precedent_Overruled_2018:LawNorm
+Clause_LimitCap:LawClause
+Clause_StrictPenalty:LawClause
+Clause_ForceMajeure:LawClause
+LawClaim_CapEnforceable:LawClaim
+LawClaim_PenaltyConflict:LawClaim
+LawCites:LINK(Matter:{&LawMatter}, Norm:{&LawNorm}, Section:[STR], Status:[STR])
+LawClauseRule:LINK(Matter:{&LawMatter}, Clause:{&LawClause}, Norm:{&LawNorm}, Kind:[STR], Status:[STR])
+LawDepends:LINK(From:{&LawClause}, To:{&LawClause}, Basis:[STR], Status:[STR])
+LawAnchor:LINK(Matter:{&LawMatter}, Clause:{&LawClause}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+LawLegalChain:LINK(Clause(A):{&LawClause}, DependsOn(B):{&LawClause})
+LawLegalChain(A, B) :- LawDepends(A, B, R, S).
+LawLegalChain(A, C) :- LawDepends(A, B, R, S), LawLegalChain(B, C).
+LawConflictPair:LINK(ClauseA(A):{&LawClause}, ClauseB(B):{&LawClause})
+LawConflictPair(A, B) :- LawClauseRule(M, A, N1, "supports", S1), LawClauseRule(M, B, N2, "conflicts_with", S2), LawDepends(B, A, R, S3).
+LawFaithfulness:LINK(Claim:{&LawClaim}, File:[STR], Anchor:[STR], Author:[STR], Auditor:[STR], Verdict:[STR], Note:[STR])
+RuleLawIndepCounsel:RULE(LawFaithfulness(C, F, A, Auth, Aud, V, N) => NE(Auth, Aud))
+LawCites(Matter_SupplyDispute_2026, Statute_CivilCode_Liability, "Art 307", "human_verified")
+LawCites(Matter_SupplyDispute_2026, Precedent_HighCourt_2024, "Case VIII-2024", "megatheorem")
+LawCites(Matter_SupplyDispute_2026, Precedent_Overruled_2018, "Case II-2018", "stale")
+LawClauseRule(Matter_SupplyDispute_2026, Clause_LimitCap, Statute_CivilCode_Liability, "supports", "human_verified")
+LawClauseRule(Matter_SupplyDispute_2026, Clause_StrictPenalty, Precedent_HighCourt_2024, "conflicts_with", "megatheorem")
+LawClauseRule(Matter_SupplyDispute_2026, Clause_ForceMajeure, Precedent_Overruled_2018, "unverified_cite", "mentioned")
+LawDepends(Clause_StrictPenalty, Clause_LimitCap, "cap_override", "megatheorem")
+LawDepends(Clause_ForceMajeure, Clause_StrictPenalty, "excuse_trigger", "mentioned")
+LawAnchor(Matter_SupplyDispute_2026, Clause_LimitCap, "supply_contract_v1.pdf", "sec-8.1-cap", "v1", "a1c4e901")
+LawAnchor(Matter_SupplyDispute_2026, Clause_StrictPenalty, "supply_contract_v1.pdf", "sec-9.4-penalty", "v1", "b2d5f012")
+LawFaithfulness(LawClaim_CapEnforceable, "supply_contract_v1.pdf", "sec-8.1-cap", "legal_ai_drafter", "counsel_anna", "aligned_human_verified", "Formal liability cap clause matches contract section 8.1 verbatim.")
+LawFaithfulness(LawClaim_PenaltyConflict, "supply_contract_v1.pdf", "sec-9.4-penalty", "legal_ai_drafter", "counsel_anna", "dropped_condition", "Formal model omits gross-negligence carve-out present in section 9.4 (translation discrepancy, requires human counsel review).")
+TestLawConflictAndChain:TEST(
+  EXPECT(LawLegalChain(Clause_ForceMajeure, Clause_LimitCap)),
+  EXPECT(LawConflictPair(Clause_LimitCap, Clause_StrictPenalty))
+)
+TestLawIndepCounselRollback:TEST(
+  ASSERT(LawFaithfulness(LawClaim_CapEnforceable, "supply_contract_v1.pdf", "sec-8.1", "legal_ai_drafter", "legal_ai_drafter", "aligned_human_verified", "Self-sign forbidden")),
+  EXPECT_ROLLBACK
+)
+"#,
+        vec![
+            "LawConflictPair(A, B)".into(),
+            "LawLegalChain(A, B)".into(),
+            "LawFaithfulness(C, F, A, Auth, Aud, V, N)".into(),
+        ],
+        vec!["SAY Audit contract collision between Clause_LimitCap and Clause_StrictPenalty and inspect Precedent_Overruled_2018 stale anchor.".into()],
+        1_770_000_000,
+        Some("abrial_official".into()),
+        Some(&seed),
+    )
+    .expect("builtin legal-advocacy-audit");
+
+    let social_work = DomainCartridgePack::build(
+        "social-work-audit",
+        "Social Work & Policy Compliance Decision-Chain Audit",
+        "1.0.0",
+        "social_work",
+        "Verifies social-support eligibility decision chains (SocDecisionChain VIRT) against statutory/regional policy norms with Mentioned != Applicable separation, independent caseworker review (RuleSocIndepCaseReview), zero PII (synthetic case IDs), and Lean 4 export.",
+        "Abrial Core Team",
+        vec![
+            "social-work".into(),
+            "policy-compliance".into(),
+            "eligibility".into(),
+            "lean4".into(),
+        ],
+        Some("SocCriterion".into()),
+        Some("SocCriterion".into()),
+        r#"
+SocCase:CLASS()
+SocCriterion:CLASS()
+SocPolicyNorm:CLASS()
+SocClaim:CLASS()
+SocCase_Demo_Assist24:SocCase
+Crit_NightRisk:SocCriterion
+Crit_PersonalBudget:SocCriterion
+Crit_EmployerReadiness:SocCriterion
+Crit_DeadlineCheck:SocCriterion
+Policy_StatutoryBase:SocPolicyNorm
+Policy_RegionalGuideline:SocPolicyNorm
+SocClaim_Eligibility:SocClaim
+SocClaim_RegionalGap:SocClaim
+SocAssesses:LINK(Case:{&SocCase}, Crit:{&SocCriterion}, Evidence:[STR], Status:[STR])
+SocDecisionStep:LINK(From:{&SocCriterion}, To:{&SocCriterion}, PolicyRef:[STR], Status:[STR])
+SocAnchor:LINK(Case:{&SocCase}, Crit:{&SocCriterion}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+SocDecisionChain:LINK(Step(A):{&SocCriterion}, Requires(B):{&SocCriterion})
+SocDecisionChain(A, B) :- SocDecisionStep(A, B, P, S).
+SocDecisionChain(A, C) :- SocDecisionStep(A, B, P, S), SocDecisionChain(B, C).
+SocFaithfulness:LINK(Claim:{&SocClaim}, File:[STR], Anchor:[STR], Author:[STR], Auditor:[STR], Verdict:[STR], Note:[STR])
+RuleSocIndepCaseReview:RULE(SocFaithfulness(C, F, A, Auth, Aud, V, N) => NE(Auth, Aud))
+SocAssesses(SocCase_Demo_Assist24, Crit_NightRisk, "Verified night supervision protocol", "human_verified")
+SocAssesses(SocCase_Demo_Assist24, Crit_PersonalBudget, "Verified statutory budget eligibility", "human_verified")
+SocAssesses(SocCase_Demo_Assist24, Crit_EmployerReadiness, "Assumed employer-model readiness prerequisite", "megatheorem")
+SocAssesses(SocCase_Demo_Assist24, Crit_DeadlineCheck, "Draft calendar note awaiting deterministic deadline tool", "mentioned")
+SocDecisionStep(Crit_PersonalBudget, Crit_NightRisk, "StatutoryBase", "human_verified")
+SocDecisionStep(Crit_EmployerReadiness, Crit_PersonalBudget, "RegionalGuideline", "megatheorem")
+SocDecisionStep(Crit_DeadlineCheck, Crit_EmployerReadiness, "DraftChecklist", "mentioned")
+SocAnchor(SocCase_Demo_Assist24, Crit_NightRisk, "social_policy_manual.pdf", "sec-3.1-night", "v1", "c3e6a123")
+SocAnchor(SocCase_Demo_Assist24, Crit_PersonalBudget, "social_policy_manual.pdf", "sec-4.2-budget", "v1", "d4f7b234")
+SocFaithfulness(SocClaim_Eligibility, "social_policy_manual.pdf", "sec-4.2-budget", "social_ai_assistant", "caseworker_maria", "aligned_human_verified", "Formal decision criteria align with statutory eligibility handbook section 4.2.")
+SocFaithfulness(SocClaim_RegionalGap, "social_policy_manual.pdf", "sec-5.1-regional", "social_ai_assistant", "caseworker_maria", "specialized_case", "Formalization reflects single regional ordinance; verify cross-state portability before case decision.")
+TestSocDecisionChain:TEST(
+  EXPECT(SocDecisionChain(Crit_DeadlineCheck, Crit_NightRisk)),
+  EXPECT(SocDecisionChain(Crit_EmployerReadiness, Crit_NightRisk))
+)
+TestSocIndepReviewRollback:TEST(
+  ASSERT(SocFaithfulness(SocClaim_Eligibility, "social_policy_manual.pdf", "sec-4.2", "social_ai_assistant", "social_ai_assistant", "aligned_human_verified", "Self-review invalid")),
+  EXPECT_ROLLBACK
+)
+"#,
+        vec![
+            "SocDecisionChain(A, B)".into(),
+            "SocAssesses(C, Crit, Ev, St)".into(),
+            "SocFaithfulness(C, F, A, Auth, Aud, V, N)".into(),
+        ],
+        vec!["SAY Verify social policy decision chain from Crit_DeadlineCheck to Crit_NightRisk and review @[megatheorem] employer readiness assumption.".into()],
+        1_770_000_000,
+        Some("abrial_official".into()),
+        Some(&seed),
+    )
+    .expect("builtin social-work-audit");
+
+    let clinical_medicine = DomainCartridgePack::build(
+        "clinical-medicine-audit",
+        "Clinical Medicine: Evidence-Based Protocols & Contraindication Guard",
+        "1.0.0",
+        "clinical_medicine",
+        "Enforces deterministic contraindication rollback (RuleMedNoContraindicatedRx), tracks lab-measured findings vs @[megatheorem] dosing axioms and mentioned triage notes (MedEvidenceLink VIRT), enforces independent attending clinician verification (RuleMedIndepClinician), zero real PII, and Lean 4 export.",
+        "Abrial Core Team",
+        vec![
+            "clinical-medicine".into(),
+            "contraindications".into(),
+            "evidence-based".into(),
+            "lean4".into(),
+        ],
+        Some("MedIntervention".into()),
+        Some("MedFinding".into()),
+        r#"
+MedProfile:CLASS()
+MedFinding:CLASS()
+MedIntervention:CLASS()
+MedClaim:CLASS()
+Profile_Synthetic_Cardio01:MedProfile
+Find_AtrialFib:MedFinding
+Find_RenalImpairment:MedFinding
+Find_BleedingRisk:MedFinding
+Rx_StandardAnticoag:MedIntervention
+Rx_ReducedDoseProtocol:MedIntervention
+Rx_NSAID_Unsafe:MedIntervention
+MedClaim_DoseAdjust:MedClaim
+MedClaim_GuidelineScope:MedClaim
+MedObserved:LINK(Profile:{&MedProfile}, Finding:{&MedFinding}, Source:[STR], Status:[STR])
+MedContraindicated:LINK(Finding:{&MedFinding}, Drug:{&MedIntervention}, Severity:[STR], Status:[STR])
+MedPrescribed:LINK(Profile:{&MedProfile}, Drug:{&MedIntervention}, Clinician:[STR], Status:[STR])
+MedProtocolStep:LINK(Intervention:{&MedIntervention}, BasedOn:{&MedFinding}, Guideline:[STR], Status:[STR])
+MedAnchor:LINK(Profile:{&MedProfile}, Drug:{&MedIntervention}, File:[STR], Anchor:[STR], Version:[STR], Hash:[STR])
+MedEvidenceLink:LINK(Intervention(I):{&MedIntervention}, Finding(F):{&MedFinding})
+MedEvidenceLink(I, F) :- MedProtocolStep(I, F, G, S).
+MedFaithfulness:LINK(Claim:{&MedClaim}, File:[STR], Anchor:[STR], Author:[STR], Auditor:[STR], Verdict:[STR], Note:[STR])
+RuleMedNoContraindicatedRx:RULE(MedPrescribed(P, D, Cl, St), MedObserved(P, F, Src, S2), MedContraindicated(F, D, Sev, S3) => NE(D, D))
+RuleMedIndepClinician:RULE(MedFaithfulness(C, F, A, Auth, Aud, V, N) => NE(Auth, Aud))
+MedObserved(Profile_Synthetic_Cardio01, Find_AtrialFib, "Synthetic_ECG", "measured_pass")
+MedObserved(Profile_Synthetic_Cardio01, Find_RenalImpairment, "Synthetic_eGFR", "measured_pass")
+MedObserved(Profile_Synthetic_Cardio01, Find_BleedingRisk, "Unscored_ChartNote", "mentioned")
+MedContraindicated(Find_RenalImpairment, Rx_NSAID_Unsafe, "contraindicated_high", "human_verified")
+MedPrescribed(Profile_Synthetic_Cardio01, Rx_ReducedDoseProtocol, "dr_attending_petrov", "human_verified")
+MedProtocolStep(Rx_ReducedDoseProtocol, Find_AtrialFib, "ESC_2024_ClassI", "human_verified")
+MedProtocolStep(Rx_ReducedDoseProtocol, Find_RenalImpairment, "Renal_Dosing_Axiom", "megatheorem")
+MedProtocolStep(Rx_StandardAnticoag, Find_BleedingRisk, "Draft_Triage", "mentioned")
+MedAnchor(Profile_Synthetic_Cardio01, Rx_ReducedDoseProtocol, "cardio_guideline_2024.pdf", "sec-6.3-renal-dose", "v1", "e5a8c345")
+MedFaithfulness(MedClaim_DoseAdjust, "cardio_guideline_2024.pdf", "sec-6.3-renal-dose", "clinical_ai_helper", "dr_attending_petrov", "aligned_human_verified", "Reduced-dose anticoagulation threshold matches ESC 2024 guideline section 6.3.")
+MedFaithfulness(MedClaim_GuidelineScope, "cardio_guideline_2024.pdf", "sec-6.4-bleeding", "clinical_ai_helper", "dr_attending_petrov", "oversimplified", "Formalization omits dynamic HAS-BLED score weighting; attending physician review mandatory.")
+TestMedContraindicationRollback:TEST(
+  ASSERT(MedPrescribed(Profile_Synthetic_Cardio01, Rx_NSAID_Unsafe, "auto_bot", "draft")),
+  EXPECT_ROLLBACK
+)
+TestMedEvidenceTrace:TEST(
+  EXPECT(MedEvidenceLink(Rx_ReducedDoseProtocol, Find_RenalImpairment)),
+  EXPECT(MedEvidenceLink(Rx_ReducedDoseProtocol, Find_AtrialFib))
+)
+TestMedIndepClinicianRollback:TEST(
+  ASSERT(MedFaithfulness(MedClaim_DoseAdjust, "cardio_guideline_2024.pdf", "sec-6.3", "clinical_ai_helper", "clinical_ai_helper", "aligned_human_verified", "Self-sign forbidden")),
+  EXPECT_ROLLBACK
+)
+"#,
+        vec![
+            "MedEvidenceLink(I, F)".into(),
+            "MedContraindicated(F, D, Sev, St)".into(),
+            "MedFaithfulness(C, F, A, Auth, Aud, V, N)".into(),
+        ],
+        vec!["SAY Test contraindication guard on Rx_NSAID_Unsafe and audit @[megatheorem] renal dosing axiom for Rx_ReducedDoseProtocol.".into()],
+        1_770_000_000,
+        Some("abrial_official".into()),
+        Some(&seed),
+    )
+    .expect("builtin clinical-medicine-audit");
+
+    vec![
+        tech_spec,
+        reg_comp,
+        proj_cmp,
+        ms_api_kafka,
+        formal_paper,
+        legal_advocacy,
+        social_work,
+        clinical_medicine,
+    ]
 }
 
 /// Exposes default doc-ingest DDL schema string for diagnostics/documentation.

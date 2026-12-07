@@ -495,11 +495,11 @@ fn collect_anchor_lookup(net: &Network) -> BTreeMap<String, String> {
 fn collect_faithfulness_entries(net: &Network) -> (usize, Vec<DiscrepancyEntry>) {
     let mut aligned_count = 0usize;
     let mut discrepancies = Vec::new();
-    let Some(lid) = net.link_id("FormalFaithfulness") else {
-        return (0, discrepancies);
-    };
     for f in net.facts() {
-        if f.link_id != lid || f.args.len() < 7 {
+        let Some(ldef) = net.link_def(f.link_id) else {
+            continue;
+        };
+        if ldef.is_nucleo || !ldef.name.ends_with("Faithfulness") || f.args.len() < 7 {
             continue;
         }
         let claim_id = net.display_object(f.args[0]).trim_matches('"').to_string();
@@ -663,7 +663,7 @@ impl Network {
             for f in self.facts() {
                 if let Some(ldef) = self.link_def(f.link_id) {
                     if !ldef.is_nucleo
-                        && ldef.name != "FormalFaithfulness"
+                        && !ldef.name.ends_with("Faithfulness")
                         && !ldef.name.to_ascii_lowercase().contains("anchor")
                     {
                         audited_fact_ids.insert(f.id);
