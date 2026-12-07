@@ -3709,4 +3709,200 @@ describe('Abrial Frontend UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'formalization.yaml' }));
     expect(await screen.findByText(/schema: abrial-formalization-v1/)).toBeInTheDocument();
   });
+
+  it('supports Stage 18 Google A2UI 1.0 multi-catalog renderer, bidirectional RPC, and INVALID_FUNCTION_CALL guard', async () => {
+    const sampleSurface = {
+      protocolVersion: '1.0',
+      mimeType: 'application/a2ui+json',
+      surfaceId: 'abrial-spec-matrix-pilot-overview',
+      preset: 'overview',
+      workspaceId: 'spec-matrix-pilot',
+      title: 'Abrial Workspace spec-matrix-pilot — Live Dry-Run Surface',
+      catalogs: ['a2ui.basic', 'abrial.semantic'],
+      surfaceSha256: 'f'.repeat(64),
+      signerId: 'abrial_kernel',
+      signerPubkeyHex: 'a'.repeat(64),
+      signatureHex: 'b'.repeat(128),
+      messages: [
+        {
+          version: '1.0',
+          createSurface: {
+            surfaceId: 'abrial-spec-matrix-pilot-overview',
+            title: 'Abrial Workspace spec-matrix-pilot — Live Dry-Run Surface',
+            catalogIds: ['a2ui.basic', 'abrial.semantic'],
+          },
+        },
+        {
+          version: '1.0',
+          updateComponents: {
+            surfaceId: 'abrial-spec-matrix-pilot-overview',
+            components: [
+              {
+                id: 'root',
+                component: 'Column',
+                '@catalogId': 'a2ui.basic',
+                properties: {},
+                children: ['dry_btn', 'dry_ind'],
+              },
+              {
+                id: 'dry_btn',
+                component: 'Button',
+                '@catalogId': 'a2ui.basic',
+                properties: {
+                  label: 'Dry-Run Against Active RULEs',
+                  '@call': {
+                    catalogId: 'abrial.semantic',
+                    name: 'abrial.dryRunFact',
+                    arguments: { ddl: { '@path': '/dryRun/ddl' } },
+                  },
+                },
+              },
+              {
+                id: 'dry_ind',
+                component: 'RuleDryRunIndicator',
+                '@catalogId': 'abrial.semantic',
+                properties: {
+                  status: { '@path': '/dryRun/status' },
+                  summary: { '@path': '/dryRun/summary' },
+                },
+              },
+            ],
+          },
+        },
+        {
+          version: '1.0',
+          updateDataModel: {
+            surfaceId: 'abrial-spec-matrix-pilot-overview',
+            path: '/',
+            value: {
+              dryRun: { ddl: 'Flow(A, B)', status: 'ready', summary: 'Ready for dry-run' },
+              secrets: { localSignerPassphrase: 'host-secret' },
+            },
+          },
+        },
+      ],
+      redactedAgentDataModel: {
+        dryRun: { ddl: 'Flow(A, B)', status: 'ready', summary: 'Ready for dry-run' },
+        secrets: '[REDACTED_HOST_ONLY]',
+      },
+    };
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/cartridges/catalog')) {
+        return jsonResponse({ count: 5, cartridges: [] });
+      }
+      if (url.includes('/a2ui/catalogs')) {
+        return jsonResponse({
+          protocolVersion: '1.0',
+          mimeType: 'application/a2ui+json',
+          count: 2,
+          catalogs: [
+            {
+              protocolVersion: '1.0',
+              catalogId: 'a2ui.basic',
+              title: 'Basic',
+              description: 'Basic UI',
+              components: [],
+              functions: [
+                {
+                  name: 'openUrl',
+                  description: 'Open URL',
+                  allowedCallers: 'rendererOnly',
+                  requiresUserActivation: true,
+                  mutatesKb: false,
+                  hostOnlySecrets: false,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes('/a2ui/surface') && method === 'POST') {
+        return jsonResponse(sampleSurface);
+      }
+      if (url.includes('/a2ui/rpc') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { caller?: string };
+        if (body.caller === 'agent') {
+          return jsonResponse(
+            {
+              revision: 12,
+              ok: false,
+              error_code: 'INVALID_FUNCTION_CALL',
+              envelope: {
+                version: '1.0',
+                rendererFunctionResponse: {
+                  surfaceId: 'abrial-spec-matrix-pilot-overview',
+                  callId: 'atk',
+                  ok: false,
+                  error: {
+                    code: 'INVALID_FUNCTION_CALL',
+                    message: 'Caller agent forbidden from abrial.acceptL3Canon',
+                  },
+                },
+              },
+            },
+            403,
+          );
+        }
+        return jsonResponse({
+          revision: 12,
+          ok: true,
+          mutated: false,
+          envelope: {
+            version: '1.0',
+            agentFunctionResponse: {
+              surfaceId: 'abrial-spec-matrix-pilot-overview',
+              callId: 'ok-1',
+              ok: true,
+              result: { dry_run_ok: true, status: 'ok', summary: 'DRY-RUN COMMITTED (1 rule step)' },
+              updateDataModel: {
+                surfaceId: 'abrial-spec-matrix-pilot-overview',
+                path: '/dryRun',
+                value: {
+                  ddl: 'Flow(A, B)',
+                  status: 'ok',
+                  summary: 'DRY-RUN COMMITTED (1 rule step)',
+                },
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <CartridgeIngestWorkbench
+        kbId="spec-matrix-pilot"
+        workspaceName="Spec Matrix"
+        revision={12}
+        onWorkspaceMutated={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('tab', { name: /A2UI 1\.0/ }));
+    expect(
+      await screen.findByText(/Живой рендер A2UI 1\.0: Abrial Workspace spec-matrix-pilot/),
+    ).toBeInTheDocument();
+
+    // 1. Live bidirectional RPC updates surface dataModel without LLM round-trip
+    fireEvent.click(screen.getByRole('button', { name: 'Dry-Run Against Active RULEs' }));
+    expect(
+      (await screen.findAllByText(/DRY-RUN COMMITTED \(1 rule step\)/)).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // 2. Simulated LLM attack calling rendererOnly acceptL3Canon -> blocked with 403 INVALID_FUNCTION_CALL
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Атака LLM: callRendererFunction(abrial.acceptL3Canon)',
+      }),
+    );
+    expect((await screen.findAllByText(/INVALID_FUNCTION_CALL/)).length).toBeGreaterThanOrEqual(1);
+
+    // 3. Server-side redaction inspector shows [REDACTED_HOST_ONLY]
+    fireEvent.click(screen.getByRole('button', { name: /Server-Side Redaction/ }));
+    expect(await screen.findByText(/\[REDACTED_HOST_ONLY\]/)).toBeInTheDocument();
+  });
 });

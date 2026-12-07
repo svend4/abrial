@@ -11,6 +11,10 @@
 //! cryptographically signed `Draft` proposals to `TrustStore`. An MCP caller can **never**
 //! approve or promote changes to `L3 Canon`.
 
+use crate::a2ui::{
+    a2ui_surface_bundle_to_json, a2ui_validation_report_to_json, validate_a2ui_stream,
+    A2uiCallerKind,
+};
 use crate::cartridge::IngestMode;
 use crate::code_scan::{
     code_grep_scope, code_grep_scope_report_to_json, code_scan_ingest_report_to_json,
@@ -283,6 +287,19 @@ pub fn mcp_tools_catalog_json() -> String {
         "expr": { "type": "string", "description": "Optional VIRT/REAL query expression to audit its transitive axiom footprint, e.g. PaperDependsOn(Theorem_MainConvergence, B)" },
         "open_scan": { "type": "boolean", "default": true },
         "include_lean4": { "type": "boolean", "default": false, "description": "When true, also includes zero-sorry Lean 4 (.lean) code and formalization.yaml manifest" }
+      }
+    }
+  },
+  {
+    "name": "abrial_render_a2ui",
+    "description": "Stage 18 Google A2UI 1.0 (application/a2ui+json) surface generator & validator: compiles live Abrial KB screens (overview, l2_review, formal_audit, entity_form) into safe multi-catalog declarative JSON with host-side secret redaction, or validates an agent A2UI stream against allowedCallers / requiresUserActivation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string" },
+        "preset": { "type": "string", "enum": ["overview", "l2_review", "formal_audit", "entity_form"], "default": "overview" },
+        "class_name": { "type": "string", "description": "Optional Nucleo CLASS name when preset='entity_form'" },
+        "validate_messages": { "type": "array", "description": "Optional A2UI 1.0 message array to validate under Agent caller guard (returns INVALID_FUNCTION_CALL on unauthorized calls)" }
       }
     }
   }
@@ -1270,6 +1287,47 @@ fn dispatch_tool_call(
                     (tool_ok(&text, Some(&sc)), false, None)
                 }
                 Err(e) => (tool_err("FORMAL_AUDIT_ERROR", &e.to_string()), false, None),
+            }
+        }
+
+        "abrial_render_a2ui" => {
+            if let Some(validate_payload) = args.get("validate_messages") {
+                let rep = validate_a2ui_stream(validate_payload, A2uiCallerKind::Agent);
+                let sc = a2ui_validation_report_to_json(&rep);
+                let text = format!(
+                    "A2UI 1.0 validation: valid={}, messages={}, blocked_calls={}, issues={}.",
+                    rep.valid,
+                    rep.messages_checked,
+                    rep.blocked_function_calls,
+                    rep.issues.len()
+                );
+                return (tool_ok(&text, Some(&sc)), false, None);
+            }
+            let preset = args
+                .get("preset")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("overview");
+            let class_name = args.get("class_name").and_then(JsonValue::as_str);
+            let ws_id = args
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("mcp-workspace");
+            match net.generate_a2ui_surface(preset, ws_id, class_name, None, None) {
+                Ok(bundle) => {
+                    // Notice: MCP caller receives ONLY the redacted agent-safe view + declarative stream (no secrets!)
+                    let sc = a2ui_surface_bundle_to_json(&bundle);
+                    let text = format!(
+                        "Generated A2UI 1.0 surface '{}' (preset={}, MIME={}, catalogs={}, sha256={}...). Host secrets redacted.",
+                        bundle.surface_id,
+                        bundle.preset,
+                        bundle.mime_type,
+                        bundle.catalogs.join("+"),
+                        &bundle.surface_sha256[..12]
+                    );
+                    (tool_ok(&text, Some(&sc)), false, None)
+                }
+                Err(e) => (tool_err("A2UI_ERROR", &e.to_string()), false, None),
             }
         }
 

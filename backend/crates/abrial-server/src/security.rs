@@ -171,7 +171,9 @@ fn required_role_for(method: &str, trimmed_path: &str) -> Role {
             | ("POST", ["kb", _, "cartridges", "export"])
             | ("POST", ["code", "grep-scope"])
             | ("POST", ["code", "structural-match"])
-            | ("POST", ["kb", _, "formal", "audit"]) => Role::Viewer,
+            | ("POST", ["kb", _, "formal", "audit"])
+            | ("POST", ["a2ui", "validate"])
+            | ("POST", ["kb", _, "a2ui", "surface"]) => Role::Viewer,
 
             // All other mutating API calls require Editor
             _ => Role::Editor,

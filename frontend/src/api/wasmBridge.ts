@@ -473,4 +473,56 @@ export class AbrialWasmEngine {
       ...payload,
     });
   }
+
+  a2uiCatalogs() {
+    return this.exec<{
+      ok: boolean;
+      data?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({ op: "a2ui_catalogs" });
+  }
+
+  a2uiSurface(payload: {
+    ddl: string;
+    preset?: string;
+    workspace_id?: string;
+    class_name?: string;
+    signer_id?: string;
+    signing_passphrase?: string;
+  }) {
+    return this.exec<{
+      ok: boolean;
+      bundle?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "a2ui_surface",
+      ...payload,
+    });
+  }
+
+  a2uiValidate(messages: unknown, caller: "agent" | "renderer" = "agent") {
+    return this.exec<{
+      ok: boolean;
+      report?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "a2ui_validate",
+      caller,
+      messages,
+    });
+  }
+
+  a2uiRpc(payload: Record<string, unknown>) {
+    return this.exec<{
+      ok: boolean;
+      mutated?: boolean;
+      error_code?: string | null;
+      envelope?: Record<string, unknown>;
+      error?: { code: string; message: string };
+    }>({
+      op: "a2ui_rpc",
+      timestamp: Math.floor(Date.now() / 1000),
+      ...payload,
+    });
+  }
 }

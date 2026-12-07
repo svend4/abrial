@@ -6,6 +6,7 @@ import {
   DocumentIngestResponse,
   DomainCartridgePack,
 } from '../api/client';
+import A2uiRendererPanel from './A2uiRendererPanel';
 import CodeScanPanel from './CodeScanPanel';
 import FormalAuditPanel from './FormalAuditPanel';
 import PipelineMacroPanel from './PipelineMacroPanel';
@@ -58,7 +59,7 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
   onWorkspaceMutated,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'ingest' | 'codescan' | 'pipeline' | 'formal' | 'cartridges'
+    'ingest' | 'codescan' | 'pipeline' | 'formal' | 'a2ui' | 'cartridges'
   >('ingest');
 
   // --- Sub-tab 1: Document Ingest state ---
@@ -338,6 +339,15 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
             onClick={() => setActiveTab('formal')}
           >
             Formal Audit & Lean 4
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'a2ui'}
+            className={activeTab === 'a2ui' ? '' : 'btn-secondary'}
+            onClick={() => setActiveTab('a2ui')}
+          >
+            A2UI 1.0 (Agent UI)
           </button>
           <button
             type="button"
@@ -663,6 +673,14 @@ const CartridgeIngestWorkbench: React.FC<CartridgeIngestWorkbenchProps> = ({
 
       {activeTab === 'formal' && (
         <FormalAuditPanel
+          kbId={kbId}
+          revision={revision}
+          onWorkspaceMutated={onWorkspaceMutated}
+        />
+      )}
+
+      {activeTab === 'a2ui' && (
+        <A2uiRendererPanel
           kbId={kbId}
           revision={revision}
           onWorkspaceMutated={onWorkspaceMutated}

@@ -23,17 +23,18 @@ use abrial_core::json::{
     trust_verification_report_to_json, tx_report_to_json, ukif_import_report_to_json,
 };
 use abrial_core::{
-    builtin_cartridge_catalog, code_grep_scope, code_grep_scope_report_to_json,
-    code_scan_ingest_report_to_json, code_structural_match, document_ingest_report_to_json,
-    export_ddl, export_network_sql, export_ukif, formal_audit_report_to_json, handle_mcp_jsonrpc,
-    import_ukif, lean4_export_bundle_to_json, load_ddl, parse_code_files_json,
-    parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph, sql_export_report_to_json,
-    structural_scan_report_to_json, verify_auditor_bundle_json, verify_signature_hex,
-    verify_trust_store, ActorKind, AudienceLevel, CodeScanIngestRequest, CrdtOpKind, CrdtReplica,
-    DocumentFormat, DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId,
-    HypertableQuery, IngestMode, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter,
-    Network, NucleoConfig, ProvenanceLevelsRequest, QueryOptions, SqlDialect,
-    StructuralMatchOptions,
+    a2ui_catalogs_to_json, a2ui_surface_bundle_to_json, a2ui_validation_report_to_json,
+    builtin_a2ui_catalogs, builtin_cartridge_catalog, code_grep_scope,
+    code_grep_scope_report_to_json, code_scan_ingest_report_to_json, code_structural_match,
+    document_ingest_report_to_json, export_ddl, export_network_sql, export_ukif,
+    formal_audit_report_to_json, handle_mcp_jsonrpc, import_ukif, lean4_export_bundle_to_json,
+    load_ddl, parse_code_files_json, parse_ddl_to_dataflow, parse_json, refresh_dataflow_graph,
+    sql_export_report_to_json, structural_scan_report_to_json, validate_a2ui_stream,
+    verify_auditor_bundle_json, verify_signature_hex, verify_trust_store, A2uiCallerKind,
+    ActorKind, AudienceLevel, CodeScanIngestRequest, CrdtOpKind, CrdtReplica, DocumentFormat,
+    DocumentIngestRequest, DomainCartridgePack, Ed25519Keypair, FactId, HypertableQuery,
+    IngestMode, JsonValue, LivingDocOptions, LtlFormula, MatrixGraphFilter, Network, NucleoConfig,
+    ProvenanceLevelsRequest, QueryOptions, SqlDialect, StructuralMatchOptions,
 };
 use abrial_macro::{
     builtin_pipeline_presets, eval_template, pipeline_run_report_to_json, run_pipeline,
@@ -1734,6 +1735,97 @@ pub fn exec_json_str(input: &str) -> String {
                 Err(e) => err_json("LEAN4_EXPORT_ERROR", &e.to_string()),
             }
         }
+        "a2ui_catalogs" => {
+            let cats = builtin_a2ui_catalogs();
+            format!("{{\"ok\":true,\"data\":{}}}", a2ui_catalogs_to_json(&cats))
+        }
+        "a2ui_surface" => {
+            let preset = req
+                .get("preset")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("overview");
+            let ws_id = req
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("wasm_kb");
+            let class_name = req.get("class_name").and_then(JsonValue::as_str);
+            let signer_id = req
+                .get("signer_id")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let seed_hex = req
+                .get("signing_passphrase")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|pass| {
+                    let sid = signer_id.as_deref().unwrap_or("wasm_kernel");
+                    Ed25519Keypair::from_passphrase(sid, pass).seed_hex()
+                });
+            let net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            match net.generate_a2ui_surface(
+                preset,
+                ws_id,
+                class_name,
+                signer_id,
+                seed_hex.as_deref(),
+            ) {
+                Ok(bundle) => format!(
+                    "{{\"ok\":true,\"bundle\":{}}}",
+                    a2ui_surface_bundle_to_json(&bundle)
+                ),
+                Err(e) => err_json("A2UI_ERROR", &e.to_string()),
+            }
+        }
+        "a2ui_validate" => {
+            let caller_raw = req
+                .get("caller")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("agent");
+            let Some(caller) = A2uiCallerKind::parse(caller_raw) else {
+                return err_json("INVALID_CALLER", "Invalid caller (expected agent|renderer)");
+            };
+            let target = req.get("messages").unwrap_or(&req);
+            let rep = validate_a2ui_stream(target, caller);
+            format!(
+                "{{\"ok\":true,\"report\":{}}}",
+                a2ui_validation_report_to_json(&rep)
+            )
+        }
+        "a2ui_rpc" => {
+            let caller_raw = req
+                .get("caller")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("renderer");
+            let Some(caller) = A2uiCallerKind::parse(caller_raw) else {
+                return err_json("INVALID_CALLER", "Invalid caller (expected agent|renderer)");
+            };
+            let ws_id = req
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("wasm_kb");
+            let ts = req
+                .get("timestamp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let mut net = match load_network_from_req(&req) {
+                Ok(n) => n,
+                Err(e) => return err_json("DDL_ERROR", &e),
+            };
+            let res = net.dispatch_a2ui_rpc(ws_id, 0, caller, &req, ts);
+            format!(
+                "{{\"ok\":{},\"mutated\":{},\"error_code\":{},\"envelope\":{}}}",
+                res.ok,
+                res.mutated,
+                json_opt_str(res.error_code.as_deref()),
+                res.response_envelope_json
+            )
+        }
         other => err_json("UNKNOWN_OP", &format!("Unsupported op '{other}'")),
     }
 }
@@ -2046,5 +2138,36 @@ mod tests {
         assert!(l4.contains("\"no_sorry\":true"), "l4: {l4}");
         assert!(l4.contains("axiom megatheorem_"), "l4: {l4}");
         assert!(l4.contains("abrial-formalization-v1"), "l4: {l4}");
+
+        // 15. Stage 18 WASM ops: Google A2UI 1.0 catalogs, surface, validate & bidirectional RPC
+        let a2_cat = exec_json_str(r#"{"op":"a2ui_catalogs"}"#);
+        assert!(a2_cat.contains("application/a2ui+json"), "a2_cat: {a2_cat}");
+        let a2_surf = exec_json_str(
+            r#"{
+              "op": "a2ui_surface",
+              "preset": "formal_audit",
+              "workspace_id": "wasm_a2ui",
+              "ddl": "Claim:CLASS()\nThm:Claim\nAx:Claim\nDep:LINK(A:{&Claim}, B:{&Claim}, Status:[STR])\nDep(Thm, Ax, \"megatheorem\")",
+              "signer_id": "wasm_kernel",
+              "signing_passphrase": "seal"
+            }"#,
+        );
+        assert!(
+            a2_surf.contains("\"protocolVersion\":\"1.0\""),
+            "a2_surf: {a2_surf}"
+        );
+        assert!(
+            a2_surf.contains("AxiomFootprintGauge"),
+            "a2_surf: {a2_surf}"
+        );
+        let a2_atk = exec_json_str(
+            r#"{
+              "op": "a2ui_rpc",
+              "caller": "agent",
+              "ddl": "Claim:CLASS()",
+              "callRendererFunction": {"surfaceId":"s1","callId":"c1","name":"abrial.acceptL3Canon","arguments":{"cell_id":"c-0001"}}
+            }"#,
+        );
+        assert!(a2_atk.contains("INVALID_FUNCTION_CALL"), "a2_atk: {a2_atk}");
     }
 }

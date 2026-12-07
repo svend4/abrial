@@ -975,3 +975,91 @@ FormalFaithfulness(Claim_Mega, "paper.pdf", "thm-2", "ai_bot", "prof_elena", "dr
     let _ = std::fs::remove_file(&out_lean);
     let _ = std::fs::remove_file(&out_yaml);
 }
+
+#[test]
+fn cli_stage18_a2ui_catalogs_render_and_validate() {
+    let pid = std::process::id();
+    let sample_ab = std::env::temp_dir().join(format!("abrial_s18_{pid}.ab"));
+    let out_a2ui = std::env::temp_dir().join(format!("abrial_s18_{pid}.a2ui.json"));
+    let bad_a2ui = std::env::temp_dir().join(format!("abrial_s18_bad_{pid}.a2ui.json"));
+
+    std::fs::write(
+        &sample_ab,
+        "Claim:CLASS()\nThm1:Claim\nAx1:Claim\nDep:LINK(A:{&Claim}, B:{&Claim}, Status:[STR])\nDep(Thm1, Ax1, \"megatheorem\")\n",
+    )
+    .unwrap();
+
+    // 1. abrial a2ui catalogs --json
+    let cat = Command::new(abrial_bin())
+        .args(["a2ui", "catalogs", "--json"])
+        .output()
+        .unwrap();
+    assert!(cat.status.success());
+    let cat_out = String::from_utf8(cat.stdout).unwrap();
+    assert!(cat_out.contains("\"count\":2"), "cat_out: {cat_out}");
+    assert!(cat_out.contains("application/a2ui+json"));
+
+    // 2. abrial a2ui render --surface=formal_audit --out=... --json
+    let rnd = Command::new(abrial_bin())
+        .args([
+            "a2ui",
+            "render",
+            sample_ab.to_str().unwrap(),
+            "--surface=formal_audit",
+            "--signer=abrial_cli",
+            "--passphrase=a2ui-secret",
+            &format!("--out={}", out_a2ui.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rnd.status.success(),
+        "a2ui render stderr: {}",
+        String::from_utf8_lossy(&rnd.stderr)
+    );
+    let rnd_out = String::from_utf8(rnd.stdout).unwrap();
+    assert!(rnd_out.contains("\"protocolVersion\":\"1.0\""));
+    assert!(rnd_out.contains("\"signatureHex\":"));
+
+    // 3. abrial a2ui validate (valid file passes; malicious agent attack fails non-zero!)
+    let ok_val = Command::new(abrial_bin())
+        .args(["a2ui", "validate", out_a2ui.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_val.status.success(),
+        "a2ui validate stderr: {}",
+        String::from_utf8_lossy(&ok_val.stderr)
+    );
+    assert!(String::from_utf8(ok_val.stdout)
+        .unwrap()
+        .contains("\"valid\":true"));
+
+    std::fs::write(
+        &bad_a2ui,
+        r#"[{"version":"1.0","callRendererFunction":{"surfaceId":"s1","callId":"x","name":"abrial.acceptL3Canon","arguments":{"cell_id":"c-0001"}}}]"#,
+    )
+    .unwrap();
+    let bad_val = Command::new(abrial_bin())
+        .args([
+            "a2ui",
+            "validate",
+            bad_a2ui.to_str().unwrap(),
+            "--caller=agent",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_val.status.success(),
+        "malicious agent call must fail validation"
+    );
+    assert!(String::from_utf8(bad_val.stdout)
+        .unwrap()
+        .contains("INVALID_FUNCTION_CALL"));
+
+    let _ = std::fs::remove_file(&sample_ab);
+    let _ = std::fs::remove_file(&out_a2ui);
+    let _ = std::fs::remove_file(&bad_a2ui);
+}

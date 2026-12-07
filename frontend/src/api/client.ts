@@ -2219,6 +2219,81 @@ export const abrialApi = {
   exportLean4Url(kbId: string, format: 'lean' | 'yaml' = 'lean'): string {
     return `${API_BASE}/kb/${encodeId(kbId)}/formal/export-lean4?format=${format}`;
   },
+
+  // Stage 18: Google A2UI 1.0 (`application/a2ui+json`) Multi-Catalog Engine & Bidirectional RPC
+  getA2uiCatalogs(): Promise<A2uiCatalogsResponse> {
+    return requestJson<A2uiCatalogsResponse>('/a2ui/catalogs');
+  },
+
+  generateA2uiSurface(
+    kbId: string,
+    payload: {
+      preset?: 'overview' | 'l2_review' | 'formal_audit' | 'entity_form';
+      class_name?: string;
+      signer_id?: string;
+      signing_passphrase?: string;
+    } = {},
+  ): Promise<A2uiSurfaceBundle> {
+    return requestJson<A2uiSurfaceBundle>(`/kb/${encodeId(kbId)}/a2ui/surface`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  validateA2uiStream(
+    messages: unknown,
+    caller: 'agent' | 'renderer' = 'agent',
+  ): Promise<A2uiValidationReport> {
+    return requestJson<A2uiValidationReport>('/a2ui/validate', {
+      method: 'POST',
+      body: JSON.stringify({ caller, messages }),
+    });
+  },
+
+  async callA2uiRpc(
+    kbId: string,
+    payload: {
+      caller?: 'renderer' | 'agent';
+      callAgentFunction?: {
+        surfaceId: string;
+        callId: string;
+        catalogId?: string;
+        name: string;
+        userActivated?: boolean;
+        arguments: Record<string, unknown>;
+      };
+      callRendererFunction?: {
+        surfaceId: string;
+        callId: string;
+        catalogId?: string;
+        name: string;
+        userActivated?: boolean;
+        arguments: Record<string, unknown>;
+      };
+    },
+    expectedRevision?: number,
+  ): Promise<A2uiRpcApiResponse> {
+    const res = await fetch(`${API_BASE}/kb/${encodeId(kbId)}/a2ui/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...revisionHeaders(expectedRevision),
+      },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as A2uiRpcApiResponse) : null;
+    if (res.status === 403 && parsed && parsed.error_code === 'INVALID_FUNCTION_CALL') {
+      return { ...parsed, http_status: 403 };
+    }
+    if (!res.ok) {
+      const msg =
+        (parsed as unknown as { error?: { message?: string } })?.error?.message ??
+        `A2UI RPC HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return { ...(parsed as A2uiRpcApiResponse), http_status: res.status };
+  },
 };
 
 export interface ColumnViewSpec {
@@ -3662,4 +3737,133 @@ export interface Lean4ExportBundle {
   signature_hex: string | null;
   lean_code: string;
   formalization_yaml: string;
+}
+
+// =============================================================================
+// Stage 18: Google A2UI 1.0 (`application/a2ui+json`) Types
+// =============================================================================
+
+export interface A2uiComponentDef {
+  name: string;
+  description: string;
+  requiredProps: string[];
+  accessibilityRole: string;
+}
+
+export interface A2uiFunctionDef {
+  name: string;
+  description: string;
+  allowedCallers: 'rendererOnly' | 'agentOnly' | 'rendererOrAgent' | string;
+  requiresUserActivation: boolean;
+  mutatesKb: boolean;
+  hostOnlySecrets: boolean;
+}
+
+export interface A2uiCatalog {
+  protocolVersion: string;
+  catalogId: string;
+  title: string;
+  description: string;
+  components: A2uiComponentDef[];
+  functions: A2uiFunctionDef[];
+}
+
+export interface A2uiCatalogsResponse {
+  protocolVersion: string;
+  mimeType: string;
+  count: number;
+  catalogs: A2uiCatalog[];
+}
+
+export interface A2uiComponentNode {
+  id: string;
+  component: string;
+  '@catalogId'?: string;
+  catalogId?: string;
+  properties: Record<string, unknown>;
+  children?: string[];
+  accessibility?: { role?: string; label?: string; live?: string };
+}
+
+export interface A2uiMessageEnvelope {
+  version: string;
+  createSurface?: {
+    surfaceId: string;
+    title: string;
+    catalogIds: string[];
+    surfaceSha256?: string;
+    signerId?: string | null;
+    signerPubkeyHex?: string | null;
+    signatureHex?: string | null;
+  };
+  updateComponents?: {
+    surfaceId: string;
+    components: A2uiComponentNode[];
+  };
+  updateDataModel?: {
+    surfaceId: string;
+    path: string;
+    value: unknown;
+  };
+  deleteSurface?: { surfaceId: string };
+}
+
+export interface A2uiSurfaceBundle {
+  protocolVersion: string;
+  mimeType: string;
+  surfaceId: string;
+  preset: string;
+  workspaceId: string;
+  title: string;
+  catalogs: string[];
+  surfaceSha256: string;
+  signerId: string | null;
+  signerPubkeyHex: string | null;
+  signatureHex: string | null;
+  messages: A2uiMessageEnvelope[];
+  redactedAgentDataModel: Record<string, unknown>;
+}
+
+export interface A2uiValidationIssue {
+  messageIndex: number;
+  code: string;
+  severity: 'error' | 'warn' | string;
+  message: string;
+}
+
+export interface A2uiValidationReport {
+  valid: boolean;
+  protocolVersion: string;
+  mimeType: string;
+  messagesChecked: number;
+  surfacesDeclared: string[];
+  catalogsUsed: string[];
+  blockedFunctionCalls: number;
+  issues: A2uiValidationIssue[];
+}
+
+export interface A2uiRpcEnvelopeInner {
+  surfaceId: string;
+  callId: string;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  updateDataModel?: {
+    surfaceId: string;
+    path: string;
+    value: unknown;
+  };
+  error?: { code: string; message: string };
+}
+
+export interface A2uiRpcApiResponse {
+  revision: number;
+  ok: boolean;
+  mutated?: boolean;
+  error_code?: string;
+  http_status?: number;
+  envelope: {
+    version: string;
+    agentFunctionResponse?: A2uiRpcEnvelopeInner;
+    rendererFunctionResponse?: A2uiRpcEnvelopeInner;
+  };
 }

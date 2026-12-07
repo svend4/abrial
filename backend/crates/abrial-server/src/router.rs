@@ -598,6 +598,14 @@ fn handle_api_v1(
             crate::stage17::handle_export_lean4(req, id, state)
         }
 
+        // Stage 18: Google A2UI 1.0 (`application/a2ui+json`) Multi-Catalog Engine & Bidirectional RPC
+        ("GET", ["a2ui", "catalogs"]) => crate::stage18::handle_a2ui_catalogs(),
+        ("POST", ["a2ui", "validate"]) => crate::stage18::handle_a2ui_validate(req),
+        ("POST", ["kb", id, "a2ui", "surface"]) => {
+            crate::stage18::handle_a2ui_surface(req, id, state)
+        }
+        ("POST", ["kb", id, "a2ui", "rpc"]) => crate::stage18::handle_a2ui_rpc(req, id, state),
+
         _ => HttpResponse::error_json(404, "Not Found", "NOT_FOUND", "API endpoint not found"),
     }
 }

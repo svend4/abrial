@@ -1,3 +1,4 @@
+pub mod a2ui;
 pub mod ai2dtab;
 pub mod analysis;
 pub mod cartridge;
@@ -37,6 +38,13 @@ pub mod ukif;
 pub mod views;
 pub mod vr;
 
+pub use a2ui::{
+    a2ui_catalogs_to_json, a2ui_surface_bundle_to_json, a2ui_validation_report_to_json,
+    builtin_a2ui_catalogs, redact_data_model_for_agent, validate_a2ui_stream, A2uiCallerKind,
+    A2uiCatalog, A2uiComponentDef, A2uiFunctionDef, A2uiRpcResult, A2uiSurfaceBundle,
+    A2uiValidationIssue, A2uiValidationReport, AllowedCallers, A2UI_MIME_TYPE,
+    A2UI_PROTOCOL_VERSION,
+};
 pub use ai2dtab::{CombineCardsReport, Matrix2D, MatrixAxisItem, MatrixCard};
 pub use analysis::{AnalysisReport, DependencyEdge, ImpactReport, RuleConflict};
 pub use cartridge::{
